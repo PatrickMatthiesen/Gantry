@@ -1,0 +1,100 @@
+using Gantry.Core.Model;
+using Gantry.Core.Platform;
+
+namespace Gantry.Core.Ir;
+
+public enum ShellKind
+{
+    Sh,
+    Pwsh
+}
+
+/// <summary>Plain shell script and per-command environment. Use a secret file for secret material.</summary>
+public sealed record ShellCommand(
+    string Script,
+    IReadOnlyDictionary<string, string>? Environment = null,
+    TimeSpan? Timeout = null);
+
+public sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError);
+
+public enum ServiceState
+{
+    Missing,
+    Stopped,
+    Running,
+    Unknown
+}
+
+public enum ServiceAction
+{
+    Start,
+    Stop,
+    Restart,
+    RestoreIfStoppedByRun
+}
+
+public sealed record ChangeResult(bool Changed);
+
+public sealed record ReadFileNode(
+    string Name,
+    PlatformProfile<string> Path,
+    ValueRef<ReadOnlyMemory<byte>?> Output) : IrNode(Name);
+
+public sealed record ReadServiceNode(
+    string Name,
+    PlatformProfile<ServiceSpec> Service,
+    ValueRef<ServiceState> Output) : IrNode(Name);
+
+public sealed record ReadExecNode(
+    string Name,
+    PlatformProfile<ShellCommand> Command,
+    ValueRef<CommandResult> Output) : IrNode(Name);
+
+public sealed record WriteFileNode(
+    string Name,
+    PlatformProfile<string> Path,
+    Operand<ReadOnlyMemory<byte>> Content,
+    PlatformProfile<FileAccessSpec>? Access,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+/// <summary>Apply reads the current file again before evaluating the transform.</summary>
+public sealed record TransformFileNode(
+    string Name,
+    PlatformProfile<string> Path,
+    Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> Transform,
+    IReadOnlyList<ValueRef> Dependencies,
+    PlatformProfile<FileAccessSpec>? Access,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record WriteSecretFileNode(
+    string Name,
+    PlatformProfile<string> Path,
+    Operand<SecretRef> Secret,
+    PlatformProfile<FileAccessSpec> Access,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record ServiceEnsureNode(
+    string Name,
+    PlatformProfile<ServiceSpec> Service,
+    ServiceState DesiredState,
+    IReadOnlyList<ValueRef<ChangeResult>> RestartOnChange,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record ServiceActionNode(
+    string Name,
+    PlatformProfile<ServiceSpec> Service,
+    ServiceAction Action,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+/// <summary>Installs a user-specified artifact with a pinned SHA-256 digest.</summary>
+public sealed record ArtifactSpec(Uri Source, string Sha256, string Destination, bool Extract = false);
+
+public sealed record ArtifactInstallNode(
+    string Name,
+    PlatformProfile<ArtifactSpec> Artifact,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record ExecWriteNode(
+    string Name,
+    PlatformProfile<ShellCommand> Command,
+    ValueRef<CommandResult> Output) : IrNode(Name);

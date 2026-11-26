@@ -1,0 +1,126 @@
+using System.Collections.Immutable;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Core.Platform;
+
+namespace Gantry.Core.Dsl;
+
+public abstract partial class StepBuilder
+{
+    public ValueRef<ReadOnlyMemory<byte>?> ReadFile(PlatformProfile<string> path, string? name = null) =>
+        AddOutput<ReadOnlyMemory<byte>?>(name, Describe("Read file", path, value => value),
+            output => new ReadFileNode(output.Name, path, output));
+
+    public ValueRef<ServiceState> ReadService(PlatformProfile<ServiceSpec> service, string? name = null) =>
+        AddOutput<ServiceState>(name, Describe("Read service", service, spec => spec.Name),
+            output => new ReadServiceNode(output.Name, service, output));
+
+    public ValueRef<CommandResult> ReadExec(PlatformProfile<ShellCommand> command, string? name = null) =>
+        AddOutput<CommandResult>(name, "Probe shell command",
+            output => new ReadExecNode(output.Name, command, output));
+
+    public ValueRef<CommandResult> ReadExec(ShellCommand command, string? name = null) =>
+        ReadExec(Platform.Select(command, command), name);
+
+    public ValueRef<ChangeResult> WriteFile(
+        PlatformProfile<string> path,
+        Operand<ReadOnlyMemory<byte>> content,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe("Write file", path, value => value),
+            output => new WriteFileNode(output.Name, path, content, access, output));
+
+    public ValueRef<ChangeResult> WriteFile(
+        PlatformProfile<string> path,
+        ReadOnlyMemory<byte> content,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null) =>
+        WriteFile(path, new Operand<ReadOnlyMemory<byte>>.Literal(content.ToArray()), access, name);
+
+    public ValueRef<ChangeResult> TransformFile(
+        PlatformProfile<string> path,
+        Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> transform,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(transform);
+        return AddTransform(path, (current, _) => transform(current), [], access, name);
+    }
+
+    public ValueRef<ChangeResult> TransformFile<T>(
+        PlatformProfile<string> path,
+        ValueRef<T> input,
+        Func<ReadOnlyMemory<byte>?, T, ReadOnlyMemory<byte>> transform,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(transform);
+        return AddTransform(path, (current, values) => transform(current, values.Read(input)), [input], access, name);
+    }
+
+    public ValueRef<ChangeResult> WriteSecretFile(
+        PlatformProfile<string> path,
+        Operand<SecretRef> secret,
+        PlatformProfile<FileAccessSpec> access,
+        string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe("Write secret file", path, value => value),
+            output => new WriteSecretFileNode(output.Name, path, secret, access, output));
+
+    public ValueRef<ChangeResult> ServiceEnsure(
+        PlatformProfile<ServiceSpec> service,
+        ServiceState desiredState = ServiceState.Running,
+        IEnumerable<ValueRef<ChangeResult>>? restartOnChange = null,
+        string? name = null)
+    {
+        if (desiredState is not (ServiceState.Running or ServiceState.Stopped))
+            throw new ArgumentOutOfRangeException(nameof(desiredState), "Expected Running or Stopped.");
+
+        return AddOutput<ChangeResult>(name, Describe($"Ensure {desiredState} service", service, spec => spec.Name),
+            output => new ServiceEnsureNode(output.Name, service, desiredState,
+                restartOnChange?.ToImmutableArray() ?? [], output));
+    }
+
+    public ValueRef<ChangeResult> ServiceAction(
+        PlatformProfile<ServiceSpec> service,
+        ServiceAction action,
+        string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe($"{action} service", service, spec => spec.Name),
+            output => new ServiceActionNode(output.Name, service, action, output));
+
+    public ValueRef<ChangeResult> ArtifactInstall(PlatformProfile<ArtifactSpec> artifact, string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe("Install artifact", artifact, spec => spec.Destination),
+            output => new ArtifactInstallNode(output.Name, artifact, output));
+
+    public ValueRef<CommandResult> ExecWrite(PlatformProfile<ShellCommand> command, string? name = null) =>
+        AddOutput<CommandResult>(name, "Run shell command",
+            output => new ExecWriteNode(output.Name, command, output));
+
+    public ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null) =>
+        ExecWrite(Platform.Select(command, command), name);
+
+    private ValueRef<ChangeResult> AddTransform(
+        PlatformProfile<string> path,
+        Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> transform,
+        ImmutableArray<ValueRef> dependencies,
+        PlatformProfile<FileAccessSpec>? access,
+        string? name) =>
+        AddOutput<ChangeResult>(name, Describe("Transform file", path, value => value),
+            output => new TransformFileNode(output.Name, path, transform, dependencies, access, output));
+
+    private ValueRef<T> AddOutput<T>(string? name, string defaultName, Func<ValueRef<T>, IrNode> createNode)
+    {
+        var output = new ValueRef<T>(StepName(name, defaultName));
+        _steps.Add(createNode(output));
+        return output;
+    }
+
+    private static string Describe<T>(string verb, PlatformProfile<T> profile, Func<T, string> describe)
+    {
+        var linux = profile.TrySelect(TargetOs.Linux, out var linuxSpec) ? describe(linuxSpec) : null;
+        var windows = profile.TrySelect(TargetOs.Windows, out var windowsSpec) ? describe(windowsSpec) : null;
+        return linux is null || windows is null || linux == windows
+            ? $"{verb} {linux ?? windows}"
+            : $"{verb} {linux} / {windows}";
+    }
+}

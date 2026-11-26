@@ -1,0 +1,160 @@
+using System.Collections.Immutable;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Core.Platform;
+
+namespace Gantry.Core.Dsl;
+
+public sealed class PipelineBuilder(string name, InputSchema? inputs = null) : StepBuilder
+{
+    public Pipeline Build() => new(StepName(name, "Pipeline"), Snapshot(), inputs);
+
+    public static Pipeline Build(
+        string name,
+        Action<PipelineBuilder> body,
+        InputSchema? inputs = null)
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        var builder = new PipelineBuilder(name, inputs);
+        body(builder);
+        return builder.Build();
+    }
+}
+
+public sealed class ScopeBuilder : StepBuilder;
+
+public sealed class SessionBuilder : StepBuilder
+{
+    public ValueRef<CommandResult> Exec(
+        string script,
+        IReadOnlyDictionary<string, string>? env = null,
+        string? name = null) =>
+        ExecWrite(new ShellCommand(script, env), name);
+}
+
+public sealed class PlatformSelector
+{
+    internal PlatformSelector() { }
+
+    public PlatformProfile<T> Select<T>(T linux, T windows) => PlatformProfile.Select(linux, windows);
+
+    public PlatformProfile<FileAccessSpec> Select(PosixFileAccess linux, NtfsFileAccess windows) =>
+        PlatformProfile.Select(linux, windows);
+
+    public PlatformProfile<ServiceSpec> Select(SystemdServiceSpec linux, WindowsServiceSpec windows) =>
+        PlatformProfile.Select(linux, windows);
+
+    public PlatformProfile<T> Linux<T>(T value) => PlatformProfile<T>.LinuxOnly(value);
+
+    public PlatformProfile<T> Windows<T>(T value) => PlatformProfile<T>.WindowsOnly(value);
+
+    public PlatformProfile<FileAccessSpec> Linux(PosixFileAccess access) => PlatformProfile<FileAccessSpec>.LinuxOnly(access);
+
+    public PlatformProfile<FileAccessSpec> Windows(NtfsFileAccess access) => PlatformProfile<FileAccessSpec>.WindowsOnly(access);
+
+    public PlatformProfile<ServiceSpec> Linux(SystemdServiceSpec service) => PlatformProfile<ServiceSpec>.LinuxOnly(service);
+
+    public PlatformProfile<ServiceSpec> Windows(WindowsServiceSpec service) => PlatformProfile<ServiceSpec>.WindowsOnly(service);
+}
+
+public abstract partial class StepBuilder
+{
+    private readonly List<IrNode> _steps = [];
+
+    public PlatformSelector Platform { get; } = new();
+
+    internal ImmutableArray<IrNode> Snapshot() => [.. _steps];
+
+    public void Scope(
+        TargetSelector targets,
+        Action<ScopeBuilder> body,
+        DispatchPolicy? dispatch = null,
+        int? maxInFlight = null,
+        FailurePolicy? onFailure = null,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(targets);
+        if (maxInFlight is int limit)
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit, nameof(maxInFlight));
+
+        _steps.Add(new ScopeNode(StepName(name, $"Scope {targets}"), targets, dispatch ?? new DispatchPolicy.All(),
+            maxInFlight, BuildBlock(new ScopeBuilder(), body), onFailure ?? new FailurePolicy.Stop()));
+    }
+
+    public void Session(
+        string name,
+        Action<SessionBuilder> init,
+        Action<SessionBuilder> body,
+        ShellKind? shell = null,
+        FailurePolicy? onFailure = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        _steps.Add(new SessionNode(name, shell, BuildBlock(new SessionBuilder(), init),
+            BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()));
+    }
+
+    public static FailurePolicy.Rescue Rescue(Action<ScopeBuilder> body, RescueReport report = RescueReport.FailRun) =>
+        new(BuildBlock(new ScopeBuilder(), body), report);
+
+    public void Assert(Operand<bool> condition, AssertionGate gate = AssertionGate.Host, string? name = null) =>
+        _steps.Add(new AssertNode(StepName(name, "Assert condition"), condition, gate));
+
+    public void When(
+        Operand<bool> condition,
+        Action<ScopeBuilder> then,
+        Action<ScopeBuilder>? otherwise = null,
+        string? name = null) =>
+        _steps.Add(new WhenNode(StepName(name, "When condition"), condition,
+            BuildBlock(new ScopeBuilder(), then), otherwise is null ? [] : BuildBlock(new ScopeBuilder(), otherwise)));
+
+    /// <summary>Registers an apply-independent pure function.</summary>
+    public ValueRef<T> Compute<T>(Func<T> compute, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(compute);
+        return AddCompute(StepName(name, $"Compute {typeof(T).Name}"), [], _ => compute());
+    }
+
+    /// <summary>The engine resolves the dependency before invoking the pure function.</summary>
+    public ValueRef<TResult> Compute<T, TResult>(ValueRef<T> input, Func<T, TResult> compute, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(compute);
+        return AddCompute(StepName(name, $"Compute from {input.Name}"), [input], values => compute(values.Read(input)));
+    }
+
+    public ValueRef<TResult> Compute<TFirst, TSecond, TResult>(
+        ValueRef<TFirst> first,
+        ValueRef<TSecond> second,
+        Func<TFirst, TSecond, TResult> compute,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(second);
+        ArgumentNullException.ThrowIfNull(compute);
+        return AddCompute(StepName(name, $"Compute from {first.Name} and {second.Name}"), [first, second],
+            values => compute(values.Read(first), values.Read(second)));
+    }
+
+    protected static string StepName(string? name, string defaultName)
+    {
+        if (name is null)
+            return defaultName;
+
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return name;
+    }
+
+    private static ImmutableArray<IrNode> BuildBlock<T>(T builder, Action<T> body) where T : StepBuilder
+    {
+        ArgumentNullException.ThrowIfNull(body);
+        body(builder);
+        return builder.Snapshot();
+    }
+
+    private ValueRef<T> AddCompute<T>(string name, ImmutableArray<ValueRef> dependencies, Func<IValueReader, T> compute)
+    {
+        var node = new ComputeNode<T>(name, dependencies, compute);
+        _steps.Add(node);
+        return node.TypedOutput;
+    }
+}

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
+    <ProjectReference Include="../Gantry.Engine/Gantry.Engine.csproj" />
+    <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
+    <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Spectre.Console" />
+    <PackageReference Include="Spectre.Console.Cli" />
+    <PackageReference Include="YamlDotNet" />
+  </ItemGroup>
+</Project>

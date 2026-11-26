@@ -2,4 +2,30 @@
 
 # Gantry
 
-Created in [T3 Code](https://t3.codes).
+Gantry is a controller-only configuration and automation engine for Linux and Windows. Pipelines use a C# builder. The SSH transport is designed to use SFTP and persistent, readable shell commands without installing Gantry on targets.
+
+The current implementation contains the core models, intermediate representation, builder, and interfaces. The SSH transport, secret providers, engine, manifest parsing, and CLI commands are Phase 2 work.
+
+## Build and test
+
+Use the .NET 11 SDK.
+
+```sh
+dotnet build
+dotnet test
+```
+
+## Phase 2 interfaces
+
+| Project | Core interfaces |
+| --- | --- |
+| Gantry.Transport.Ssh | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
+| Gantry.Secrets | [ISecretProvider, ISecretResolver, and SecretLease](src/Gantry.Core/Abstractions/Secrets.cs) |
+| Gantry.Engine | [IGantryEngine and result types](src/Gantry.Core/Abstractions/Engine.cs), [IR](src/Gantry.Core/Ir), [IValueReader](src/Gantry.Core/Ir/ValueRef.cs) |
+| Gantry.Cli | [IGantryEngine and ExecutionEvent](src/Gantry.Core/Abstractions/Engine.cs), [configuration model](src/Gantry.Core/Model/Configuration.cs) |
+
+- The engine resolves selectors against the environment inventory. It waits for a scope's cohort before starting the next sibling. The inventory order determines batch and serial order.
+- Output handles use reference identity. The engine resolves a handle in the current target and execution scope. An output that depends on an apply-only operation is deferred during planning. Don't infer a runtime value from the handle's name.
+- The root transport session defaults to `sh` on Linux and `pwsh` on Windows. A child session with no shell specified inherits its parent's shell kind. That child has its own shell state and stays open through init and body. `ReadExec` declares a read-only probe. `ExecWrite`, including `SessionBuilder.Exec`, executes during apply. Plan defers session work whose required initialization is apply-only.
+- Apply reads each transform's current file after preceding operations and passes those bytes to the transform. `RestoreIfStoppedByRun` uses the run's record of whether Gantry stopped the service on that host.
+- The resolver routes by provider ID and transfers ownership of the secret bytes in a `SecretLease`. The consumer disposes the lease after the last read. Compare secret content with a controller-held HMAC key. Keep secret content, digests, and raw command output out of plans and events.
