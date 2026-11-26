@@ -69,6 +69,7 @@ public sealed class InMemoryTarget
     public Func<InMemoryTarget, string, CancellationToken, ValueTask>? ServiceStopped { get; set; }
 
     public Func<string, CancellationToken, ValueTask<ZeroingBuffer?>>? SecretFileReader { get; set; }
+    public Func<string, CancellationToken, ValueTask>? AfterFileStaging { get; set; }
     public Func<string, CancellationToken, ValueTask>? BeforeFilePublication { get; set; }
 
     internal object FileLock { get; } = new();
@@ -120,21 +121,27 @@ public sealed class InMemoryTargetSession : ITargetSession
         return Host.Files.TryGetValue(path, out var content) ? new ZeroingBuffer(content.ToArray()) : null;
     }
 
-    public ValueTask<string> StageFileAsync(string destination, ReadOnlyMemory<byte> content,
+    public ValueTask<string> GetFileStagePathAsync(string destination, Guid token, CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        return ValueTask.FromResult($"{destination}.gantry-{token:N}");
+    }
+
+    public async ValueTask StageFileAsync(string stage, ReadOnlyMemory<byte> content,
         CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        var stage = $"{destination}.gantry-{Guid.NewGuid():N}";
         lock (Host.FileLock)
         {
             if (!Host.Files.TryAdd(stage, content.ToArray()))
                 throw new IOException("The stage already exists.");
             Host.Modes[stage] = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
-        return ValueTask.FromResult(stage);
+        if (Host.AfterFileStaging is { } after)
+            await after(stage, cancellationToken).ConfigureAwait(false);
     }
 
-    public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected,
+    public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected, bool preserveStagedAccess = false,
         CancellationToken cancellationToken = default)
     {
         if (Host.BeforeFilePublication is { } before)

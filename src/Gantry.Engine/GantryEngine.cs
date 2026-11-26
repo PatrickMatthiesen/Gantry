@@ -3,9 +3,10 @@ using Gantry.Core.Model;
 
 namespace Gantry.Engine;
 
-public sealed class GantryEngine(ITargetTransport transport, ISecretResolver secrets, bool skipSecrets = false) : IGantryEngine
+public sealed class GantryEngine(ITargetTransport transport, ISecretResolver secrets, bool skipSecrets = false,
+    Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator = null) : IGantryEngine
 {
-    private readonly PipelineChecker _checker = new();
+    private readonly PipelineChecker _checker = new(providerValidator);
 
     public async Task<CheckResult> CheckAsync(EngineRequest request, CancellationToken cancellationToken = default) =>
         (await CheckTimedAsync(request, cancellationToken).ConfigureAwait(false)).Result;

@@ -26,7 +26,8 @@ public sealed class TransportFileRegressionTests
             await using var session = new SshTargetSession(new TargetHost("local", "localhost", TargetOs.Linux)
                 { Elevate = elevate }, shell, (_, _) => throw new NotSupportedException());
 
-            var staged = await session.StageFileAsync(destination, payload);
+            var staged = await session.GetFileStagePathAsync(destination, Guid.NewGuid());
+            await session.StageFileAsync(staged, payload);
 
             Assert.Equal(directory.FullName, Path.GetDirectoryName(Path.GetDirectoryName(staged)));
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(staged));
@@ -44,6 +45,31 @@ public sealed class TransportFileRegressionTests
 
             await session.DeleteStagedFileAsync(staged);
             Assert.Single(directory.GetFileSystemInfos());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LinuxRejectsAStagingParentThatEndsInNewline()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var directory = Directory.CreateTempSubdirectory("gantry-stage-test-");
+        try
+        {
+            var parent = directory.CreateSubdirectory("parent\n");
+            directory.CreateSubdirectory("parent");
+            var destination = Path.Combine(parent.FullName, "final");
+            await using var shell = StartShell(ShellKind.Sh);
+            await using var session = new SshTargetSession(new TargetHost("local", "localhost", TargetOs.Linux),
+                shell, (_, _) => throw new NotSupportedException());
+
+            await Assert.ThrowsAsync<ArgumentException>(() => session.GetFileStagePathAsync(destination, Guid.NewGuid()).AsTask());
+            Assert.Empty(parent.GetFileSystemInfos());
         }
         finally
         {
@@ -87,13 +113,72 @@ public sealed class TransportFileRegressionTests
     public void WindowsPublicationUsesSameVolumeRenameWithTheStagedAcl()
     {
         var command = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\destination'",
-            new FileRevision(new string('a', 64)));
+            new FileRevision(new string('a', 64)), preserveStagedAccess: true);
 
         Assert.Contains("MoveFileExW", command.Script);
         Assert.Contains("::Move($source, $destination, 1)", command.Script);
         Assert.DoesNotContain("File]::Replace", command.Script);
         Assert.True(command.Script.IndexOf("Get-FileHash", StringComparison.Ordinal) <
             command.Script.IndexOf("::Move(", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void WindowsOrdinaryPublicationResetsTheDaclInTheDestinationDirectory()
+    {
+        var command = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\destination'", null);
+
+        Assert.Contains("icacls.exe $destination /reset", command.Script);
+        Assert.True(command.Script.IndexOf("::Move($source", StringComparison.Ordinal) <
+            command.Script.IndexOf("icacls.exe $destination", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WindowsOrdinaryPublicationInheritsDestinationDacl(bool replace)
+    {
+        if (!OperatingSystem.IsWindows() || !ExecutableAvailable("pwsh"))
+            return;
+
+        var directory = Directory.CreateTempSubdirectory("gantry-inheritance-test-");
+        try
+        {
+            var parent = ShellProtocol.QuotePowerShell(directory.FullName);
+            var destination = ShellProtocol.QuotePowerShell(Path.Combine(directory.FullName, "final"));
+            var stagingDirectory = ShellProtocol.QuotePowerShell(Path.Combine(directory.FullName, ".gantry-stage"));
+            var staged = ShellProtocol.QuotePowerShell(Path.Combine(directory.FullName, ".gantry-stage", "file"));
+            await using var shell = StartShell(ShellKind.Pwsh);
+            var prepare = await shell.ExecuteAsync(new ShellCommand($$"""
+                & {
+                    $ErrorActionPreference = 'Stop'
+                    $acl = Get-Acl -LiteralPath {{parent}}
+                    $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+                    $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'Read', 'ObjectInherit', 'None', 'Allow')
+                    $acl.AddAccessRule($rule)
+                    Set-Acl -LiteralPath {{parent}} -AclObject $acl
+                    if (${{(replace ? "true" : "false")}}) { [IO.File]::WriteAllText({{destination}}, 'old') }
+                }
+                """));
+            Assert.Equal(0, prepare.ExitCode);
+            Assert.Equal(0, (await shell.ExecuteAsync(SshTargetSession.WindowsStageDirectoryCommand(stagingDirectory))).ExitCode);
+            Assert.Equal(0, (await shell.ExecuteAsync(new ShellCommand($"[IO.File]::WriteAllText({staged}, 'new')"))).ExitCode);
+
+            var published = await shell.ExecuteAsync(SshTargetSession.WindowsPublishCommand(staged, destination, null));
+
+            Assert.Equal(0, published.ExitCode);
+            var inherited = await shell.ExecuteAsync(new ShellCommand($$"""
+                $acl = Get-Acl -LiteralPath {{destination}}
+                !$acl.AreAccessRulesProtected -and [bool]($acl.Access | Where-Object {
+                    $_.IsInherited -and $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-19'
+                })
+                """));
+            Assert.Equal("True", inherited.StandardOutput.Trim());
+            Assert.Equal("new", File.ReadAllText(Path.Combine(directory.FullName, "final")));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -131,7 +216,7 @@ public sealed class TransportFileRegressionTests
                 }
                 """));
             Assert.Equal(0, prepared.ExitCode);
-            var replaced = await shell.ExecuteAsync(SshTargetSession.WindowsPublishCommand(staged, destination, null));
+            var replaced = await shell.ExecuteAsync(SshTargetSession.WindowsPublishCommand(staged, destination, null, preserveStagedAccess: true));
             Assert.Equal(0, replaced.ExitCode);
             var actual = await shell.ExecuteAsync(new ShellCommand($"(Get-Acl -LiteralPath {destination}).Sddl"));
             Assert.Equal(prepared.StandardOutput.Trim(), actual.StandardOutput.Trim());

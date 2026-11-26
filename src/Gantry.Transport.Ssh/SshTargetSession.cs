@@ -97,10 +97,12 @@ public sealed partial class SshTargetSession : ITargetSession
 
     public async ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
-        var staged = await StageFileAsync(path, content, cancellationToken).ConfigureAwait(false);
+        var staged = await GetFileStagePathAsync(path, Guid.NewGuid(), cancellationToken).ConfigureAwait(false);
         try
         {
-            await AtomicReplaceAsync(staged, path, cancellationToken).ConfigureAwait(false);
+            await StageFileAsync(staged, content, cancellationToken).ConfigureAwait(false);
+            if (!await PublishStagedFileAsync(staged, path, null, cancellationToken: cancellationToken).ConfigureAwait(false))
+                throw new IOException("Could not replace the target file atomically.");
         }
         finally
         {
@@ -145,7 +147,7 @@ public sealed partial class SshTargetSession : ITargetSession
 
     public async ValueTask AtomicReplaceAsync(string stagedPath, string destinationPath, CancellationToken cancellationToken = default)
     {
-        if (!await PublishStagedFileAsync(stagedPath, destinationPath, null, cancellationToken).ConfigureAwait(false))
+        if (!await PublishStagedFileAsync(stagedPath, destinationPath, null, preserveStagedAccess: true, cancellationToken).ConfigureAwait(false))
             throw new IOException("Could not replace the target file atomically.");
     }
 

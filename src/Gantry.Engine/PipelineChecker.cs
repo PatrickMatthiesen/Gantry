@@ -6,7 +6,9 @@ using Gantry.Core.Platform;
 
 namespace Gantry.Engine;
 
-public sealed class PipelineChecker
+public sealed record SecretProviderValidationError(string Message, string? Setting = null);
+
+public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator = null)
 {
     public CheckResult Check(EngineRequest request, CancellationToken cancellationToken = default) =>
         CheckTimed(request, cancellationToken).Result;
@@ -15,14 +17,14 @@ public sealed class PipelineChecker
         EngineRequest request, CancellationToken cancellationToken = default)
     {
         var started = Stopwatch.GetTimestamp();
-        var validation = new Validation(request.Environment, cancellationToken);
+        var validation = new Validation(request.Environment, cancellationToken, providerValidator);
         validation.Check(request.Pipeline);
         return (new CheckResult(validation.Diagnostics.ToArray()), Stopwatch.GetElapsedTime(started));
     }
 
     public static InputValidationResult ValidateInputs(EnvironmentConfig environment, InputSchema schema)
     {
-        var validation = new Validation(environment, default);
+        var validation = new Validation(environment, default, null);
         validation.CheckInputs(schema);
         validation.CheckInputSecrets();
         return new InputValidationResult(validation.Diagnostics);
@@ -42,7 +44,8 @@ public sealed class PipelineChecker
         reference.Key.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character)) &&
         reference.Version.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character));
 
-    private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken)
+    private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
+        Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
     {
         private readonly EnvironmentSource? _source = EnvironmentSources.Find(environment);
         private readonly HashSet<string> _providers = environment.SecretProviders.Select(provider => provider.Id)
@@ -108,36 +111,11 @@ public sealed class PipelineChecker
         private void CheckProvider(SecretProviderConfig provider)
         {
             var source = _source?.Providers.GetValueOrDefault(provider.Id);
-            switch (provider.Kind)
-            {
-                case "env":
-                    if (provider.Settings.TryGetValue("prefix", out var prefix) && prefix is not string)
-                        Invalid("prefix", "must be a string");
-                    break;
-                case "file":
-                    if (provider.Settings.GetValueOrDefault("rootDirectory") is not string directory ||
-                        !Path.IsPathFullyQualified(directory) || directory.Contains('\0'))
-                        Invalid("rootDirectory", "must be an absolute directory path");
-                    break;
-                case "azureKeyVault":
-                case "azure-key-vault":
-                    if (provider.Settings.GetValueOrDefault("vaultUri") is not string address ||
-                        !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-                        string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
-                        uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/")
-                        Invalid("vaultUri", "must be an HTTPS vault endpoint");
-                    break;
-                default:
-                    Error("SECRET_PROVIDER_CONFIG", $"Secret provider '{provider.Id}' has an unsupported kind.", source?.KindLine);
-                    break;
-            }
+            if (providerValidator?.Invoke(provider) is not { } error)
+                return;
 
-            void Invalid(string key, string requirement)
-            {
-                int? line = source?.SettingLines.GetValueOrDefault(key);
-                Error("SECRET_PROVIDER_CONFIG", $"Secret provider '{provider.Id}' setting '{key}' {requirement}.",
-                    line is > 0 ? line : source?.Line);
-            }
+            int? line = error.Setting is { } key ? source?.SettingLines.GetValueOrDefault(key) : source?.KindLine;
+            Error("SECRET_PROVIDER_CONFIG", error.Message, line is > 0 ? line : source?.Line);
         }
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,

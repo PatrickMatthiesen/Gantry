@@ -87,6 +87,51 @@ public sealed class CliTests
     }
 
     [Fact]
+    public void ReconcileRejectsRemovingAnAnchorReferencedOutsideTheRewrites()
+    {
+        const string yaml = """
+            filtering:
+              rewrites:
+                - &retired {domain: retired.home.arpa, answer: old.home.arpa}
+            unrelated: *retired
+            """;
+
+        Assert.Throws<FormatException>(() => AdGuardReconciler.Reconcile(yaml, [], [new("retired.home.arpa", "")]));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReconcileKeepsSurvivingInlineCommentsWhenRemovingAndAddingEntries(bool flow)
+    {
+        const string blockYaml = """
+            filtering:
+              rewrites:
+                - domain: retired.home.arpa
+                  answer: old.home.arpa
+                - domain: keep.home.arpa # Keep domain
+                  answer: keep-answer.home.arpa # Keep answer
+            """;
+        const string flowYaml = """
+            filtering:
+              rewrites: [
+                {domain: retired.home.arpa, answer: old.home.arpa},
+                {domain: keep.home.arpa, answer: keep-answer.home.arpa} # Keep answer
+              ]
+            """;
+        var yaml = flow ? flowYaml : blockYaml;
+
+        var updated = AdGuardReconciler.Reconcile(yaml, [new("new.home.arpa", "new-answer.home.arpa")],
+            [new("retired.home.arpa", "")]);
+
+        Assert.DoesNotContain("retired.home.arpa", updated);
+        Assert.Contains(flow ? "keep-answer.home.arpa}, # Keep answer" : "answer: keep-answer.home.arpa # Keep answer", updated);
+        if (!flow)
+            Assert.Contains("domain: keep.home.arpa # Keep domain", updated);
+        Assert.Equal(2, Rewrites(Mapping(updated)).Count());
+    }
+
+    [Fact]
     public void ReconcileReturnsOriginalTextWhenConverged()
     {
         const string source = "# Keep this comment\r\nfiltering:\r\n  rewrites: [{domain: panel.home.arpa, answer: '192.168.1.20'}]";

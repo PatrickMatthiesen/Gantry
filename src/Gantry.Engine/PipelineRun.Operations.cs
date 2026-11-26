@@ -188,20 +188,26 @@ internal sealed partial class PipelineRun
             (posix.Mode & (UnixFileMode.SetUser | UnixFileMode.SetGroup)) != 0)
             throw new StepException("FILE_ACCESS", "An ownership change cannot preserve set-user-ID or set-group-ID modes.");
 
-        var stage = await session.StageFileAsync(path, desired, cancellationToken).ConfigureAwait(false);
+        var stage = await session.GetFileStagePathAsync(path, Guid.NewGuid(), cancellationToken).ConfigureAwait(false);
         var published = false;
         try
         {
+            await session.StageFileAsync(stage, desired, cancellationToken).ConfigureAwait(false);
             if (access is not null)
                 await ApplyAccess(host, stage, access).ConfigureAwait(false);
             else if (host.Os == TargetOs.Linux &&
                 await session.StatAsync(path, cancellationToken).ConfigureAwait(false) is { Kind: RemoteFileKind.File, Mode: { } mode })
-                await session.ChmodAsync(stage, mode, cancellationToken).ConfigureAwait(false);
+            {
+                // The staged file may have a different owner or group than the destination.
+                await session.ChmodAsync(stage, mode & ~(UnixFileMode.SetUser | UnixFileMode.SetGroup), cancellationToken)
+                    .ConfigureAwait(false);
+            }
 
             var expected = verifyCurrent
                 ? new FileRevision(current.HasValue ? Convert.ToHexString(SHA256.HashData(current.Value.Span)) : null)
                 : null;
-            published = await session.PublishStagedFileAsync(stage, path, expected, cancellationToken).ConfigureAwait(false);
+            published = await session.PublishStagedFileAsync(stage, path, expected, preserveStagedAccess: access is NtfsFileAccess,
+                cancellationToken).ConfigureAwait(false);
             if (!published)
                 throw new StepException("FILE_CHANGED", "The target file changed while the transform was staged.");
         }
@@ -316,6 +322,14 @@ internal sealed partial class PipelineRun
         }
 
         RequireValues(host, node.RestartOnChange);
+        if (!Planning && settingsRequireRestart && state == ServiceState.Running && node.DesiredState == ServiceState.Running)
+        {
+            await ExecuteServiceAction(host, service, ServiceAction.Stop, state).ConfigureAwait(false);
+            // A retry starts this service after it verifies or reapplies the new settings.
+            host.Stopped.Remove(service.Name);
+            state = ServiceState.Stopped;
+        }
+
         var action = node.DesiredState switch
         {
             ServiceState.Stopped when state != ServiceState.Stopped => ServiceAction.Stop,
@@ -370,30 +384,24 @@ internal sealed partial class PipelineRun
         ServiceAction? action, ServiceState prior, ValueRef<ChangeResult> output)
     {
         if (!Planning && action.HasValue)
-        {
-            var stopping = action.Value == ServiceAction.Stop;
-            if (stopping && prior == ServiceState.Running)
-                host.Stopped[service.Name] = service;
-
-            try
-            {
-                await RunCommand(host, TargetCommands.ChangeService(service, action.Value), "SERVICE_ACTION",
-                    "The service action failed.").ConfigureAwait(false);
-                var state = await ReadService(host, service).ConfigureAwait(false);
-                if (state != (stopping ? ServiceState.Stopped : ServiceState.Running))
-                    throw new StepException("SERVICE_VERIFY", "The service did not reach its expected state.");
-            }
-            catch (Exception exception) when (stopping && !cancellationToken.IsCancellationRequested &&
-                exception is not StepException { Code: "SERVICE_ACTION" })
-            {
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                await RecoverHostStops(host, cleanup.Token).ConfigureAwait(false);
-                throw;
-            }
-            if (!stopping)
-                host.Stopped.Remove(service.Name);
-        }
+            await ExecuteServiceAction(host, service, action.Value, prior).ConfigureAwait(false);
         return SetChange(host, output, action.HasValue);
+    }
+
+    private async Task ExecuteServiceAction(HostContext host, ServiceSpec service, ServiceAction action, ServiceState prior)
+    {
+        var stopping = action == ServiceAction.Stop;
+        if (stopping && prior == ServiceState.Running)
+            host.Stopped[service.Name] = service;
+
+        await RunCommand(host, TargetCommands.ChangeService(service, action), "SERVICE_ACTION",
+            "The service action failed.").ConfigureAwait(false);
+        var state = await ReadService(host, service).ConfigureAwait(false);
+        if (state != (stopping ? ServiceState.Stopped : ServiceState.Running))
+            throw new StepException("SERVICE_VERIFY", "The service did not reach its expected state.");
+
+        if (!stopping)
+            host.Stopped.Remove(service.Name);
     }
 
     private async Task RecoverStops(IEnumerable<HostContext> hosts, string[] path)

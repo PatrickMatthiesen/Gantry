@@ -1,7 +1,9 @@
+using System.Text;
 using System.Text.Json;
 using YamlDotNet.Core;
 using YamlDotNet.Core.Events;
 using YamlDotNet.RepresentationModel;
+using Tokens = YamlDotNet.Core.Tokens;
 
 namespace Gantry.Cli.Pipelines;
 
@@ -32,15 +34,17 @@ public static class AdGuardReconciler
         var rewrites = filters is null ? null : Child<YamlSequenceNode>(filters, "rewrites");
         var rewriteEnd = rewrites is null ? 0 : CollectionEnd(sourceYaml, rewrites.Start);
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var reconciled = new List<YamlNode>();
+        var reconciled = new List<(int? Original, YamlNode Node, bool Reformat)>();
         var changed = false;
         var replaceSequence = false;
         var edits = new List<(int Start, int End, string Text)>();
 
         if (rewrites is not null)
         {
-            foreach (var node in rewrites.Children)
+            for (var index = 0; index < rewrites.Children.Count; index++)
             {
+                var node = rewrites.Children[index];
+                var reformat = false;
                 if (node is not YamlMappingNode item
                     || Child<YamlScalarNode>(item, "domain")?.Value is not { } domain
                     || Child<YamlScalarNode>(item, "answer") is not { Value: { } answer } answerNode)
@@ -69,13 +73,13 @@ public static class AdGuardReconciler
                             edits.Add((Index(answerNode.Start), Index(answerNode.End), JsonSerializer.Serialize(entry.Answer)));
                         }
                         else
-                            replaceSequence = true;
+                            replaceSequence = reformat = true;
                         item = WithChild(item, "answer", Scalar(entry.Answer));
                         changed = true;
                     }
                 }
 
-                reconciled.Add(item);
+                reconciled.Add((index, item, reformat));
             }
         }
 
@@ -84,11 +88,11 @@ public static class AdGuardReconciler
             if (seen.Contains(key))
                 continue;
 
-            reconciled.Add(new YamlMappingNode
+            reconciled.Add((null, new YamlMappingNode
             {
                 { "domain", Scalar(rewrite.Domain) },
                 { "answer", Scalar(rewrite.Answer) }
-            });
+            }, true));
             replaceSequence = changed = true;
         }
 
@@ -98,46 +102,149 @@ public static class AdGuardReconciler
         if (filters is not null && filters.Start.Index < Key(root, "filtering").End.Index ||
             rewrites is not null && rewrites.Start.Index < Key(filters!, "rewrites").End.Index)
             throw new FormatException("Declare filtering and its rewrites directly to update them.");
-        if (!replaceSequence)
-        {
-            foreach (var (start, end, text) in edits.OrderByDescending(edit => edit.Start))
-                sourceYaml = sourceYaml[..start] + text + sourceYaml[end..];
-            return sourceYaml;
-        }
-
-        var updated = Flow(new YamlSequenceNode(reconciled));
-        using var output = new StringWriter();
-        new YamlStream(new YamlDocument(updated)).Save(output, assignAnchors: false);
-        var sequence = output.ToString().Trim();
-        if (sequence.EndsWith("...", StringComparison.Ordinal))
-            sequence = sequence[..^3].TrimEnd();
-        sequence = string.Join(' ', sequence.Split('\n', StringSplitOptions.TrimEntries));
         var newline = sourceYaml.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-
         if (rewrites is null)
-            return InsertField(sourceYaml, filters ?? root, filters is null ? "filtering: {rewrites: " + sequence + "}" :
-                "rewrites: " + sequence, newline);
+        {
+            var sequence = "[" + string.Join(", ", reconciled.Select(entry => Serialize(entry.Node))) + "]";
+            return Validate(InsertField(sourceYaml, filters ?? root, filters is null
+                ? "filtering: {rewrites: " + sequence + "}" : "rewrites: " + sequence, newline));
+        }
 
         var startIndex = Index(rewrites.Start);
-        var endIndex = rewriteEnd;
-        if (rewrites.Style == SequenceStyle.Flow)
+        var block = rewrites.Style == SequenceStyle.Block;
+        var start = block ? LineStart(sourceYaml, startIndex) : startIndex;
+        var end = block ? TrimBlockEnd(sourceYaml, rewriteEnd, start) : rewriteEnd + 1;
+        if (sourceYaml[startIndex] != (block ? '-' : '['))
+            throw new FormatException("The AdGuard rewrites must be declared under filtering.");
+
+        var scanner = new Scanner(new StringReader(sourceYaml), skipComments: false);
+        var tokens = new List<Tokens.Token>();
+        while (scanner.MoveNext())
         {
-            if (sourceYaml[startIndex] != '[')
-                throw new FormatException("The AdGuard rewrites must be declared under filtering.");
-            return sourceYaml[..startIndex] + sequence + sourceYaml[endIndex..];
+            if (scanner.Current is { } token && token.Start.Index >= startIndex && token.Start.Index < end)
+                tokens.Add(token);
+        }
+        if (tokens.Any(token => token is Tokens.Anchor))
+            throw new FormatException("Declare anchors outside filtering.rewrites to update the sequence.");
+        if (!replaceSequence)
+            return Validate(ApplyEdits(sourceYaml, 0, sourceYaml.Length, edits));
+
+        var originals = block
+            ? tokens.OfType<Tokens.BlockEntry>().Where(token => token.Start.Column == rewrites.Start.Column)
+                .Select(token => LineStart(sourceYaml, Index(token.Start))).ToArray()
+            : FlowEntryStarts(sourceYaml, startIndex);
+        if (originals.Length != rewrites.Children.Count)
+            throw new FormatException("Could not locate each AdGuard rewrite.");
+
+        var comments = tokens.OfType<Tokens.Comment>().ToArray();
+        var indent = new string(' ', block ? startIndex - start : IndexColumn(Key(filters!, "rewrites").Start) + 2);
+        var replacement = new StringBuilder();
+        if (!block)
+        {
+            replacement.Append('[').Append(newline);
+            foreach (var comment in comments.Where(comment => originals.Length == 0 || Index(comment.Start) < originals[0]))
+                replacement.Append(indent).Append(CommentText(comment)).Append(newline);
+        }
+        var survivors = reconciled.Where(entry => entry.Original.HasValue).ToDictionary(entry => entry.Original!.Value);
+        for (var index = 0; index < originals.Length; index++)
+        {
+            var entryStart = originals[index];
+            var entryEnd = index + 1 < originals.Length ? originals[index + 1] : end;
+            if (survivors.TryGetValue(index, out var entry))
+            {
+                if (block && !entry.Reformat)
+                {
+                    replacement.Append(ApplyEdits(sourceYaml, entryStart, entryEnd, edits));
+                    if (replacement[^1] != '\n')
+                        replacement.Append(newline);
+                    continue;
+                }
+                var entryComments = comments.Where(comment => Index(comment.Start) >= entryStart && Index(comment.Start) < entryEnd);
+                AppendEntry(entry.Node, entryComments);
+            }
+            else
+            {
+                foreach (var comment in comments.Where(comment => !comment.IsInline &&
+                    Index(comment.Start) >= entryStart && Index(comment.Start) < entryEnd))
+                    replacement.Append(indent).Append(CommentText(comment)).Append(newline);
+            }
+        }
+        foreach (var entry in reconciled.Where(entry => entry.Original is null))
+            AppendEntry(entry.Node, []);
+
+        if (!block)
+            replacement.Append(indent).Append(']');
+        else if (reconciled.Count == 0)
+            replacement.Append(' ', Math.Max(indent.Length, IndexColumn(Key(filters!, "rewrites").Start) + 1)).Append("[]").Append(newline);
+        return Validate(sourceYaml[..start] + replacement + sourceYaml[end..]);
+
+        void AppendEntry(YamlNode node, IEnumerable<Tokens.Comment> entryComments)
+        {
+            replacement.Append(indent).Append(block ? "- " : "").Append(Serialize(node));
+            if (!block)
+                replacement.Append(',');
+            var firstComment = true;
+            foreach (var comment in entryComments)
+            {
+                replacement.Append(firstComment ? " " : indent).Append(CommentText(comment)).Append(newline);
+                firstComment = false;
+            }
+            if (firstComment)
+                replacement.Append(newline);
         }
 
-        if (sourceYaml[startIndex] != '-')
-            throw new FormatException("The AdGuard rewrites must be declared under filtering.");
-        var startOfLine = LineStart(sourceYaml, startIndex);
-        var endOfBlock = TrimBlockEnd(sourceYaml, endIndex, startOfLine);
-        var rewritesKey = Key(filters!, "rewrites");
-        var indent = new string(' ', Math.Max(startIndex - startOfLine, checked((int)rewritesKey.Start.Column + 1)));
-        var comments = sourceYaml[startOfLine..endOfBlock].Split('\n')
-            .Where(line => line.TrimStart().StartsWith('#'));
-        var replacement = string.Concat(comments.Select(line => line.TrimEnd('\r') + newline)) +
-            indent + sequence + newline;
-        return sourceYaml[..startOfLine] + replacement + sourceYaml[endOfBlock..];
+        ReadOnlySpan<char> CommentText(Tokens.Comment comment) =>
+            sourceYaml.AsSpan(Index(comment.Start), Index(comment.End) - Index(comment.Start));
+    }
+
+    private static int[] FlowEntryStarts(string source, int start)
+    {
+        var parser = new Parser(new StringReader(source));
+        var depth = 0;
+        var starts = new List<int>();
+        while (parser.MoveNext())
+        {
+            var current = parser.Current!;
+            if (depth == 0)
+            {
+                if (current is SequenceStart && Index(current.Start) == start)
+                    depth = 1;
+                continue;
+            }
+            if (depth == 1 && current is NodeEvent or AnchorAlias)
+                starts.Add(Index(current.Start));
+            depth += current.NestingIncrease;
+            if (depth == 0)
+                return starts.ToArray();
+        }
+        throw new FormatException("The AdGuard rewrites have no closing boundary.");
+    }
+
+    private static string ApplyEdits(string source, int start, int end, List<(int Start, int End, string Text)> edits)
+    {
+        var result = source[start..end];
+        foreach (var edit in edits.Where(edit => edit.Start >= start && edit.End <= end).OrderByDescending(edit => edit.Start))
+            result = result[..(edit.Start - start)] + edit.Text + result[(edit.End - start)..];
+        return result;
+    }
+
+    private static string Validate(string yaml)
+    {
+        var stream = new YamlStream();
+        stream.Load(new StringReader(yaml));
+        if (stream.Documents.Count != 1)
+            throw new FormatException("The updated AdGuard configuration must contain one YAML document.");
+        return yaml;
+    }
+
+    private static string Serialize(YamlNode node)
+    {
+        using var output = new StringWriter();
+        new YamlStream(new YamlDocument(Flow(node, new(ReferenceEqualityComparer.Instance)))).Save(output, assignAnchors: false);
+        var yaml = output.ToString().Trim();
+        if (yaml.EndsWith("...", StringComparison.Ordinal))
+            yaml = yaml[..^3].TrimEnd();
+        return string.Join(' ', yaml.Split('\n', StringSplitOptions.TrimEntries));
     }
 
     private static string InsertField(string source, YamlMappingNode map, string field, string newline)
@@ -145,9 +252,9 @@ public static class AdGuardReconciler
         var end = CollectionEnd(source, map.Start);
         if (map.Style == MappingStyle.Flow)
         {
-            if (end == 0 || source[end - 1] != '}')
+            if (end >= source.Length || source[end] != '}')
                 throw new FormatException("The AdGuard mapping is missing its closing brace.");
-            return source[..(end - 1)] + (map.Children.Count == 0 ? "" : ", ") + field + source[(end - 1)..];
+            return source[..end] + (map.Children.Count == 0 ? "" : ", ") + field + source[end..];
         }
 
         var start = Index(map.Start);
@@ -195,18 +302,30 @@ public static class AdGuardReconciler
     private static int LineStart(string source, int index) => index <= 0 ? 0 : source.LastIndexOf('\n', index - 1) + 1;
     private static int Index(Mark mark) => checked((int)mark.Index);
 
-    private static YamlNode Flow(YamlNode node) => node switch
+    private static int IndexColumn(Mark mark) => checked((int)mark.Column - 1);
+
+    private static YamlNode Flow(YamlNode node, HashSet<YamlNode> ancestors)
     {
-        YamlSequenceNode sequence => new YamlSequenceNode(sequence.Children.Select(Flow)) { Style = SequenceStyle.Flow },
-        YamlMappingNode map => new YamlMappingNode(map.Children.Select(pair =>
-            new KeyValuePair<YamlNode, YamlNode>(Flow(pair.Key), Flow(pair.Value)))) { Style = MappingStyle.Flow },
-        YamlScalarNode scalar => new YamlScalarNode(scalar.Value)
+        if (!ancestors.Add(node))
+            throw new FormatException("An AdGuard rewrite contains a recursive YAML alias.");
+
+        var result = node switch
         {
-            Style = scalar.Style is ScalarStyle.Any or ScalarStyle.Plain ? ScalarStyle.Plain : ScalarStyle.DoubleQuoted,
-            Tag = scalar.Tag
-        },
-        _ => throw new FormatException("Invalid AdGuard rewrite.")
-    };
+            YamlSequenceNode sequence => (YamlNode)new YamlSequenceNode(sequence.Children.Select(child => Flow(child, ancestors)))
+                { Style = SequenceStyle.Flow, Tag = sequence.Tag },
+            YamlMappingNode map => new YamlMappingNode(map.Children.Select(pair =>
+                new KeyValuePair<YamlNode, YamlNode>(Flow(pair.Key, ancestors), Flow(pair.Value, ancestors))))
+                { Style = MappingStyle.Flow, Tag = map.Tag },
+            YamlScalarNode scalar => new YamlScalarNode(scalar.Value)
+            {
+                Style = scalar.Style is ScalarStyle.Any or ScalarStyle.Plain ? ScalarStyle.Plain : ScalarStyle.DoubleQuoted,
+                Tag = scalar.Tag
+            },
+            _ => throw new FormatException("Invalid AdGuard rewrite.")
+        };
+        ancestors.Remove(node);
+        return result;
+    }
 
     private static YamlMappingNode WithChild(YamlMappingNode map, string key, YamlNode value)
     {

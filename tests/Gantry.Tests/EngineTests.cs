@@ -668,6 +668,157 @@ public sealed class EngineTests
         Assert.All(host.Sessions, session => Assert.True(session.IsDisposed));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NonzeroServiceStopRecoversAndReportsRecoveryFailure(bool recoverySucceeds)
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        var starts = 0;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Script.StartsWith("systemctl stop", StringComparison.Ordinal))
+            {
+                host.Services[AdGuard.Name] = ServiceState.Stopped;
+                return Respond(1);
+            }
+            if (command.Script.StartsWith("systemctl start", StringComparison.Ordinal))
+            {
+                starts++;
+                return recoverySucceeds ? Pass() : Respond(1);
+            }
+            return Pass();
+        };
+        var pipeline = PipelineBuilder.Build("recover failed stop", graph =>
+            graph.ServiceAction(graph.Platform.Linux(AdGuard), ServiceAction.Stop));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_ACTION");
+        Assert.Equal(!recoverySucceeds, result.Diagnostics.Any(diagnostic => diagnostic.Code == "SERVICE_RECOVERY"));
+        Assert.Equal(1, starts);
+        Assert.Equal(recoverySucceeds ? ServiceState.Running : ServiceState.Stopped, host.Services[AdGuard.Name]);
+    }
+
+    [Theory]
+    [InlineData(TargetOs.Linux)]
+    [InlineData(TargetOs.Windows)]
+    public async Task InterruptedServiceConfigUpdateStartsWithNewSettingsOnRetry(TargetOs os)
+    {
+        var fixture = new EngineFixture(os, "a");
+        var host = fixture.Hosts[0];
+        var linux = new SystemdServiceSpec("metrics", WorkingDirectory: "/new");
+        var windows = new WindowsServiceSpec("metrics", "NT AUTHORITY\\LocalService", WindowsServiceStartupType.Automatic);
+        const string name = "metrics";
+        host.Services[name] = ServiceState.Running;
+        var newSettings = os == TargetOs.Linux ? (ServiceSpec)linux : windows;
+        host.ServiceSettings[name] = os == TargetOs.Linux ? linux with { WorkingDirectory = "/old" } :
+            windows with { Account = "LocalSystem" };
+        using var cancellation = new CancellationTokenSource();
+        host.CommandHandler = (_, command, token) =>
+        {
+            if (command.Environment?.Values.Contains("service-settings-set") == true)
+            {
+                Assert.Equal(ServiceState.Stopped, host.Services[name]);
+                host.ServiceSettings[name] = newSettings;
+                cancellation.Cancel();
+                token.ThrowIfCancellationRequested();
+            }
+            return Pass();
+        };
+        var pipeline = PipelineBuilder.Build("reconfigure", graph =>
+            graph.ServiceEnsure(graph.Platform.Select(linux, windows), name: "Ensure metrics"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            fixture.Engine.ApplyAsync(fixture.Request(pipeline), cancellationToken: cancellation.Token));
+        Assert.Equal(ServiceState.Stopped, host.Services[name]);
+        Assert.Equal(newSettings, host.ServiceSettings[name]);
+
+        host.CommandHandler = null;
+        var retry = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(retry.Succeeded, Describe(retry.Diagnostics));
+        Assert.Equal(StepOutcome.Changed, Assert.Single(retry.Steps).Outcome);
+        Assert.Equal(ServiceState.Running, host.Services[name]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ElevatedOrdinaryWritesDoNotTransferSetIdBits(bool transform)
+    {
+        var target = new TargetHost("a", "a", TargetOs.Linux) { Elevate = true };
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(target);
+        const UnixFileMode ordinary = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        const string destination = "/program";
+        host.Files[destination] = Bytes("old");
+        host.Ownership[destination] = ("agent", "agent");
+        host.Modes[destination] = ordinary | UnixFileMode.SetUser | UnixFileMode.SetGroup;
+        var pipeline = PipelineBuilder.Build("write program", graph =>
+        {
+            var path = graph.Platform.Linux(destination);
+            if (transform)
+                graph.TransformFile(path, _ => Bytes("new"));
+            else
+                graph.WriteFile(path, Bytes("new"));
+        });
+        var engine = new GantryEngine(transport, new TrackingResolver());
+        var result = await engine.ApplyAsync(new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [target] }));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal("new", Encoding.UTF8.GetString(host.Files[destination]));
+        Assert.Equal(ordinary, host.Modes[destination]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SecretStageIsRemovedWhenItsReplyIsLost(bool cancel)
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        using var cancellation = new CancellationTokenSource();
+        string? stagedPath = null;
+        host.AfterFileStaging = async (path, token) =>
+        {
+            Assert.True(host.Files.ContainsKey(path));
+            stagedPath = path;
+            await host.Sessions.Last().DisposeAsync();
+            if (cancel)
+                cancellation.Cancel();
+            token.ThrowIfCancellationRequested();
+            throw new EndOfStreamException();
+        };
+        var pipeline = PipelineBuilder.Build("stage secret", graph =>
+            graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("test", "key"), graph.Platform.Linux(Private)));
+        var run = fixture.Engine.ApplyAsync(fixture.Request(pipeline), cancellationToken: cancellation.Token);
+
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        else
+            Assert.False((await run).Succeeded);
+        Assert.NotNull(stagedPath);
+        Assert.Empty(host.Files);
+        Assert.Equal(3, host.Sessions.Count);
+    }
+
+    [Fact]
+    public async Task CustomSecretProviderKindUsesTheHostResolver()
+    {
+        var fixture = new EngineFixture("a");
+        var pipeline = PipelineBuilder.Build("custom provider", graph =>
+            graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("test", "key"), graph.Platform.Linux(Private)));
+        var environment = fixture.Environment with { SecretProviders = [new SecretProviderConfig("test", "custom")] };
+        var result = await fixture.Engine.ApplyAsync(new EngineRequest(pipeline, environment));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal(fixture.Resolver.Content, Encoding.UTF8.GetString(fixture.Hosts[0].Files["/secret"]));
+    }
+
     [Fact]
     public async Task PlanDefersTransformOfAFileThatAnEarlierStepWillCreate()
     {
@@ -785,11 +936,11 @@ public sealed class EngineTests
                   vaultUri: http://insecure.example/secrets
             """);
         var environment = new SolutionLoader().LoadEnvironment(path);
-        var engineFixture = new EngineFixture(TargetOs.Windows, "windows");
         var graph = PipelineBuilder.Build("offline", pipeline =>
             pipeline.Scope(new AllTargets(), scope => scope.Session("Wrong shell", _ => { }, _ => { }, shell: ShellKind.Sh)));
 
-        var check = await engineFixture.Engine.CheckAsync(new EngineRequest(graph, environment));
+        var check = await new Gantry.Cli.GantryServiceFactory().Create(environment, skipSecrets: true)
+            .CheckAsync(new EngineRequest(graph, environment));
 
         Assert.False(check.Succeeded);
         Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SECRET_PROVIDER_CONFIG" && diagnostic.Line == 5);
@@ -798,7 +949,6 @@ public sealed class EngineTests
         Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SESSION_SHELL" &&
             diagnostic.Message.Contains("Wrong shell", StringComparison.Ordinal));
         Assert.All(check.Diagnostics, diagnostic => Assert.Equal(path, diagnostic.FilePath));
-        Assert.Empty(engineFixture.Hosts[0].Sessions);
     }
 
     [Fact]

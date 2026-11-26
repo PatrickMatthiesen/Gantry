@@ -19,12 +19,15 @@ public interface ITargetSession : IAsyncDisposable
 
     ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default);
 
+    /// <summary>Resolves the cleanup path before any staging files are created.</summary>
+    ValueTask<string> GetFileStagePathAsync(string destination, Guid token, CancellationToken cancellationToken = default);
+
     /// <summary>Writes through an exclusively created file in a private, same-volume staging directory.</summary>
-    ValueTask<string> StageFileAsync(string destination, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default);
+    ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default);
 
     /// <summary>Checks the expected revision and publishes under a target-side lock where supported.</summary>
     ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected,
-        CancellationToken cancellationToken = default);
+        bool preserveStagedAccess = false, CancellationToken cancellationToken = default);
 
     ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default);
 

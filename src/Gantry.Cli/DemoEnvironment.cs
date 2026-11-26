@@ -61,7 +61,7 @@ internal sealed class DemoEnvironment
             config.Id == secret.Provider
                 ? new Dictionary<string, string> { [secret.Key] = """{"token":"gantry-demo-metrics-token"}""" }
                 : new Dictionary<string, string>()));
-        return new GantryEngine(_transport, new CompositeSecretResolver(providers), skipSecrets);
+        return new GantryEngine(_transport, new CompositeSecretResolver(providers), skipSecrets, GantryServiceFactory.ValidateSecretProvider);
     }
 
     public Pipeline PipelineFor(Pipeline pipeline) => pipeline with { Body = [.. pipeline.Body.Select(Prepare)] };

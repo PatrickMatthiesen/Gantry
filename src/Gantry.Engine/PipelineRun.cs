@@ -35,6 +35,7 @@ internal sealed partial class PipelineRun(
         var selected = new HashSet<string>(StringComparer.Ordinal);
         CollectTargets(request.Pipeline.Body, inventory, selected);
         Report(ExecutionEventKind.RunStarted, path);
+        var succeeded = false;
         try
         {
             var connection = await Across(
@@ -52,6 +53,7 @@ internal sealed partial class PipelineRun(
                     .Select(target => _connected[target.Id]).ToArray();
                 var result = await Block(request.Pipeline.Body, hosts, new HashSet<string>(StringComparer.Ordinal), [], path, new FailurePolicy.Stop())
                     .ConfigureAwait(false);
+                succeeded = result.Succeeded;
                 foreach (var failure in result.Failures)
                     Record(failure, DiagnosticSeverity.Error);
             }
@@ -63,7 +65,7 @@ internal sealed partial class PipelineRun(
         }
         finally
         {
-            if (!Planning && cancellationToken.IsCancellationRequested)
+            if (!Planning && (!succeeded || cancellationToken.IsCancellationRequested))
                 await RecoverStops(_connected.Values, path).ConfigureAwait(false);
             await CloseSessions(_connected.Values, path).ConfigureAwait(false);
             Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));

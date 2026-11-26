@@ -7,14 +7,37 @@ namespace Gantry.Transport.Ssh;
 
 public sealed partial class SshTargetSession
 {
-    public async ValueTask<string> StageFileAsync(string destination, ReadOnlyMemory<byte> content,
+    public async ValueTask<string> GetFileStagePathAsync(string destination, Guid token,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
         var remote = SftpFilePath(destination);
-        var separator = remote.LastIndexOf('/');
-        var directory = $"{remote[..(separator + 1)]}.gantry-{Guid.NewGuid():N}";
-        var path = directory + "/file";
+        if (Target.Os == TargetOs.Windows)
+            remote = SftpFilePath(WindowsAbsolutePath(remote));
+        else
+        {
+            ValidateLinuxFilePath(remote);
+            if (!remote.StartsWith('/'))
+            {
+                var directory = await ExecuteFileAsync(new ShellCommand("printf '%s' \"$PWD\""), cancellationToken)
+                    .ConfigureAwait(false);
+                if (directory.ExitCode != 0 || !directory.StandardOutput.StartsWith('/'))
+                    throw new IOException("Could not determine the target working directory.");
+                remote = directory.StandardOutput.TrimEnd('/') + "/" + remote;
+            }
+        }
+
+        var stage = $"{remote[..(remote.LastIndexOf('/') + 1)]}.gantry-{token:N}/file";
+        return Target.Os == TargetOs.Windows ? WindowsAbsolutePath(stage) : ValidateLinuxFilePath(stage);
+    }
+
+    public async ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        var path = SftpFilePath(stagedPath);
+        var directory = StagingDirectory(path);
         if (Target.Os == TargetOs.Linux)
         {
             var result = await _fileShell.WriteFileAsync(new ShellCommand($$"""
@@ -26,41 +49,29 @@ public sealed partial class SshTargetSession
                     mkdir -- "$dir" || exit $?
                     trap 'rm -f -- "$dir/file"; rmdir -- "$dir"' EXIT
                     bash -o pipefail -c 'base64 -d | dd of="$1" conv=excl status=none' sh "$dir/file" || exit $?
-                    absolute=$(realpath -ms -- "$dir/file") || exit $?
                     trap - EXIT
-                    printf '%s' "$absolute"
                 )
                 """), content, cancellationToken).ConfigureAwait(false);
-            if (result.ExitCode != 0 || !result.StandardOutput.StartsWith('/'))
+            if (result.ExitCode != 0)
                 throw new IOException("Could not create the staged file.");
-            return result.StandardOutput;
+            return;
         }
 
         await RequireFileCommandAsync(WindowsStageDirectoryCommand(WindowsPath(directory)), cancellationToken).ConfigureAwait(false);
-        try
-        {
-            await using var handle = await GetSftp().OpenAsync(path, FileMode.CreateNew, FileAccess.Write, cancellationToken)
-                .ConfigureAwait(false);
-            await handle.WriteAsync(content, cancellationToken).ConfigureAwait(false);
-            await handle.FlushAsync(cancellationToken).ConfigureAwait(false);
-            return WindowsAbsolutePath(path);
-        }
-        catch
-        {
-            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            await DeleteStagedFileAsync(path, cleanup.Token).ConfigureAwait(false);
-            throw;
-        }
+        await using var handle = await GetSftp().OpenAsync(path, FileMode.CreateNew, FileAccess.Write, cancellationToken)
+            .ConfigureAwait(false);
+        await handle.WriteAsync(content, cancellationToken).ConfigureAwait(false);
+        await handle.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath,
-        FileRevision? expected, CancellationToken cancellationToken = default)
+        FileRevision? expected, bool preserveStagedAccess = false, CancellationToken cancellationToken = default)
     {
         if (expected?.Sha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)))
             throw new ArgumentException("Expected a SHA-256 digest.", nameof(expected));
         var command = Target.Os == TargetOs.Linux
             ? LinuxPublishCommand(stagedPath, destinationPath, expected)
-            : WindowsPublishCommand(WindowsPath(stagedPath), WindowsPath(destinationPath), expected);
+            : WindowsPublishCommand(WindowsPath(stagedPath), WindowsPath(destinationPath), expected, preserveStagedAccess);
         var result = await ExecuteFileAsync(command, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode == 0 && result.StandardOutput.Trim() is "published" or "changed")
             return result.StandardOutput.Trim() == "published";
@@ -70,16 +81,35 @@ public sealed partial class SshTargetSession
     public async ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default)
     {
         var remote = SftpFilePath(stagedPath);
-        var directory = remote[..remote.LastIndexOf('/')];
-        if (!directory[(directory.LastIndexOf('/') + 1)..].StartsWith(".gantry-", StringComparison.Ordinal) ||
-            remote[(remote.LastIndexOf('/') + 1)..] != "file")
-            throw new ArgumentException("Expected a private staging file.", nameof(stagedPath));
-
+        var directory = StagingDirectory(remote);
         var script = Target.Os == TargetOs.Linux
-            ? $"rm -f -- {LinuxPath(remote)} && if [ -d {LinuxPath(directory)} ]; then rmdir -- {LinuxPath(directory)}; fi"
+            ? $$"""
+                (
+                    dir={{LinuxPath(directory)}}
+                    {{TrustedLinuxParent}}
+                    verify_parent "$(dirname -- "$dir")" || exit 45
+                    test ! -L "$dir" || exit 45
+                    if [ -d "$dir" ]; then rm -f -- "$dir/file" && rmdir -- "$dir"; fi
+                )
+                """
             : WindowsScript($"if ([IO.Directory]::Exists({WindowsPath(directory)})) {{ " +
+                $"$item = Get-Item -LiteralPath {WindowsPath(directory)} -Force; " +
+                "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid staging directory.' }; " +
                 $"[IO.File]::Delete({WindowsPath(remote)}); [IO.Directory]::Delete({WindowsPath(directory)}, $false) }}");
         await RequireFileCommandAsync(new ShellCommand(script), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static string StagingDirectory(string path)
+    {
+        var separator = path.LastIndexOf('/');
+        if (separator < 0 || path[(separator + 1)..] != "file")
+            throw new ArgumentException("Expected a private staging file.", nameof(path));
+        var directory = path[..separator];
+        var name = directory[(directory.LastIndexOf('/') + 1)..];
+        if (!name.StartsWith(".gantry-", StringComparison.Ordinal) ||
+            !Guid.TryParseExact(name.AsSpan(8), "N", out _))
+            throw new ArgumentException("Expected a private staging directory.", nameof(path));
+        return directory;
     }
 
     // A private directory stays private only if an untrusted account cannot replace its path.
@@ -144,7 +174,8 @@ public sealed partial class SshTargetSession
             finally { $current.Dispose() }
             """));
 
-    internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected) =>
+    internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected,
+        bool preserveStagedAccess = false) =>
         new(WindowsScript($$"""
             $source = [IO.Path]::GetFullPath({{source}})
             $destination = [IO.Path]::GetFullPath({{destination}})
@@ -175,6 +206,11 @@ public sealed partial class SshTargetSession
                 if (![Gantry.AtomicFile]::Move($source, $destination, 1)) {
                     throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
                 }
+                {{(preserveStagedAccess ? "" : """
+                    # Reset after the rename so the inheritance source is the destination directory.
+                    & icacls.exe $destination /reset /Q | Out-Null
+                    if ($LASTEXITCODE -ne 0) { throw 'Could not inherit destination file permissions.' }
+                    """)}}
                 'published'
             } finally {
                 if ($locked) { $mutex.ReleaseMutex() }
@@ -285,7 +321,14 @@ public sealed partial class SshTargetSession
         return _fileShell.ExecuteAsync(command, cancellationToken: token);
     }
 
-    private static string LinuxPath(string path) => ShellProtocol.QuoteSh(path);
+    private static string LinuxPath(string path) => ShellProtocol.QuoteSh(ValidateLinuxFilePath(path));
+
+    private static string ValidateLinuxFilePath(string path)
+    {
+        if (path.Any(char.IsControl))
+            throw new ArgumentException("A Linux file path cannot contain control characters.", nameof(path));
+        return path;
+    }
 
     private string WindowsAbsolutePath(string path)
     {

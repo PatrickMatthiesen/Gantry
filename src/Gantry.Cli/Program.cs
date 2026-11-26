@@ -20,7 +20,7 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
     private readonly ConcurrentDictionary<(string Solution, string Environment), DemoEnvironment> _demos = new();
 
     public IGantryEngine Create(EnvironmentConfig environment, bool skipSecrets) =>
-        new GantryEngine(new SshTargetTransport(), new ConfiguredSecrets(environment.SecretProviders), skipSecrets);
+        new GantryEngine(new SshTargetTransport(), new ConfiguredSecrets(environment.SecretProviders), skipSecrets, ValidateSecretProvider);
 
     internal (Pipeline Pipeline, IGantryEngine Engine) CreateDemo(
         string solution, EnvironmentConfig environment, Pipeline pipeline, bool skipSecrets)
@@ -29,6 +29,32 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
         var demo = _demos.AddOrUpdate(key, _ => new DemoEnvironment(environment),
             (_, existing) => existing.MatchesInventory(environment) ? existing : new DemoEnvironment(environment));
         return (demo.PipelineFor(pipeline), demo.CreateEngine(environment, skipSecrets));
+    }
+
+    internal static SecretProviderValidationError? ValidateSecretProvider(SecretProviderConfig provider)
+    {
+        switch (provider.Kind)
+        {
+            case "env":
+                return provider.Settings.TryGetValue("prefix", out var prefix) && prefix is not string
+                    ? Invalid("prefix", "must be a string") : null;
+            case "file":
+                return provider.Settings.GetValueOrDefault("rootDirectory") is not string directory ||
+                    !Path.IsPathFullyQualified(directory) || directory.Contains('\0')
+                    ? Invalid("rootDirectory", "must be an absolute directory path") : null;
+            case "azureKeyVault":
+            case "azure-key-vault":
+                return provider.Settings.GetValueOrDefault("vaultUri") is not string address ||
+                    !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                    string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
+                    uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/"
+                    ? Invalid("vaultUri", "must be an HTTPS vault endpoint") : null;
+            default:
+                return new($"Secret provider '{provider.Id}' has an unsupported kind.");
+        }
+
+        SecretProviderValidationError Invalid(string key, string requirement) =>
+            new($"Secret provider '{provider.Id}' setting '{key}' {requirement}.", key);
     }
 
     // Check never resolves secrets. Defer provider construction so it only needs the manifest.
