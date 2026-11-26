@@ -126,6 +126,8 @@ public static class AdGuardReconciler
         }
         if (tokens.Any(token => token is Tokens.Anchor))
             throw new FormatException("Declare anchors outside filtering.rewrites to update the sequence.");
+        if (!block && replaceSequence && tokens.Any(token => token is Tokens.AnchorAlias))
+            throw new FormatException("Declare flow rewrites directly before replacing the sequence.");
         if (!replaceSequence)
             return Validate(ApplyEdits(sourceYaml, 0, sourceYaml.Length, edits));
 

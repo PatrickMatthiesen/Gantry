@@ -35,7 +35,6 @@ internal sealed partial class PipelineRun(
         var selected = new HashSet<string>(StringComparer.Ordinal);
         CollectTargets(request.Pipeline.Body, inventory, selected);
         Report(ExecutionEventKind.RunStarted, path);
-        var succeeded = false;
         try
         {
             var connection = await Across(
@@ -53,7 +52,6 @@ internal sealed partial class PipelineRun(
                     .Select(target => _connected[target.Id]).ToArray();
                 var result = await Block(request.Pipeline.Body, hosts, new HashSet<string>(StringComparer.Ordinal), [], path, new FailurePolicy.Stop())
                     .ConfigureAwait(false);
-                succeeded = result.Succeeded;
                 foreach (var failure in result.Failures)
                     Record(failure, DiagnosticSeverity.Error);
             }
@@ -65,7 +63,7 @@ internal sealed partial class PipelineRun(
         }
         finally
         {
-            if (!Planning && (!succeeded || cancellationToken.IsCancellationRequested))
+            if (!Planning)
                 await RecoverStops(_connected.Values, path).ConfigureAwait(false);
             await CloseSessions(_connected.Values, path).ConfigureAwait(false);
             Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));
@@ -528,24 +526,32 @@ internal sealed partial class PipelineRun(
     }
 
     private sealed class HostContext(
-        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values, Dictionary<string, ServiceSpec> stopped,
-        PlanState plan, ShellState shell) : IValueReader
+        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values,
+        Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan, ShellState shell) : IValueReader
     {
         private static readonly object Deferred = new();
 
         public HostContext(ITargetSession session) : this(session, session, [], new Dictionary<string, ServiceSpec>(Comparer(session)),
-            new PlanState(Comparer(session)), new ShellState()) { }
+            new Dictionary<string, ServiceSpec>(Comparer(session)), new PlanState(Comparer(session)), new ShellState()) { }
 
         public ITargetSession Session { get; } = session;
         public ITargetSession ControlSession { get; } = controlSession;
         public TargetOs Os => Session.Target.Os;
         public string Id => Session.Target.Id;
         public Dictionary<string, ServiceSpec> Stopped { get; } = stopped;
+        // Includes confirmed temporary stops until the enclosing settings change finishes.
+        public Dictionary<string, ServiceSpec> UncertainStops { get; } = uncertainStops;
         public PlanState Plan { get; } = plan;
         public ShellState Shell { get; } = shell;
 
+        public void ForgetStop(string name)
+        {
+            Stopped.Remove(name);
+            UncertainStops.Remove(name);
+        }
+
         public HostContext Fork(ITargetSession? child = null, ShellState? childState = null) =>
-            new(child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, Plan,
+            new(child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, UncertainStops, Plan,
                 child is null ? Shell : childState ?? new ShellState());
 
         public void Set(ValueRef reference, object? value) => values[reference] = value;

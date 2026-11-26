@@ -78,7 +78,10 @@ public sealed partial class SshTargetSession
         throw new IOException("Could not publish the staged file atomically.");
     }
 
-    public async ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default)
+    public ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default) =>
+        RequireFileCommandAsync(DeleteStagedFileCommand(stagedPath), cancellationToken);
+
+    private ShellCommand DeleteStagedFileCommand(string stagedPath)
     {
         var remote = SftpFilePath(stagedPath);
         var directory = StagingDirectory(remote);
@@ -96,7 +99,7 @@ public sealed partial class SshTargetSession
                 $"$item = Get-Item -LiteralPath {WindowsPath(directory)} -Force; " +
                 "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid staging directory.' }; " +
                 $"[IO.File]::Delete({WindowsPath(remote)}); [IO.Directory]::Delete({WindowsPath(directory)}, $false) }}");
-        await RequireFileCommandAsync(new ShellCommand(script), cancellationToken).ConfigureAwait(false);
+        return new ShellCommand(script);
     }
 
     private static string StagingDirectory(string path)
@@ -202,15 +205,18 @@ public sealed partial class SshTargetSession
                     if ($actual -ine '{{expected.Sha256}}') { 'changed'; return }
                     """)}}
                 {{WindowsNativeFile}}
+                {{(preserveStagedAccess ? "" : """
+                    # An empty sibling receives the destination directory's file inheritance.
+                    $parent = [IO.Path]::GetDirectoryName($destination)
+                    $reference = [IO.Path]::Combine($parent, '.gantry-acl-' + [Guid]::NewGuid().ToString('N'))
+                    $file = [IO.FileStream]::new($reference, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+                    try { [Gantry.AtomicFile]::SetInheritedDacl($source, $file.SafeFileHandle) }
+                    finally { $file.Dispose() }
+                    """)}}
                 # REPLACE_EXISTING, without COPY_ALLOWED. This renames the staged file with its own DACL.
                 if (![Gantry.AtomicFile]::Move($source, $destination, 1)) {
                     throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
                 }
-                {{(preserveStagedAccess ? "" : """
-                    # Reset after the rename so the inheritance source is the destination directory.
-                    & icacls.exe $destination /reset /Q | Out-Null
-                    if ($LASTEXITCODE -ne 0) { throw 'Could not inherit destination file permissions.' }
-                    """)}}
                 'published'
             } finally {
                 if ($locked) { $mutex.ReleaseMutex() }
@@ -224,6 +230,7 @@ public sealed partial class SshTargetSession
         using System;
         using System.ComponentModel;
         using System.Runtime.InteropServices;
+        using Microsoft.Win32.SafeHandles;
 
         namespace Gantry
         {
@@ -251,6 +258,34 @@ public sealed partial class SshTargetSession
                 [DllImport("kernel32.dll", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode,
                     SetLastError = true, ExactSpelling = true)]
                 public static extern bool Move(string source, string destination, uint flags);
+
+                [DllImport("advapi32.dll", EntryPoint = "SetFileSecurityW", CharSet = CharSet.Unicode,
+                    SetLastError = true, ExactSpelling = true)]
+                private static extern bool SetFileSecurity(string path, uint information, IntPtr descriptor);
+
+                [DllImport("advapi32.dll")]
+                private static extern int GetSecurityInfo(SafeFileHandle handle, int objectType, uint information,
+                    IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl, out IntPtr descriptor);
+
+                public static void SetInheritedDacl(string path, SafeFileHandle reference)
+                {
+                    const int fileObject = 1;
+                    const uint dacl = 0x00000004;
+                    const uint unprotectedDacl = 0x20000000;
+                    IntPtr descriptor;
+                    var result = GetSecurityInfo(reference, fileObject, dacl, IntPtr.Zero, IntPtr.Zero,
+                        IntPtr.Zero, IntPtr.Zero, out descriptor);
+                    if (result != 0)
+                        throw new Win32Exception(result);
+
+                    try
+                    {
+                        // Apply the prepared DACL directly without inheriting from the staging directory.
+                        if (!SetFileSecurity(path, dacl | unprotectedDacl, descriptor))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                    finally { LocalFree(descriptor); }
+                }
 
                 public static void CreatePrivateDirectory(string path, string userSid)
                 {

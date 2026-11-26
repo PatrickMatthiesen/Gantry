@@ -107,7 +107,31 @@ public sealed partial class SshTargetSession : ITargetSession
         finally
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            await DeleteStagedFileAsync(staged, cleanup.Token).ConfigureAwait(false);
+            try
+            {
+                if (!_fileShell.IsClosed)
+                {
+                    try
+                    {
+                        await DeleteStagedFileAsync(staged, cleanup.Token).ConfigureAwait(false);
+                    }
+                    catch (Exception) when (_fileShell.IsClosed)
+                    {
+                        // The channel closed during cleanup. Retry on a fresh channel.
+                    }
+                }
+
+                if (_fileShell.IsClosed)
+                {
+                    await using var fresh = await _openShell(_fileShell.Shell, cleanup.Token).ConfigureAwait(false);
+                    await fresh.ExecuteAsync(DeleteStagedFileCommand(staged), cancellationToken: cleanup.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch (Exception)
+            {
+                // Cleanup is best-effort and must preserve the original write exception.
+            }
         }
     }
 

@@ -703,10 +703,114 @@ public sealed class EngineTests
         Assert.Equal(recoverySucceeds ? ServiceState.Running : ServiceState.Stopped, host.Services[AdGuard.Name]);
     }
 
+    [Fact]
+    public async Task SuccessfulStopStaysStoppedWhenAnotherHostFails()
+    {
+        var fixture = new EngineFixture("a", "b");
+        var stopped = fixture.Hosts[0];
+        var failed = fixture.Hosts[1];
+        stopped.Services[AdGuard.Name] = ServiceState.Running;
+        failed.CommandHandler = (_, command, _) => command.Script == "fail" ? Respond(1) : Pass();
+        var pipeline = PipelineBuilder.Build("intentional stop", graph =>
+        {
+            graph.Scope(new HostSelector("a"), scope => scope.ServiceAction(scope.Platform.Linux(AdGuard), ServiceAction.Stop));
+            graph.Scope(new HostSelector("b"), scope => scope.ExecWrite(new ShellCommand("fail")));
+        });
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(ServiceState.Stopped, stopped.Services[AdGuard.Name]);
+    }
+
+    [Fact]
+    public async Task RecoveredRescueStillRestoresAnUncertainStop()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Script.StartsWith("systemctl stop", StringComparison.Ordinal))
+            {
+                host.Services[AdGuard.Name] = ServiceState.Stopped;
+                throw new EndOfStreamException();
+            }
+            return command.Script == "rescue" ? Respond(0) : Pass();
+        };
+        var pipeline = PipelineBuilder.Build("uncertain stop", graph => graph.Scope(new AllTargets(),
+            scope => scope.ServiceAction(scope.Platform.Linux(AdGuard), ServiceAction.Stop),
+            onFailure: StepBuilder.Rescue(rescue => rescue.ExecWrite(new ShellCommand("rescue")), RescueReport.Recovered)));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Contains(result.Steps, step => step.Outcome == StepOutcome.Recovered);
+        Assert.Equal(ServiceState.Running, host.Services[AdGuard.Name]);
+    }
+
     [Theory]
     [InlineData(TargetOs.Linux)]
     [InlineData(TargetOs.Windows)]
-    public async Task InterruptedServiceConfigUpdateStartsWithNewSettingsOnRetry(TargetOs os)
+    public async Task RejectedServiceSettingsLeaveTheRunningServiceUntouched(TargetOs os)
+    {
+        var fixture = new EngineFixture(os, "a");
+        var host = fixture.Hosts[0];
+        var linux = new SystemdServiceSpec("metrics", WorkingDirectory: "/invalid\npath");
+        var windows = new WindowsServiceSpec("metrics", "DOMAIN\\password-required", WindowsServiceStartupType.Automatic);
+        host.Services["metrics"] = ServiceState.Running;
+        var operations = new List<string>();
+        host.CommandHandler = (_, command, _) =>
+        {
+            var operation = command.Environment!["GANTRY_ENGINE_OPERATION"];
+            operations.Add(operation);
+            return os == TargetOs.Windows && operation == "service-settings-check" ? Respond(1) : Pass();
+        };
+        var pipeline = PipelineBuilder.Build("reject settings", graph => graph.ServiceEnsure(graph.Platform.Select(linux, windows)));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(["service-read", "service-settings-check"], operations);
+        Assert.Equal(ServiceState.Running, host.Services["metrics"]);
+    }
+
+    [Theory]
+    [InlineData(ServiceState.Running)]
+    [InlineData(ServiceState.Stopped)]
+    public async Task FailedServiceSettingsWriteRestoresTheRunningService(ServiceState desired)
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var service = new SystemdServiceSpec("metrics", WorkingDirectory: "/new");
+        var oldSettings = service with { WorkingDirectory = "/old" };
+        host.Services[service.Name] = ServiceState.Running;
+        host.ServiceSettings[service.Name] = oldSettings;
+        ServiceState? stateAtWrite = null;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Environment?.Values.Contains("service-settings-set") != true)
+                return Pass();
+
+            stateAtWrite = host.Services[service.Name];
+            return Respond(1);
+        };
+        var pipeline = PipelineBuilder.Build("write settings", graph =>
+            graph.ServiceEnsure(graph.Platform.Linux(service), desired));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_SETTINGS");
+        Assert.Equal(ServiceState.Stopped, stateAtWrite);
+        Assert.Equal(ServiceState.Running, host.Services[service.Name]);
+        Assert.Equal(oldSettings, host.ServiceSettings[service.Name]);
+    }
+
+    [Theory]
+    [InlineData(TargetOs.Linux)]
+    [InlineData(TargetOs.Windows)]
+    public async Task InterruptedServiceConfigUpdateRestoresTheRunningService(TargetOs os)
     {
         var fixture = new EngineFixture(os, "a");
         var host = fixture.Hosts[0];
@@ -734,14 +838,14 @@ public sealed class EngineTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             fixture.Engine.ApplyAsync(fixture.Request(pipeline), cancellationToken: cancellation.Token));
-        Assert.Equal(ServiceState.Stopped, host.Services[name]);
+        Assert.Equal(ServiceState.Running, host.Services[name]);
         Assert.Equal(newSettings, host.ServiceSettings[name]);
 
         host.CommandHandler = null;
         var retry = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
 
         Assert.True(retry.Succeeded, Describe(retry.Diagnostics));
-        Assert.Equal(StepOutcome.Changed, Assert.Single(retry.Steps).Outcome);
+        Assert.Equal(StepOutcome.Unchanged, Assert.Single(retry.Steps).Outcome);
         Assert.Equal(ServiceState.Running, host.Services[name]);
     }
 

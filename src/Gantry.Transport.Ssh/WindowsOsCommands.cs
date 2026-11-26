@@ -82,8 +82,11 @@ public static class WindowsOsCommands
             if ($null -eq $config) { throw 'The service configuration was not found.' }
             $key = 'SYSTEM\CurrentControlSet\Services\' + $service.Name
             $delayed = (Get-ItemProperty -LiteralPath ('HKLM:\' + $key)).DelayedAutoStart -eq 1
-            $account = {{ShellProtocol.QuotePowerShell(service.Account ?? "")}}
-            if ($account -and $account -ine $config.StartName) { '0' }
+            $account = {{(service.Account is null ? "$null" : ShellProtocol.QuotePowerShell(service.Account))}}
+            if ($null -ne $account -and $account -ine $config.StartName) {
+                {{ValidateServiceAccount}}
+                '0'
+            }
             elseif ($config.StartMode -eq '{{mode}}' -and
                 ('{{mode}}' -ne 'Auto' -or $delayed -eq ${{(service.StartupType == WindowsServiceStartupType.AutomaticDelayed ? "true" : "false")}})) { '1' }
             else { '2' }
@@ -96,19 +99,25 @@ public static class WindowsOsCommands
         if (service.Account is null)
             return startup;
         var account = ShellProtocol.QuotePowerShell(service.Account);
-        return new ShellCommand(startup.Script + "\n" + Isolated($$"""
+        return new ShellCommand(Isolated($$"""
             {{GetService(service.Name)}}
+            if ($null -eq $service) { throw 'The service was not found.' }
             $config = Get-CimInstance Win32_Service | Where-Object { $_.Name -ieq $service.Name }
+            if ($null -eq $config) { throw 'The service configuration was not found.' }
             $account = {{account}}
             if ($account -ine $config.StartName) {
-                if ($account -notmatch '^(LocalSystem|NT AUTHORITY\\(LocalService|NetworkService)|NT SERVICE\\[^\\]+|[^\\]+\\[^\\]+\$)$') {
-                    throw 'The service account requires credentials.'
-                }
+                {{ValidateServiceAccount}}
                 & sc.exe config $service.Name 'obj=' $account
                 if ($LASTEXITCODE -ne 0) { throw 'Could not set the service account.' }
             }
-            """).Script);
+            """).Script + "\n" + startup.Script);
     }
+
+    private const string ValidateServiceAccount = """
+        if ($account -notmatch '\A(LocalSystem|NT AUTHORITY\\(LocalService|NetworkService)|NT SERVICE\\[^\\]+|[^\\]+\\[^\\]+\$)\z') {
+            throw 'The service account requires credentials.'
+        }
+        """;
 
     public static ServiceState ParseServiceState(string json) => LinuxOsCommands.ParseServiceState(json);
 

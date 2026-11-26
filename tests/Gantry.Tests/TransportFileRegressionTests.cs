@@ -1,7 +1,9 @@
 using System.Diagnostics;
+using System.Text;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Transport.Ssh;
 using Xunit;
 
@@ -45,6 +47,48 @@ public sealed class TransportFileRegressionTests
 
             await session.DeleteStagedFileAsync(staged);
             Assert.Single(directory.GetFileSystemInfos());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WriteFileUsesAFreshChannelAfterTheFileShellFaults(bool cleanupFails)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var directory = Directory.CreateTempSubdirectory("gantry-closed-shell-");
+        try
+        {
+            var destination = Path.Combine(directory.FullName, "final");
+            var writeFailure = new IOException("Lost the publication channel.");
+            await using var shell = StartShell(ShellKind.Sh, bytes =>
+            {
+                if (Encoding.UTF8.GetString(bytes.Span).Contains("flock -x", StringComparison.Ordinal))
+                    throw writeFailure;
+            });
+            var cleanupAttempts = 0;
+            await using var session = new SshTargetSession(new TargetHost("local", "localhost", TargetOs.Linux),
+                shell, (kind, _) =>
+                {
+                    cleanupAttempts++;
+                    Assert.Single(Directory.GetDirectories(directory.FullName));
+                    return cleanupFails
+                        ? throw new IOException("Could not open the cleanup channel.")
+                        : ValueTask.FromResult(StartShell(kind));
+                });
+
+            var failure = await Assert.ThrowsAsync<IOException>(() =>
+                session.WriteFileAsync(destination, "payload"u8.ToArray()).AsTask());
+
+            Assert.Same(writeFailure, failure);
+            Assert.Equal(1, cleanupAttempts);
+            Assert.Equal(cleanupFails ? 1 : 0, Directory.GetFileSystemEntries(directory.FullName).Length);
         }
         finally
         {
@@ -123,13 +167,15 @@ public sealed class TransportFileRegressionTests
     }
 
     [Fact]
-    public void WindowsOrdinaryPublicationResetsTheDaclInTheDestinationDirectory()
+    public void WindowsOrdinaryPublicationAppliesTheInheritedDaclBeforeRename()
     {
         var command = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\destination'", null);
 
-        Assert.Contains("icacls.exe $destination /reset", command.Script);
-        Assert.True(command.Script.IndexOf("::Move($source", StringComparison.Ordinal) <
-            command.Script.IndexOf("icacls.exe $destination", StringComparison.Ordinal));
+        const string inherit = "::SetInheritedDacl($source, $file.SafeFileHandle)";
+        Assert.Contains("[IO.Path]::GetDirectoryName($destination)", command.Script);
+        Assert.Contains(inherit, command.Script);
+        Assert.True(command.Script.IndexOf(inherit, StringComparison.Ordinal) <
+            command.Script.IndexOf("::Move($source", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -163,17 +209,39 @@ public sealed class TransportFileRegressionTests
             Assert.Equal(0, (await shell.ExecuteAsync(SshTargetSession.WindowsStageDirectoryCommand(stagingDirectory))).ExitCode);
             Assert.Equal(0, (await shell.ExecuteAsync(new ShellCommand($"[IO.File]::WriteAllText({staged}, 'new')"))).ExitCode);
 
-            var published = await shell.ExecuteAsync(SshTargetSession.WindowsPublishCommand(staged, destination, null));
+            var command = SshTargetSession.WindowsPublishCommand(staged, destination, null);
+            const string rename = "if (![Gantry.AtomicFile]::Move";
+            var interrupted = await shell.ExecuteAsync(command with
+            {
+                Script = command.Script.Replace(rename, "throw 'Interrupted before rename.'\n" + rename, StringComparison.Ordinal)
+            });
+
+            Assert.NotEqual(0, interrupted.ExitCode);
+            Assert.Contains("Interrupted before rename.", interrupted.StandardError);
+            await AssertInheritedDacl(staged);
+            var destinationPath = Path.Combine(directory.FullName, "final");
+            if (replace)
+                Assert.Equal("old", File.ReadAllText(destinationPath));
+            else
+                Assert.False(File.Exists(destinationPath));
+
+            var published = await shell.ExecuteAsync(command);
 
             Assert.Equal(0, published.ExitCode);
-            var inherited = await shell.ExecuteAsync(new ShellCommand($$"""
-                $acl = Get-Acl -LiteralPath {{destination}}
-                !$acl.AreAccessRulesProtected -and [bool]($acl.Access | Where-Object {
-                    $_.IsInherited -and $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-19'
-                })
-                """));
-            Assert.Equal("True", inherited.StandardOutput.Trim());
-            Assert.Equal("new", File.ReadAllText(Path.Combine(directory.FullName, "final")));
+            await AssertInheritedDacl(destination);
+            Assert.Equal("new", File.ReadAllText(destinationPath));
+            Assert.Empty(directory.EnumerateFiles(".gantry-acl-*"));
+
+            async Task AssertInheritedDacl(string path)
+            {
+                var inherited = await shell.ExecuteAsync(new ShellCommand($$"""
+                    $acl = Get-Acl -LiteralPath {{path}}
+                    !$acl.AreAccessRulesProtected -and [bool]($acl.Access | Where-Object {
+                        $_.IsInherited -and $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-19'
+                    })
+                    """));
+                Assert.Equal("True", inherited.StandardOutput.Trim());
+            }
         }
         finally
         {
@@ -228,6 +296,40 @@ public sealed class TransportFileRegressionTests
         }
     }
 
+    [Theory]
+    [InlineData("LocalSystem", "1")]
+    [InlineData("NT AUTHORITY\\LocalService", "0")]
+    [InlineData("DOMAIN\\service-account", null)]
+    [InlineData("DOMAIN\\managed-account$", "0")]
+    public async Task WindowsSettingsCheckValidatesChangedServiceAccounts(string account, string? expectedStatus)
+    {
+        if (!ExecutableAvailable("pwsh"))
+            return;
+
+        const string mockService = """
+            function Get-Service { @{ Name = 'metrics' } }
+            function Get-CimInstance { @{ Name = 'metrics'; StartName = 'LocalSystem'; StartMode = 'Auto' } }
+            function Get-ItemProperty { @{ DelayedAutoStart = 0 } }
+
+            """;
+        var check = WindowsOsCommands.CheckServiceSettings(new WindowsServiceSpec("metrics", account,
+            WindowsServiceStartupType.Automatic));
+        await using var shell = StartShell(ShellKind.Pwsh);
+
+        var result = await shell.ExecuteAsync(check with { Script = mockService + check.Script });
+
+        if (expectedStatus is null)
+        {
+            Assert.NotEqual(0, result.ExitCode);
+            Assert.Contains("The service account requires credentials.", result.StandardError);
+        }
+        else
+        {
+            Assert.Equal(0, result.ExitCode);
+            Assert.Equal(expectedStatus, result.StandardOutput.Trim());
+        }
+    }
+
     private static bool ExecutableAvailable(string name)
     {
         var file = OperatingSystem.IsWindows() ? name + ".exe" : name;
@@ -235,7 +337,7 @@ public sealed class TransportFileRegressionTests
             .Any(directory => File.Exists(Path.Combine(directory, file)));
     }
 
-    internal static PersistentShellChannel StartShell(ShellKind shell)
+    internal static PersistentShellChannel StartShell(ShellKind shell, Action<ReadOnlyMemory<byte>>? beforeWrite = null)
     {
         var start = new ProcessStartInfo(shell == ShellKind.Pwsh ? "pwsh" : "/bin/sh")
         {
@@ -248,10 +350,10 @@ public sealed class TransportFileRegressionTests
             foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-" })
                 start.ArgumentList.Add(argument);
         }
-        return new PersistentShellChannel(new ProcessStream(Process.Start(start)!), shell);
+        return new PersistentShellChannel(new ProcessStream(Process.Start(start)!, beforeWrite), shell);
     }
 
-    private sealed class ProcessStream(Process process) : Stream
+    private sealed class ProcessStream(Process process, Action<ReadOnlyMemory<byte>>? beforeWrite) : Stream
     {
         private readonly Stream _input = process.StandardInput.BaseStream;
         private readonly Stream _output = process.StandardOutput.BaseStream;
@@ -264,8 +366,11 @@ public sealed class TransportFileRegressionTests
         public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default) =>
             _output.ReadAsync(buffer, token);
         public override void Write(byte[] buffer, int offset, int count) => _input.Write(buffer, offset, count);
-        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default) =>
-            _input.WriteAsync(buffer, token);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            beforeWrite?.Invoke(buffer);
+            return _input.WriteAsync(buffer, token);
+        }
         public override void Flush() => _input.Flush();
         public override Task FlushAsync(CancellationToken token) => _input.FlushAsync(token);
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

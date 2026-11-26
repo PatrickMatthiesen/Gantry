@@ -87,6 +87,20 @@ public sealed class CliTests
     }
 
     [Fact]
+    public void ReconcileRejectsRebuildingAFlowSequenceWithAnAlias()
+    {
+        const string yaml = """
+            defaults: &shared {domain: existing.home.arpa, answer: 192.0.2.1}
+            filtering:
+              rewrites: [*shared]
+            """;
+
+        Assert.Same(yaml, AdGuardReconciler.Reconcile(yaml, [], []));
+        Assert.Throws<FormatException>(() =>
+            AdGuardReconciler.Reconcile(yaml, [new("new.home.arpa", "192.0.2.2")], []));
+    }
+
+    [Fact]
     public void ReconcileRejectsRemovingAnAnchorReferencedOutsideTheRewrites()
     {
         const string yaml = """

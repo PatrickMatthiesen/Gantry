@@ -315,7 +315,9 @@ internal sealed partial class PipelineRun
             settingsRequireRestart = settingsStatus == "0";
         }
 
-        if (settingsChanged && Planning)
+        // Build the write before any stop so invalid declarations fail before changing service state.
+        ShellCommand? settingsWrite = settingsChanged ? TargetCommands.SetServiceSettings(service) : null;
+        if (settingsWrite is not null && Planning)
         {
             host.Defer(node.Output);
             return new OperationResult(PlanDisposition.Change, "Service settings need updating.");
@@ -324,9 +326,8 @@ internal sealed partial class PipelineRun
         RequireValues(host, node.RestartOnChange);
         if (!Planning && settingsRequireRestart && state == ServiceState.Running && node.DesiredState == ServiceState.Running)
         {
-            await ExecuteServiceAction(host, service, ServiceAction.Stop, state).ConfigureAwait(false);
-            // A retry starts this service after it verifies or reapplies the new settings.
-            host.Stopped.Remove(service.Name);
+            await ExecuteServiceAction(host, service, ServiceAction.Stop, state, keepRecoveryPending: true)
+                .ConfigureAwait(false);
             state = ServiceState.Stopped;
         }
 
@@ -337,18 +338,26 @@ internal sealed partial class PipelineRun
             ServiceState.Running when settingsRequireRestart || node.RestartOnChange.Any(value => host.Read(value).Changed) => ServiceAction.Restart,
             _ => (ServiceAction?)null
         };
-        if (settingsChanged && action != ServiceAction.Stop)
-            await ReconcileServiceSettings(host, service).ConfigureAwait(false);
-        var result = await PerformServiceAction(host, service, action, state, node.Output).ConfigureAwait(false);
-        if (settingsChanged && action == ServiceAction.Stop)
-            await ReconcileServiceSettings(host, service).ConfigureAwait(false);
+        if (settingsWrite is not null && action != ServiceAction.Stop)
+            await ReconcileServiceSettings(host, service, settingsWrite).ConfigureAwait(false);
+        var result = await PerformServiceAction(host, service, action, state, node.Output,
+            keepRecoveryPending: settingsWrite is not null).ConfigureAwait(false);
+        if (settingsWrite is not null && action == ServiceAction.Stop)
+            await ReconcileServiceSettings(host, service, settingsWrite).ConfigureAwait(false);
 
+        if (!Planning)
+        {
+            if (node.DesiredState == ServiceState.Running)
+                host.ForgetStop(service.Name);
+            else
+                host.UncertainStops.Remove(service.Name);
+        }
         return settingsChanged ? SetChange(host, node.Output, true) : result;
     }
 
-    private async Task ReconcileServiceSettings(HostContext host, ServiceSpec service)
+    private async Task ReconcileServiceSettings(HostContext host, ServiceSpec service, ShellCommand settingsWrite)
     {
-        await RunCommand(host, TargetCommands.SetServiceSettings(service), "SERVICE_SETTINGS",
+        await RunCommand(host, settingsWrite, "SERVICE_SETTINGS",
             "Could not apply the service settings.").ConfigureAwait(false);
         var verified = await RunCommand(host, TargetCommands.CheckServiceSettings(service), "SERVICE_SETTINGS",
             "Could not verify the service settings.").ConfigureAwait(false);
@@ -359,7 +368,8 @@ internal sealed partial class PipelineRun
     private async Task<OperationResult> ChangeService(HostContext host, ServiceSpec service, ServiceAction action,
         ValueRef<ChangeResult> output)
     {
-        if (!Planning && action == ServiceAction.RestoreIfStoppedByRun && !host.Stopped.ContainsKey(service.Name))
+        if (!Planning && action == ServiceAction.RestoreIfStoppedByRun &&
+            !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
 
         var state = await ReadService(host, service).ConfigureAwait(false);
@@ -375,24 +385,25 @@ internal sealed partial class PipelineRun
         var work = action == ServiceAction.Start && state == ServiceState.Running ||
             action == ServiceAction.Stop && state == ServiceState.Stopped ? (ServiceAction?)null : action;
         if (!Planning && work is null && action == ServiceAction.Start)
-            host.Stopped.Remove(service.Name);
+            host.ForgetStop(service.Name);
 
         return await PerformServiceAction(host, service, work, state, output).ConfigureAwait(false);
     }
 
     private async Task<OperationResult> PerformServiceAction(HostContext host, ServiceSpec service,
-        ServiceAction? action, ServiceState prior, ValueRef<ChangeResult> output)
+        ServiceAction? action, ServiceState prior, ValueRef<ChangeResult> output, bool keepRecoveryPending = false)
     {
         if (!Planning && action.HasValue)
-            await ExecuteServiceAction(host, service, action.Value, prior).ConfigureAwait(false);
+            await ExecuteServiceAction(host, service, action.Value, prior, keepRecoveryPending).ConfigureAwait(false);
         return SetChange(host, output, action.HasValue);
     }
 
-    private async Task ExecuteServiceAction(HostContext host, ServiceSpec service, ServiceAction action, ServiceState prior)
+    private async Task ExecuteServiceAction(HostContext host, ServiceSpec service, ServiceAction action, ServiceState prior,
+        bool keepRecoveryPending)
     {
         var stopping = action == ServiceAction.Stop;
         if (stopping && prior == ServiceState.Running)
-            host.Stopped[service.Name] = service;
+            host.UncertainStops[service.Name] = service;
 
         await RunCommand(host, TargetCommands.ChangeService(service, action), "SERVICE_ACTION",
             "The service action failed.").ConfigureAwait(false);
@@ -400,8 +411,15 @@ internal sealed partial class PipelineRun
         if (state != (stopping ? ServiceState.Stopped : ServiceState.Running))
             throw new StepException("SERVICE_VERIFY", "The service did not reach its expected state.");
 
-        if (!stopping)
-            host.Stopped.Remove(service.Name);
+        if (stopping)
+        {
+            if (host.UncertainStops.ContainsKey(service.Name))
+                host.Stopped[service.Name] = service;
+            if (!keepRecoveryPending)
+                host.UncertainStops.Remove(service.Name);
+        }
+        else
+            host.ForgetStop(service.Name);
     }
 
     private async Task RecoverStops(IEnumerable<HostContext> hosts, string[] path)
@@ -416,7 +434,7 @@ internal sealed partial class PipelineRun
 
     private async Task<bool> RecoverHostStops(HostContext host, CancellationToken token)
     {
-        if (host.Stopped.Count == 0)
+        if (host.UncertainStops.Count == 0)
             return true;
 
         try
@@ -424,7 +442,7 @@ internal sealed partial class PipelineRun
             await using var session = await transport.OpenSessionAsync(host.ControlSession.Target, token).ConfigureAwait(false);
             if (session.Target.Elevate && !await session.CheckElevationAsync(token).ConfigureAwait(false))
                 return false;
-            foreach (var service in host.Stopped.Values.ToArray())
+            foreach (var service in host.UncertainStops.Values.ToArray())
             {
                 try
                 {
@@ -435,14 +453,14 @@ internal sealed partial class PipelineRun
                         continue;
                     var status = await session.ExecuteAsync(TargetCommands.ReadService(service), token).ConfigureAwait(false);
                     if (status.ExitCode == 0 && LinuxOsCommands.ParseServiceState(status.StandardOutput) == ServiceState.Running)
-                        host.Stopped.Remove(service.Name);
+                        host.ForgetStop(service.Name);
                 }
                 catch (Exception) when (!token.IsCancellationRequested)
                 {
                     // Continue with the remaining services while the cleanup token is usable.
                 }
             }
-            return host.Stopped.Count == 0;
+            return host.UncertainStops.Count == 0;
         }
         catch (Exception)
         {

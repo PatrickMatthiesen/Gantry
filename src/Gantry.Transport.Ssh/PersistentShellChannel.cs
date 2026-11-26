@@ -35,6 +35,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
 
     public ShellKind Shell { get; }
 
+    internal bool IsClosed => Volatile.Read(ref _closed) != 0;
+
     public ValueTask<CommandResult> ExecuteAsync(ShellCommand command, string? workingDirectory = null,
         CancellationToken cancellationToken = default) =>
         ExecuteCoreAsync(command, workingDirectory, null, null, cancellationToken);
