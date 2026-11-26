@@ -1,0 +1,544 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Secrets;
+
+namespace Gantry.Engine;
+
+internal sealed partial class PipelineRun(
+    EngineRequest request,
+    ITargetTransport transport,
+    ISecretResolver secrets,
+    bool skipSecrets,
+    ExecutionPhase phase,
+    IProgress<ExecutionEvent>? events,
+    CancellationToken cancellationToken) : IDisposable
+{
+    private readonly ConcurrentDictionary<string, HostContext> _connected = new(StringComparer.Ordinal);
+    private readonly SecretDriftDetector _drift = new();
+    private readonly SecretRedactor _redactor = new();
+    private readonly ConcurrentQueue<(SecretLease Lease, IDisposable Registration)> _activeSecrets = new();
+    private bool Planning => phase == ExecutionPhase.Plan;
+
+    public ConcurrentQueue<PlannedStep> PlannedSteps { get; } = new();
+    public ConcurrentQueue<AppliedStep> AppliedSteps { get; } = new();
+    public List<Diagnostic> Diagnostics { get; } = [];
+
+    public async Task ExecuteAsync()
+    {
+        var started = Stopwatch.GetTimestamp();
+        string[] path = [request.Pipeline.Name];
+        var inventory = request.Environment.Targets;
+        var selected = new HashSet<string>(StringComparer.Ordinal);
+        CollectTargets(request.Pipeline.Body, inventory, selected);
+        Report(ExecutionEventKind.RunStarted, path);
+        try
+        {
+            var connection = await Across(
+                inventory.Where(target => selected.Contains(target.Id)).ToArray(), [],
+                target => target.Id, path, new FailurePolicy.Continue(), async target =>
+                {
+                    var session = await transport.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
+                    _connected[target.Id] = new HostContext(session);
+                    if (target.Elevate && !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
+                        throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation.");
+                }, "TARGET_CONNECTION", "Could not connect to or verify the target.").ConfigureAwait(false);
+            if (connection.Succeeded)
+            {
+                var hosts = inventory.Where(target => _connected.ContainsKey(target.Id))
+                    .Select(target => _connected[target.Id]).ToArray();
+                var result = await Block(request.Pipeline.Body, hosts, inventory, [], path, new FailurePolicy.Stop())
+                    .ConfigureAwait(false);
+                foreach (var failure in result.Failures)
+                    Record(failure, DiagnosticSeverity.Error);
+            }
+            else
+            {
+                foreach (var failure in connection.Failures)
+                    Record(failure, DiagnosticSeverity.Error);
+            }
+        }
+        finally
+        {
+            await CloseSessions(_connected.Values, path).ConfigureAwait(false);
+            Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));
+        }
+    }
+
+    private void CollectTargets(
+        IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> inventory, HashSet<string> selected)
+    {
+        foreach (var node in nodes)
+        {
+            switch (node)
+            {
+                case ScopeNode scope:
+                    var targets = scope.Targets.Resolve(request.Environment.Targets);
+                    selected.UnionWith(targets.Select(target => target.Id));
+                    CollectTargets(scope.Body, targets, selected);
+                    if (scope.OnFailure is FailurePolicy.Rescue rescue)
+                        CollectTargets(rescue.Body, targets, selected);
+                    break;
+                case WhenNode conditional:
+                    CollectTargets(conditional.ThenBody, inventory, selected);
+                    CollectTargets(conditional.OtherwiseBody, inventory, selected);
+                    break;
+                case SessionNode session:
+                    selected.UnionWith(inventory.Select(target => target.Id));
+                    CollectTargets(session.Init, inventory, selected);
+                    CollectTargets(session.Body, inventory, selected);
+                    if (session.OnFailure is FailurePolicy.Rescue sessionRescue)
+                        CollectTargets(sessionRescue.Body, inventory, selected);
+                    break;
+                default:
+                    selected.UnionWith(inventory.Select(target => target.Id));
+                    break;
+            }
+        }
+    }
+
+    private async Task<BlockResult> Block(IReadOnlyList<IrNode> nodes, HostContext[] hosts,
+        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
+    {
+        var result = new BlockResult();
+        foreach (var node in nodes)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (hosts.Length == 0)
+                break;
+
+            string[] path = [.. parent, node.Name];
+            var step = node switch
+            {
+                ScopeNode scope => await Scope(scope, hosts, inventory, limits, path).ConfigureAwait(false),
+                SessionNode session => await Session(session, hosts, inventory, limits, path).ConfigureAwait(false),
+                WhenNode conditional => await Conditional(conditional, hosts, inventory, limits, path, policy).ConfigureAwait(false),
+                _ => await Across(hosts, limits, host => host.Id, path, policy, host => Leaf(node, host, path))
+                    .ConfigureAwait(false)
+            };
+            result.Merge(step);
+            if (step.Succeeded)
+                continue;
+
+            if (node is AssertNode { Gate: AssertionGate.Cohort })
+            {
+                result.Exclude(hosts);
+                break;
+            }
+            if (policy is not FailurePolicy.Continue)
+                break;
+            hosts = hosts.Where(host => !step.FailedHosts.Contains(host.Id)).ToArray();
+        }
+        return result;
+    }
+
+    private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
+        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+    {
+        var selected = scope.Targets.Resolve(request.Environment.Targets);
+        var hosts = ScopeHosts(selected, parentHosts, inventory);
+        if (hosts.Length == 0)
+            return new BlockResult();
+
+        var size = scope.Dispatch switch
+        {
+            DispatchPolicy.Serial => 1,
+            DispatchPolicy.Batch batch => batch.Size,
+            _ => hosts.Length
+        };
+        using var limit = new ScopeLimit(Math.Min(scope.MaxInFlight ?? size, Math.Min(size, hosts.Length)));
+        ScopeLimit[] narrowed = [.. limits, limit];
+        var started = Stopwatch.GetTimestamp();
+        Report(ExecutionEventKind.ScopeStarted, path);
+        try
+        {
+            var result = new BlockResult();
+            foreach (var cohort in hosts.Chunk(size))
+            {
+                var block = await Block(scope.Body, cohort.Select(host => host.Fork()).ToArray(), selected,
+                    narrowed, path, scope.OnFailure).ConfigureAwait(false);
+                if (!block.Succeeded && !Planning && scope.OnFailure is FailurePolicy.Rescue rescue)
+                    block = await Rescue(rescue, block, cohort, selected, narrowed, path).ConfigureAwait(false);
+
+                result.Merge(block);
+                if (!block.Succeeded && scope.OnFailure is not FailurePolicy.Continue)
+                    break;
+            }
+            return result;
+        }
+        finally
+        {
+            Report(ExecutionEventKind.ScopeCompleted, path, duration: Stopwatch.GetElapsedTime(started));
+        }
+    }
+
+    private HostContext[] ScopeHosts(
+        IReadOnlyList<TargetHost> selected, HostContext[] parents, IReadOnlyList<TargetHost> parentInventory)
+    {
+        var logicalParentIds = parentInventory.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
+        var available = parents.ToDictionary(host => host.Id, StringComparer.Ordinal);
+        var hosts = new List<HostContext>();
+        foreach (var target in selected)
+        {
+            if (available.TryGetValue(target.Id, out var parent))
+                hosts.Add(parent);
+            // A nested scope may target a different group. An overlapping target still belongs to its parent cohort.
+            else if (!logicalParentIds.Contains(target.Id) && _connected.TryGetValue(target.Id, out var external))
+                hosts.Add(external);
+        }
+        return hosts.ToArray();
+    }
+
+    private async Task<BlockResult> Session(SessionNode session, HostContext[] parents,
+        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+    {
+        var opened = new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal);
+        var started = Stopwatch.GetTimestamp();
+        Report(ExecutionEventKind.ScopeStarted, path);
+        try
+        {
+            var opening = await Across(parents, limits, parent => parent.Id, path, session.OnFailure, async parent =>
+            {
+                var shell = await parent.Session.OpenChildSessionAsync(session.Name, session.Shell, cancellationToken)
+                    .ConfigureAwait(false);
+                opened[parent.Id] = parent.Fork(shell);
+            }, "SESSION_OPEN", "Could not open the child session.").ConfigureAwait(false);
+            var children = parents.Where(parent => opened.ContainsKey(parent.Id))
+                .Select(parent => opened[parent.Id]).ToArray();
+
+            var result = new BlockResult();
+            if (opening.Succeeded || session.OnFailure is FailurePolicy.Continue)
+            {
+                var initialCounts = children.ToDictionary(child => child.Id, child => child.Plan.Mutations);
+                result.Merge(await Block(session.Init, children, inventory, limits, [.. path, "Init"], session.OnFailure)
+                    .ConfigureAwait(false));
+
+                if (result.Succeeded || session.OnFailure is FailurePolicy.Continue)
+                {
+                    var ready = children.Where(child => !result.FailedHosts.Contains(child.Id)).ToArray();
+                    if (Planning)
+                    {
+                        var deferred = ready.Where(child => child.Plan.Mutations != initialCounts[child.Id]).ToArray();
+                        DeferBlock(session.Body, deferred, inventory, path, "Pending session initialization.");
+                        ready = ready.Except(deferred).ToArray();
+                    }
+                    result.Merge(await Block(session.Body, ready, inventory, limits, path, session.OnFailure)
+                        .ConfigureAwait(false));
+                }
+            }
+            if ((!opening.Succeeded || !result.Succeeded) && !Planning && session.OnFailure is FailurePolicy.Rescue rescue)
+            {
+                var parentsById = parents.ToDictionary(parent => parent.Id, StringComparer.Ordinal);
+                var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.Session, child.Shell)).ToArray();
+                result = await Rescue(rescue, result, rescueContexts, inventory, limits, path).ConfigureAwait(false);
+            }
+            result.Merge(opening);
+            return result;
+        }
+        finally
+        {
+            await CloseSessions(opened.Values, path).ConfigureAwait(false);
+            Report(ExecutionEventKind.ScopeCompleted, path, duration: Stopwatch.GetElapsedTime(started));
+        }
+    }
+
+    private async Task<BlockResult> Conditional(WhenNode conditional, HostContext[] hosts,
+        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+    {
+        var choices = new ConcurrentDictionary<string, bool>();
+        var pending = new ConcurrentDictionary<string, byte>();
+        var result = await Across(hosts, limits, host => host.Id, path, policy, host =>
+        {
+            try
+            {
+                choices[host.Id] = conditional.Condition.Resolve(host);
+            }
+            catch (DeferredValueException) when (Planning)
+            {
+                pending[host.Id] = 0;
+                RecordPlan(host, path, PlanDisposition.Deferred, "Pending condition.");
+            }
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
+        if (!result.Succeeded && policy is not FailurePolicy.Continue)
+            return result;
+
+        var undetermined = hosts.Where(host => pending.ContainsKey(host.Id)).ToArray();
+        DeferBlock(conditional.ThenBody, undetermined, inventory, [.. path, "Then"], "Pending condition.");
+        DeferBlock(conditional.OtherwiseBody, undetermined, inventory, [.. path, "Otherwise"], "Pending condition.");
+        var thenHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && choice)
+            .Select(host => host.Fork()).ToArray();
+        var otherwiseHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && !choice)
+            .Select(host => host.Fork()).ToArray();
+
+        var then = await Block(conditional.ThenBody, thenHosts, inventory, limits, [.. path, "Then"], policy).ConfigureAwait(false);
+        result.Merge(then);
+        if (then.Succeeded || policy is FailurePolicy.Continue)
+            result.Merge(await Block(conditional.OtherwiseBody, otherwiseHosts, inventory, limits, [.. path, "Otherwise"], policy)
+                .ConfigureAwait(false));
+        return result;
+    }
+
+    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, IReadOnlyList<TargetHost> inventory,
+        string[] parent, string reason)
+    {
+        if (hosts.Length == 0)
+            return;
+        foreach (var node in nodes)
+        {
+            string[] path = [.. parent, node.Name];
+            switch (node)
+            {
+                case ScopeNode scope:
+                    var selected = scope.Targets.Resolve(request.Environment.Targets);
+                    DeferBlock(scope.Body, ScopeHosts(selected, hosts, inventory), selected, path, reason);
+                    break;
+                case SessionNode session:
+                    DeferBlock(session.Init, hosts, inventory, [.. path, "Init"], reason);
+                    DeferBlock(session.Body, hosts, inventory, path, reason);
+                    break;
+                case WhenNode conditional:
+                    DeferBlock(conditional.ThenBody, hosts, inventory, [.. path, "Then"], reason);
+                    DeferBlock(conditional.OtherwiseBody, hosts, inventory, [.. path, "Otherwise"], reason);
+                    break;
+                default:
+                    foreach (var host in hosts)
+                    {
+                        MarkMutation(node, host);
+                        RecordPlan(host, path, PlanDisposition.Deferred, reason);
+                    }
+                    break;
+            }
+        }
+    }
+
+    private async Task<BlockResult> Rescue(FailurePolicy.Rescue rescue, BlockResult original, HostContext[] hosts,
+        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+    {
+        string[] rescuePath = [.. path, "Rescue"];
+        var result = await Block(rescue.Body, hosts.Select(host => host.Fork()).ToArray(),
+            inventory, limits, rescuePath, new FailurePolicy.Continue()).ConfigureAwait(false);
+        if (rescue.Report != RescueReport.Recovered || !result.Succeeded)
+        {
+            result.Merge(original);
+            return result;
+        }
+
+        foreach (var failure in original.Failures)
+            Record(failure, DiagnosticSeverity.Warning);
+        foreach (var target in original.FailedHosts)
+        {
+            AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(rescuePath), StepOutcome.Recovered, TimeSpan.Zero));
+            Report(ExecutionEventKind.StepCompleted, rescuePath, target, StepOutcome.Recovered);
+        }
+        return result;
+    }
+
+    private async Task<BlockResult> Across<T>(T[] items, ScopeLimit[] limits, Func<T, string> targetId, string[] path,
+        FailurePolicy policy, Func<T, Task> action, string code = "STEP_FAILED", string message = "The step failed.")
+    {
+        var failures = new ConcurrentQueue<Failure>();
+        var failed = 0;
+        var degree = limits.Length == 0 ? items.Length : limits.Min(limit => limit.Count);
+        if (degree == 0)
+            return new BlockResult();
+
+        await Parallel.ForEachAsync(items, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = degree,
+            CancellationToken = cancellationToken
+        }, async (item, token) =>
+        {
+            var acquired = 0;
+            try
+            {
+                foreach (var limit in limits)
+                {
+                    await limit.Permit.WaitAsync(token).ConfigureAwait(false);
+                    acquired++;
+                }
+                if (policy is not FailurePolicy.Continue && Volatile.Read(ref failed) != 0)
+                    return;
+                await action(item).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                Interlocked.Exchange(ref failed, 1);
+                var target = targetId(item);
+                var reason = exception;
+                if (exception is TimedStepFailure timed)
+                {
+                    reason = timed.InnerException!;
+                    if (Planning)
+                        Report(ExecutionEventKind.StepCompleted, path, target, StepOutcome.Failed, timed.Duration);
+                    else
+                        RecordApply(target, path, StepOutcome.Failed, timed.Duration);
+                }
+                var stepError = reason as StepException;
+                failures.Enqueue(new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message));
+            }
+            finally
+            {
+                while (acquired > 0)
+                    limits[--acquired].Permit.Release();
+            }
+        }).ConfigureAwait(false);
+
+        return new BlockResult(failures);
+    }
+
+    private async Task CloseSessions(IEnumerable<HostContext> hosts, string[] path)
+    {
+        var failures = await Task.WhenAll(hosts.Select(async host =>
+        {
+            try
+            {
+                await host.Session.DisposeAsync().ConfigureAwait(false);
+                return null;
+            }
+            catch (Exception)
+            {
+                return new Failure(host.Id, path, "SESSION_CLOSE", "Could not close the target session.");
+            }
+        })).ConfigureAwait(false);
+        foreach (var failure in failures)
+        {
+            if (failure is not null)
+                Record(failure, DiagnosticSeverity.Error);
+        }
+    }
+
+    private void Record(Failure failure, DiagnosticSeverity severity)
+    {
+        var path = string.Join(" / ", failure.Path);
+        var diagnostic = new Diagnostic(failure.Code, severity,
+            _redactor.Redact($"{path} on '{failure.Target}': {failure.Message}"));
+        Diagnostics.Add(diagnostic);
+        Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic);
+    }
+
+    private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
+        TimeSpan? duration = null)
+    {
+        PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(host.Id), RedactPath(path), disposition, RedactText(summary)));
+        Report(ExecutionEventKind.StepCompleted, path, host.Id, duration: duration, disposition: disposition);
+    }
+
+    private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
+        TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null) =>
+        events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
+            diagnostic, disposition));
+
+    private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
+
+    private string? RedactText(string? value) => value is null ? null : _redactor.Redact(value);
+
+    public void Dispose()
+    {
+        while (_activeSecrets.TryDequeue(out var secret))
+        {
+            secret.Registration.Dispose();
+            secret.Lease.Dispose();
+        }
+        _drift.Dispose();
+    }
+
+    private sealed class ScopeLimit(int count) : IDisposable
+    {
+        public int Count { get; } = count;
+        public SemaphoreSlim Permit { get; } = new(count, count);
+
+        public void Dispose() => Permit.Dispose();
+    }
+
+    private sealed record Failure(string Target, string[] Path, string Code, string Message);
+
+    private sealed class BlockResult
+    {
+        public BlockResult() { }
+
+        public BlockResult(IEnumerable<Failure> failures)
+        {
+            Failures.AddRange(failures);
+            FailedHosts.UnionWith(Failures.Select(failure => failure.Target));
+        }
+
+        public List<Failure> Failures { get; } = [];
+        public HashSet<string> FailedHosts { get; } = new(StringComparer.Ordinal);
+        public bool Succeeded => Failures.Count == 0;
+
+        public void Merge(BlockResult other)
+        {
+            Failures.AddRange(other.Failures);
+            FailedHosts.UnionWith(other.FailedHosts);
+        }
+
+        public void Exclude(IEnumerable<HostContext> hosts) => FailedHosts.UnionWith(hosts.Select(host => host.Id));
+    }
+
+    private sealed class StepException(string code, string message) : Exception(message)
+    {
+        public string Code { get; } = code;
+    }
+
+    private sealed class TimedStepFailure(Exception inner, TimeSpan duration) : Exception(null, inner)
+    {
+        public TimeSpan Duration { get; } = duration;
+    }
+
+    private sealed class DeferredValueException : Exception;
+
+    private sealed class ShellState
+    {
+        public bool DeferredCommand { get; set; }
+    }
+
+    private sealed class PlanState(StringComparer comparer)
+    {
+        public HashSet<string> Files { get; } = new(comparer);
+        public HashSet<string> Services { get; } = new(comparer);
+        public bool StoppedService { get; set; }
+        public bool UnknownEffects { get; set; }
+        public int Mutations { get; set; }
+    }
+
+    private sealed class HostContext(
+        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values, HashSet<string> stopped,
+        PlanState plan, ShellState shell) : IValueReader
+    {
+        private static readonly object Deferred = new();
+
+        public HostContext(ITargetSession session) : this(session, session, [], new HashSet<string>(Comparer(session)),
+            new PlanState(Comparer(session)), new ShellState()) { }
+
+        public ITargetSession Session { get; } = session;
+        public ITargetSession ControlSession { get; } = controlSession;
+        public TargetOs Os => Session.Target.Os;
+        public string Id => Session.Target.Id;
+        public HashSet<string> Stopped { get; } = stopped;
+        public PlanState Plan { get; } = plan;
+        public ShellState Shell { get; } = shell;
+
+        public HostContext Fork(ITargetSession? child = null, ShellState? childState = null) =>
+            new(child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, Plan,
+                child is null ? Shell : childState ?? new ShellState());
+
+        public void Set(ValueRef reference, object? value) => values[reference] = value;
+        public void Defer(ValueRef reference) => Set(reference, Deferred);
+        public bool IsDeferred(ValueRef reference) => values.TryGetValue(reference, out var value) &&
+            ReferenceEquals(value, Deferred);
+
+        public T Read<T>(ValueRef<T> reference)
+        {
+            var value = values[reference];
+            if (ReferenceEquals(value, Deferred))
+                throw new DeferredValueException();
+            return (T)value!;
+        }
+
+        private static StringComparer Comparer(ITargetSession session) => session.Target.Os == TargetOs.Windows
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    }
+}

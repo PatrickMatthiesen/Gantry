@@ -1,0 +1,36 @@
+name: home
+targets:
+  - id: dns01
+    address: dns01.home.arpa
+    os: linux
+    user: gantry
+    elevate: true
+    groups: [adguard, metrics]
+  - id: panel01
+    address: panel01.home.arpa
+    os: linux
+    user: gantry
+    elevate: true
+    groups: [panel]
+  - id: wings01
+    address: wings01.home.arpa
+    os: linux
+    user: gantry
+    elevate: true
+    groups: [wings]
+  - id: wings02
+    address: wings02.home.arpa
+    os: linux
+    user: gantry
+    elevate: true
+    groups: [wings]
+  - id: admin01
+    address: admin01.home.arpa
+    os: windows
+    user: gantry
+    groups: [metrics, sharepoint]
+secretProviders:
+  - id: homelab-vault
+    kind: azure-key-vault
+    settings:
+      vaultUri: https://gantry-homelab.vault.azure.net/

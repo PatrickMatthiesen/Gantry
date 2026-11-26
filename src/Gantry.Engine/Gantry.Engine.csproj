@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
-    <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
-    <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
+    <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 </Project>

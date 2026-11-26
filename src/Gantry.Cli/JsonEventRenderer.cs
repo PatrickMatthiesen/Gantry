@@ -1,0 +1,77 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Model;
+
+namespace Gantry.Cli;
+
+public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEvent>
+{
+    public const int SchemaVersion = 1;
+
+    private static readonly JsonSerializerOptions Options = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) }
+    };
+
+    private readonly object _sync = new();
+
+    public void Report(ExecutionEvent value) => Write(new
+    {
+        SchemaVersion,
+        type = "event",
+        value.Timestamp,
+        value.Phase,
+        value.Kind,
+        value.Path,
+        value.TargetId,
+        value.Outcome,
+        durationMs = value.Duration?.TotalMilliseconds,
+        value.Diagnostic,
+        value.Disposition
+    });
+
+    public void Render(CheckResult result, TimeSpan elapsed) =>
+        Summary("check", result.Succeeded, result.Diagnostics, elapsed);
+
+    public void Render(PlanResult result, TimeSpan elapsed) =>
+        Summary("plan", result.Succeeded, result.Diagnostics, elapsed, result.Steps);
+
+    public void Render(ApplyResult result, TimeSpan elapsed) => Summary("apply",
+        result.Succeeded, result.Diagnostics, elapsed,
+        result.Steps.Select(step => new
+        {
+            step.TargetId,
+            step.Path,
+            step.Outcome,
+            durationMs = step.Duration.TotalMilliseconds
+        }));
+
+    public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) => Write(new
+    {
+        SchemaVersion,
+        type = "summary",
+        phase = "list",
+        succeeded = true,
+        solution = solution.Name,
+        environments = solution.Environments.Select(environment => environment.Name),
+        pipelines
+    });
+
+    internal void RenderFailure(string phase, Diagnostic diagnostic, TimeSpan elapsed) =>
+        Summary(phase, false, [diagnostic], elapsed);
+
+    private void Summary(string phase, bool succeeded, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed, object? steps = null) =>
+        Write(new { SchemaVersion, type = "summary", phase, succeeded, durationMs = elapsed.TotalMilliseconds, diagnostics, steps });
+
+    private void Write<T>(T value)
+    {
+        lock (_sync)
+        {
+            output.WriteLine(JsonSerializer.Serialize(value, Options));
+            output.Flush();
+        }
+    }
+}

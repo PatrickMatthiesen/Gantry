@@ -1,0 +1,101 @@
+using System.Text;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+
+namespace Gantry.Engine;
+
+internal sealed partial class PipelineRun
+{
+    private async Task<OperationResult> InstallArtifact(HostContext host, ArtifactSpec artifact, ValueRef<ChangeResult> output)
+    {
+        var separator = host.Os == TargetOs.Linux ? '/' : '\\';
+        var destination = artifact.Destination.TrimEnd(host.Os == TargetOs.Linux ? ['/'] : ['/', '\\']);
+        var receipt = $"{destination}{separator}{TargetCommands.ArtifactReceipt}";
+        if (string.IsNullOrWhiteSpace(destination) || host.Os == TargetOs.Windows && destination.EndsWith(':'))
+            throw new StepException("ARTIFACT_DESTINATION", "The artifact destination must name a file or directory below the root.");
+
+        var digest = artifact.Extract
+            ? await ReadReceipt(host, receipt).ConfigureAwait(false)
+            : await ReadDigest(host, destination).ConfigureAwait(false);
+        var changed = !DigestMatches(digest, artifact.Sha256);
+        if (Planning && IsProvisional(host, destination))
+        {
+            host.Defer(output);
+            return new OperationResult(PlanDisposition.Deferred, "Provisional artifact comparison.");
+        }
+        if (Planning || !changed)
+            return SetChange(host, output, changed);
+
+        var archive = StagePath(destination);
+        string? extracted = null;
+        try
+        {
+            var download = TargetCommands.Download(host.Os, artifact.Source, archive);
+            await DownloadWithRetry(host, download).ConfigureAwait(false);
+            if (!DigestMatches(await ReadDigest(host, archive).ConfigureAwait(false), artifact.Sha256))
+                throw new StepException("ARTIFACT_DIGEST", "The downloaded artifact did not match its pinned SHA-256 digest.");
+
+            if (artifact.Extract)
+            {
+                extracted = StagePath(destination);
+                await RunCommand(host, TargetCommands.Extract(host.Os, artifact, archive, extracted), "ARTIFACT_EXTRACT",
+                    "Could not extract the verified artifact.").ConfigureAwait(false);
+                await RunCommand(host, TargetCommands.PublishDirectory(host.Os, extracted, destination, StagePath(destination)),
+                    "ARTIFACT_PUBLISH", "Could not publish the extracted artifact directory.").ConfigureAwait(false);
+                extracted = null;
+            }
+            else
+            {
+                await host.ControlSession.AtomicReplaceAsync(archive, destination, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (extracted is not null)
+                    await RunCommand(host, TargetCommands.RemoveDirectory(host.Os, extracted), "STAGE_CLEANUP",
+                        "Could not remove the staged artifact directory.", CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                await RemoveStage(host, archive).ConfigureAwait(false);
+            }
+        }
+        return SetChange(host, output, true);
+    }
+
+    private async Task<string> ReadReceipt(HostContext host, string path) =>
+        await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false) is { } data
+            ? Encoding.ASCII.GetString(data.Span).Trim() : "";
+
+    private async Task<string> ReadDigest(HostContext host, string path)
+    {
+        var result = await RunCommand(host, TargetCommands.ReadDigest(host.Os, path), "ARTIFACT_DIGEST",
+            "Could not read the target artifact digest.").ConfigureAwait(false);
+        return result.StandardOutput.Trim();
+    }
+
+    private async Task DownloadWithRetry(HostContext host, ShellCommand command)
+    {
+        // The download writes only to its private staging path. Publication and arbitrary write commands are one attempt.
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await RunCommand(host, command, "ARTIFACT_DOWNLOAD", "Could not download the artifact.")
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (Exception exception) when (attempt < 3 && !cancellationToken.IsCancellationRequested &&
+                exception is StepException or IOException or TimeoutException)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static bool DigestMatches(string actual, string expected) =>
+        actual.Equals(expected, StringComparison.OrdinalIgnoreCase);
+}

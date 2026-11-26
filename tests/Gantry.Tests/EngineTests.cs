@@ -1,0 +1,672 @@
+using System.Collections.Concurrent;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Core.Platform;
+using Gantry.Engine;
+using Gantry.Engine.Testing;
+using Xunit;
+
+namespace Gantry.Tests;
+
+public sealed class EngineTests
+{
+    private static readonly SystemdServiceSpec AdGuard = new("AdGuardHome");
+    private static readonly PosixFileAccess Private = new(null, null, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+
+    [Fact]
+    public async Task OfflineCheckUsesYamlLinesAndValidatesBothBranches()
+    {
+        using var fixture = new YamlFixture();
+        File.WriteAllText(Path.Combine(fixture.Directory, SolutionLoader.DefaultFileName), """
+            name: Homelab
+            pipelineProjects: [./Pipelines.csproj]
+            """);
+        var environmentPath = Path.Combine(fixture.Directory, "environments", "lab.yaml");
+        File.WriteAllText(environmentPath, """
+            name: lab
+            targets:
+              - id: a
+                address: localhost
+                os: windows
+            inputs:
+              servr: test
+              replicas: "2"
+              label: ""
+            """);
+
+        var solution = new SolutionLoader().Load(fixture.Directory);
+        Assert.Equal("Homelab", solution.Name);
+        Assert.Equal("./Pipelines.csproj", Assert.Single(solution.PipelineProjects));
+        var environment = Assert.Single(solution.Environments);
+        var schema = new InputSchema([
+            new("server", InputFieldType.String, Required: true),
+            new("replicas", InputFieldType.Int),
+            new("label", InputFieldType.String, NonEmpty: true)
+        ]);
+        var pipeline = PipelineBuilder.Build("check", graph =>
+        {
+            graph.Scope(new AllTargets(), scope =>
+            {
+                scope.When(true, then => then.ReadFile(then.Platform.Linux("/linux"), "Linux path"),
+                    otherwise => otherwise.WriteSecretFile(otherwise.Platform.Windows(@"C:\secret"),
+                        new SecretRef("missing-vault", "key"), otherwise.Platform.Windows(new NtfsFileAccess([], [], ["SYSTEM"])),
+                        "Windows secret"));
+            });
+        }, schema);
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(Assert.Single(environment.Targets));
+        var resolver = new TrackingResolver();
+        var engine = new GantryEngine(transport, resolver);
+
+        var (result, duration) = await engine.CheckTimedAsync(new EngineRequest(pipeline, environment));
+
+        Assert.False(result.Succeeded);
+        Assert.True(duration < TimeSpan.FromSeconds(2));
+        Assert.Empty(host.Sessions);
+        Assert.Empty(resolver.Buffers);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "INPUT_REQUIRED" &&
+            diagnostic.FilePath == environmentPath && diagnostic.Line == 7 && diagnostic.Message.Contains("server", StringComparison.Ordinal));
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "INPUT_UNKNOWN" &&
+            diagnostic.Line == 7 && diagnostic.Suggestion == "Did you mean 'server'?");
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "INPUT_TYPE" && diagnostic.Line == 8);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "INPUT_EMPTY" && diagnostic.Line == 9);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "PLATFORM_MISSING" &&
+            diagnostic.Message.Contains("Then / Linux path", StringComparison.Ordinal));
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SECRET_PROVIDER" &&
+            diagnostic.Message.Contains("Otherwise / Windows secret", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task OfflineCheckValidatesSelectorsAndSessionValueLifetimes()
+    {
+        var fixture = new EngineFixture("a", "b");
+        var undefined = new ValueRef<bool>("not defined");
+        var pipeline = PipelineBuilder.Build("check graph", graph =>
+        {
+            graph.Scope(new ExactlyOneSelector(new AllTargets()), _ => { });
+            graph.Scope(new GroupSelector("missing"), _ => { });
+            graph.Scope(new AllTargets(), scope => scope.Session("session",
+                init => init.Assert(undefined, name: "Init check"),
+                body => body.Assert(undefined, name: "Body check")));
+        });
+
+        var result = await fixture.Engine.CheckAsync(fixture.Request(pipeline));
+
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SELECTOR_CARDINALITY");
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SELECTOR_EMPTY");
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "VALUE_UNDEFINED" &&
+            diagnostic.Message.Contains("Init / Init check", StringComparison.Ordinal));
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "VALUE_UNDEFINED" &&
+            diagnostic.Message.Contains("session / Body check", StringComparison.Ordinal));
+        Assert.All(fixture.Hosts, host => Assert.Empty(host.Sessions));
+    }
+
+    [Fact]
+    public async Task PlanRunsProbesAndDefersSecretWritesAndPostStopTransforms()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        host.Files["/config"] = Bytes("existing");
+        var probes = 0;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Script != "check prerequisites")
+                return Pass();
+            probes++;
+            return Respond(0, "ready");
+        };
+        var pipeline = PipelineBuilder.Build("plan", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            var config = scope.ReadFile(scope.Platform.Linux("/config"));
+            var service = scope.ReadService(scope.Platform.Linux(AdGuard));
+            var probe = scope.ReadExec(new ShellCommand("check prerequisites"));
+            var ready = scope.Compute(config, probe, (value, cmd) => FileText(value) == "existing" &&
+                cmd.StandardOutput == "ready", "Read computed prerequisites");
+            scope.Assert(ready);
+            scope.Assert(scope.Compute(service, value => value == ServiceState.Running));
+            scope.ServiceAction(scope.Platform.Linux(AdGuard), ServiceAction.Stop, "Stop");
+            var change = scope.TransformFile(scope.Platform.Linux("/config"),
+                value => Bytes($"{FileText(value)} edited"), name: "Transform");
+            scope.Assert(scope.Compute(change, output => output.Changed), name: "Check deferred result");
+            scope.WriteFile(scope.Platform.Linux("/normal"), Bytes("new"), name: "Write normal");
+            scope.WriteSecretFile(scope.Platform.Linux("/secret"), new SecretRef("test", "key"),
+                scope.Platform.Linux(Private), "Write secret");
+        }));
+        var engine = new GantryEngine(fixture.Transport, fixture.Resolver, skipSecrets: true);
+        var events = new RecordedEvents();
+
+        var plan = await engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.Equal(1, probes);
+        Assert.Equal("existing", FileText(host.Files["/config"]));
+        Assert.Equal(ServiceState.Running, host.Services[AdGuard.Name]);
+        Assert.False(host.Files.ContainsKey("/normal"));
+        Assert.False(host.Files.ContainsKey("/secret"));
+        Assert.Empty(fixture.Resolver.Buffers);
+        AssertStep(plan, "Transform", PlanDisposition.Deferred, "Provisional");
+        AssertStep(plan, "Check deferred result", PlanDisposition.Deferred, "Pending");
+        AssertStep(plan, "Write secret", PlanDisposition.Deferred, "Unknown");
+        Assert.Contains(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted &&
+            item.Disposition == PlanDisposition.Deferred && item.Path[^1] == "Transform");
+        Assert.All(host.Sessions, session => Assert.True(session.IsDisposed));
+
+        var apply = await engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(apply.Succeeded);
+        Assert.Equal("APPLY_SKIP_SECRETS", Assert.Single(apply.Diagnostics).Code);
+        Assert.Single(host.Sessions);
+    }
+
+    [Fact]
+    public async Task ApplyAbortsWhenElevationOrAnAssertionFailsPreflight()
+    {
+        var elevated = new TargetHost("a", "a", TargetOs.Linux) { Elevate = true };
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(elevated);
+        host.Elevated = false;
+        var engine = new GantryEngine(transport, new TrackingResolver());
+        var pipeline = PipelineBuilder.Build("preflight", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            scope.WriteFile(scope.Platform.Linux("/must-not-write"), Bytes("data"));
+            scope.Assert(false, AssertionGate.Cohort);
+        }));
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [elevated] });
+
+        var elevationFailure = await engine.ApplyAsync(request);
+        Assert.Equal("ELEVATION_REQUIRED", Assert.Single(elevationFailure.Diagnostics).Code);
+        Assert.Empty(host.Files);
+
+        host.Elevated = true;
+        var assertionFailure = await engine.ApplyAsync(request);
+        Assert.Equal("ASSERTION_FAILED", Assert.Single(assertionFailure.Diagnostics).Code);
+        Assert.Empty(host.Files);
+        Assert.Equal(2, host.Sessions.Count);
+        Assert.All(host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Fact]
+    public async Task ApplyPreservesAdGuardShutdownFlushAndSecondApplyChangesNothing()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        host.Files["/config"] = Bytes("old\n");
+        host.ServiceStopped = (target, _, _) =>
+        {
+            target.Files["/config"] = Bytes(FileText(target.Files["/config"]) + "flushed\n");
+            return ValueTask.CompletedTask;
+        };
+        var pipeline = PipelineBuilder.Build("AdGuard", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            var path = scope.Platform.Linux("/config");
+            var service = scope.Platform.Linux(AdGuard);
+            var current = scope.ReadFile(path);
+            var needsEdit = scope.Compute(current, value => !FileText(value).Contains("new rewrite", StringComparison.Ordinal));
+            scope.When(needsEdit, update =>
+            {
+                update.ServiceAction(service, ServiceAction.Stop);
+                update.TransformFile(path, value => Bytes(FileText(value) + "new rewrite\n"),
+                    scope.Platform.Linux(Private), "Transform");
+                update.ServiceAction(service, ServiceAction.RestoreIfStoppedByRun);
+            });
+        }));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal(3, result.Steps.Count(step => step.Outcome == StepOutcome.Changed));
+        Assert.Equal("old\nflushed\nnew rewrite\n", FileText(host.Files["/config"]));
+        Assert.Equal(Private.Mode, host.Modes["/config"]);
+        Assert.Equal(ServiceState.Running, host.Services[AdGuard.Name]);
+        Assert.Single(host.Files);
+
+        var second = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+        Assert.True(second.Succeeded, Describe(second.Diagnostics));
+        Assert.DoesNotContain(second.Steps, step => step.Outcome == StepOutcome.Changed);
+        Assert.Equal("old\nflushed\nnew rewrite\n", FileText(host.Files["/config"]));
+    }
+
+    [Fact]
+    public async Task BatchWaitsForTheWholeCohortBeforeAdvancing()
+    {
+        var fixture = new EngineFixture("a", "b", "c");
+        var order = new ConcurrentQueue<(string Host, string Step)>();
+        var firstCohortStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        foreach (var host in fixture.Hosts)
+        {
+            host.CommandHandler = async (session, command, cancellationToken) =>
+            {
+                var id = session.Target.Id;
+                order.Enqueue((id, command.Script + "-start"));
+                if (command.Script == "first" && id is "a" or "b")
+                {
+                    if (Interlocked.Increment(ref started) == 2)
+                        firstCohortStarted.TrySetResult();
+                    await firstCohortStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                    if (id == "b")
+                        await Task.Delay(20, cancellationToken);
+                }
+                order.Enqueue((id, command.Script + "-end"));
+                return new CommandResult(0, "", "");
+            };
+        }
+        var pipeline = PipelineBuilder.Build("batch", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            scope.ExecWrite(new ShellCommand("first"));
+            scope.ExecWrite(new ShellCommand("second"));
+        }, dispatch: new DispatchPolicy.Batch(2)));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        var calls = order.ToArray();
+        Assert.All(calls[..2], call => Assert.Equal("first-start", call.Step));
+        Assert.All(calls[2..4], call => Assert.Equal("first-end", call.Step));
+        Assert.All(calls[4..8], call => Assert.Equal("second", call.Step.Split('-')[0]));
+        Assert.Equal(new[] { ("c", "first-start"), ("c", "first-end"), ("c", "second-start"), ("c", "second-end") },
+            calls[8..]);
+    }
+
+    [Fact]
+    public async Task SerialRunsEachHostInOrderAndNestedScopesAcquireParentPermits()
+    {
+        var fixture = new EngineFixture("a", "b", "c");
+        var order = new ConcurrentQueue<(string Host, string Step)>();
+        var active = 0;
+        var parallel = false;
+        foreach (var host in fixture.Hosts)
+        {
+            host.CommandHandler = async (session, command, cancellationToken) =>
+            {
+                if (Interlocked.Increment(ref active) > 1)
+                    Volatile.Write(ref parallel, true);
+                try
+                {
+                    order.Enqueue((session.Target.Id, command.Script));
+                    await Task.Delay(10, cancellationToken);
+                    return new CommandResult(0, "", "");
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref active);
+                }
+            };
+        }
+        var pipeline = PipelineBuilder.Build("concurrency", graph =>
+        {
+            graph.Scope(new AllTargets(), outer =>
+            {
+                outer.ExecWrite(new ShellCommand("before"));
+                outer.Scope(new AllTargets(), inner => inner.ExecWrite(new ShellCommand("nested")), maxInFlight: 8);
+                outer.ExecWrite(new ShellCommand("after"));
+            }, dispatch: new DispatchPolicy.Serial());
+            graph.Scope(new HostSelector("a"), outer =>
+                outer.Scope(new UnionSelector(new HostSelector("b"), new HostSelector("c")),
+                    inner => inner.ExecWrite(new ShellCommand("different group")),
+                    maxInFlight: 8), maxInFlight: 1);
+        });
+
+        var apply = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
+        Assert.False(parallel);
+        Assert.Equal(new[]
+        {
+            ("a", "before"), ("a", "nested"), ("a", "after"),
+            ("b", "before"), ("b", "nested"), ("b", "after"),
+            ("c", "before"), ("c", "nested"), ("c", "after"),
+            ("b", "different group"), ("c", "different group")
+        }, order.ToArray());
+    }
+
+    [Theory]
+    [InlineData(RescueReport.Recovered, true)]
+    [InlineData(RescueReport.FailRun, false)]
+    public async Task RescueWaitsForInFlightWorkAndOnlyRestoresServicesStoppedByRun(RescueReport report, bool succeeded)
+    {
+        var fixture = new EngineFixture("a", "b", "c");
+        var inflight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new ConcurrentQueue<(string Host, string Step)>();
+        foreach (var host in fixture.Hosts)
+        {
+            host.Services[AdGuard.Name] = host.Target.Id == "c" ? ServiceState.Stopped : ServiceState.Running;
+            host.CommandHandler = async (session, command, cancellationToken) =>
+            {
+                var id = session.Target.Id;
+                if (command.Script == "restore checkpoint")
+                    calls.Enqueue((id, "rescue"));
+                if (command.Script != "attempt")
+                    return null;
+
+                calls.Enqueue((id, "attempt"));
+                if (id == "a")
+                {
+                    await inflight.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                    return new CommandResult(9, "raw private output", "raw private error");
+                }
+                if (id == "b")
+                {
+                    inflight.TrySetResult();
+                    await settle.Task.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+                    calls.Enqueue((id, "settled"));
+                }
+                return new CommandResult(0, "", "");
+            };
+        }
+        var pipeline = PipelineBuilder.Build("rescue", graph =>
+        {
+            var service = graph.Platform.Linux(AdGuard);
+            graph.Scope(new AllTargets(), scope =>
+            {
+                scope.ServiceAction(service, ServiceAction.Stop);
+                scope.ExecWrite(new ShellCommand("attempt"), "Attempt");
+                scope.ExecWrite(new ShellCommand("should not run"), "After failure");
+            }, maxInFlight: 2, onFailure: StepBuilder.Rescue(rescue =>
+            {
+                rescue.ExecWrite(new ShellCommand("restore checkpoint"));
+                rescue.ServiceAction(service, ServiceAction.RestoreIfStoppedByRun);
+            }, report));
+        });
+        var events = new RecordedEvents(item =>
+        {
+            if (item.Outcome == StepOutcome.Failed && item.Path[^1] == "Attempt")
+                failed.TrySetResult();
+        });
+
+        var execution = fixture.Engine.ApplyAsync(fixture.Request(pipeline), events);
+        await failed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        try
+        {
+            Assert.DoesNotContain(calls, call => call.Step == "rescue");
+        }
+        finally
+        {
+            settle.TrySetResult();
+        }
+        var result = await execution;
+
+        Assert.Equal(succeeded, result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "EXEC_WRITE_FAILED");
+        Assert.DoesNotContain("raw private", JsonSerializer.Serialize(events.Items), StringComparison.Ordinal);
+        Assert.DoesNotContain(result.Steps, step => step.Path[^1] == "After failure");
+        Assert.DoesNotContain(calls, call => call == ("c", "attempt"));
+        Assert.True(Array.IndexOf(calls.ToArray(), ("b", "settled")) <
+            Array.FindIndex(calls.ToArray(), call => call.Step == "rescue"));
+        Assert.Equal(succeeded, result.Steps.Any(step => step.Outcome == StepOutcome.Recovered));
+        Assert.Equal(ServiceState.Running, fixture.Hosts[0].Services[AdGuard.Name]);
+        Assert.Equal(ServiceState.Running, fixture.Hosts[1].Services[AdGuard.Name]);
+        Assert.Equal(ServiceState.Stopped, fixture.Hosts[2].Services[AdGuard.Name]);
+    }
+
+    [Fact]
+    public async Task SessionRunsInitOnceAndRescuesWithinTheSameWarmShell()
+    {
+        var fixture = new EngineFixture(TargetOs.Windows, "win");
+        var host = fixture.Hosts[0];
+        var calls = new List<string>();
+        host.CommandHandler = (session, command, _) =>
+        {
+            calls.Add(command.Script);
+            Assert.Equal("warm", session.Name);
+            Assert.Equal(ShellKind.Pwsh, session.Shell);
+            Assert.False(session.IsDisposed);
+            switch (command.Script)
+            {
+                case "init":
+                    session.State["connected"] = true;
+                    return Respond(0);
+                case "body":
+                    Assert.Equal(true, session.State["connected"]);
+                    session.State["body ran"] = true;
+                    return Respond(0);
+                case "fail":
+                    return Respond(1);
+                case "rescue":
+                    Assert.Equal(true, session.State["body ran"]);
+                    return Respond(0);
+                default:
+                    throw new InvalidOperationException("Unexpected command.");
+            }
+        };
+        var pipeline = PipelineBuilder.Build("session", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            scope.Session("warm", init => init.Exec("init"), body =>
+            {
+                body.Exec("body");
+                body.Exec("fail");
+            }, shell: ShellKind.Pwsh, onFailure: StepBuilder.Rescue(
+                rescue => rescue.ExecWrite(new ShellCommand("rescue")), RescueReport.Recovered));
+        }));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal(new[] { "init", "body", "fail", "rescue" }, calls);
+        Assert.Equal(2, host.Sessions.Count(session => session.Name == "warm"));
+        Assert.All(host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Fact]
+    public async Task WindowsSecretFileDetectsDriftAndNeverReportsContentOrDigests()
+    {
+        var fixture = new EngineFixture(TargetOs.Windows, "win");
+        const string path = @"C:\Gantry\secret.txt";
+        const string plaintext = "very private string";
+        fixture.Resolver.Content = plaintext;
+        var host = fixture.Hosts[0];
+        host.Files[path] = Bytes("old secret");
+        var events = new RecordedEvents();
+        var pipeline = PipelineBuilder.Build("secrets", graph =>
+        {
+            graph.WriteSecretFile(graph.Platform.Windows(path), new SecretRef("test", "secret-reference-key"),
+                graph.Platform.Windows(new NtfsFileAccess([], [], ["SYSTEM"])), "Write credentials");
+        });
+        var request = fixture.Request(pipeline);
+
+        var plan = await fixture.Engine.PlanAsync(request, events);
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.Equal(PlanDisposition.Change, Assert.Single(plan.Steps).Disposition);
+        Assert.Equal("old secret", FileText(host.Files[path]));
+
+        var apply = await fixture.Engine.ApplyAsync(request, events);
+        Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
+        Assert.Equal(StepOutcome.Changed, Assert.Single(apply.Steps).Outcome);
+        Assert.Equal(plaintext, FileText(host.Files[path]));
+        Assert.Contains("SYSTEM", host.AccessRules[path], StringComparison.Ordinal);
+        Assert.Single(host.Files);
+
+        var second = await fixture.Engine.ApplyAsync(request, events);
+        Assert.True(second.Succeeded, Describe(second.Diagnostics));
+        Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps).Outcome);
+        var serialized = JsonSerializer.Serialize(new { plan, apply, second, events = events.Items });
+        Assert.DoesNotContain(plaintext, serialized, StringComparison.Ordinal);
+        Assert.DoesNotContain("old secret", serialized, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-reference-key", serialized, StringComparison.Ordinal);
+        Assert.DoesNotContain(Convert.ToHexString(SHA256.HashData(Bytes(plaintext))), serialized, StringComparison.Ordinal);
+        Assert.Equal(5, fixture.Resolver.Buffers.Count);
+        Assert.All(fixture.Resolver.Buffers, buffer => Assert.All(buffer, value => Assert.Equal(0, value)));
+    }
+
+    [Fact]
+    public async Task ActiveSecretIsRedactedFromLaterDiagnosticsAndEvents()
+    {
+        var fixture = new EngineFixture("a");
+        var secret = fixture.Resolver.Content;
+        var events = new RecordedEvents();
+        var pipeline = PipelineBuilder.Build("redaction", graph =>
+        {
+            graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("test", "key"),
+                graph.Platform.Linux(Private), "Write credentials");
+            graph.Assert(false, name: $"Require {secret}");
+        });
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.False(plan.Succeeded);
+        var diagnostic = Assert.Single(plan.Diagnostics);
+        Assert.Equal("ASSERTION_FAILED", diagnostic.Code);
+        Assert.Contains("Require [REDACTED]", diagnostic.Message);
+        Assert.Contains(events.Items, item => item.Kind == ExecutionEventKind.Diagnostic &&
+            item.Path[^1] == "Require [REDACTED]");
+        Assert.DoesNotContain(secret, JsonSerializer.Serialize(events.Items), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ArtifactRetriesOnlyDownloadAndRejectsAnUnverifiedArtifact()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var source = new Uri("https://artifacts.example.test/app");
+        var artifact = Bytes("signed by digest");
+        var digest = Convert.ToHexString(SHA256.HashData(artifact));
+        host.Artifacts[source] = artifact;
+        var attempts = 0;
+        host.CommandHandler = (_, command, _) => command.Script.StartsWith("curl ", StringComparison.Ordinal) &&
+            Interlocked.Increment(ref attempts) == 1 ? Respond(1) : Pass();
+        Pipeline Build(string pin) => PipelineBuilder.Build("artifact", graph =>
+            graph.ArtifactInstall(graph.Platform.Linux(new ArtifactSpec(source, pin, "/app"))));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(Build(digest)));
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal(2, attempts);
+        Assert.Equal(artifact, host.Files["/app"]);
+        Assert.Single(host.Files);
+
+        var second = await fixture.Engine.ApplyAsync(fixture.Request(Build(digest)));
+        Assert.True(second.Succeeded, Describe(second.Diagnostics));
+        Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps).Outcome);
+        Assert.Equal(2, attempts);
+
+        var rejected = await fixture.Engine.ApplyAsync(fixture.Request(Build(new string('0', 64))));
+        Assert.False(rejected.Succeeded);
+        Assert.Equal("ARTIFACT_DIGEST", Assert.Single(rejected.Diagnostics).Code);
+        Assert.Equal(3, attempts);
+        Assert.Equal(artifact, host.Files["/app"]);
+        Assert.Single(host.Files);
+    }
+
+    [Fact]
+    public async Task ExtractedArtifactPreservesFilesOutsideTheArchive()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var source = new Uri("https://artifacts.example.test/release.zip");
+        using var archive = new MemoryStream();
+        using (var zip = new ZipArchive(archive, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using var file = zip.CreateEntry("app").Open();
+            file.Write(Bytes("new release"));
+        }
+
+        var data = archive.ToArray();
+        host.Artifacts[source] = data;
+        host.Files["/release/app"] = Bytes("old release");
+        host.Files["/release/.env"] = Bytes("local configuration");
+        var artifact = new ArtifactSpec(source, Convert.ToHexString(SHA256.HashData(data)), "/release", Extract: true);
+        var pipeline = PipelineBuilder.Build("archive", graph => graph.ArtifactInstall(graph.Platform.Linux(artifact)));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal("new release", FileText(host.Files["/release/app"]));
+        Assert.Equal("local configuration", FileText(host.Files["/release/.env"]));
+        Assert.DoesNotContain(host.Files.Keys, path => path.Contains(".gantry-", StringComparison.Ordinal) &&
+            !path.EndsWith(".gantry-artifact-sha256", StringComparison.Ordinal));
+
+        var second = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+        Assert.True(second.Succeeded, Describe(second.Diagnostics));
+        Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps).Outcome);
+    }
+
+    private static void AssertStep(PlanResult result, string name, PlanDisposition disposition, string text)
+    {
+        var step = Assert.Single(result.Steps, step => step.Path[^1] == name);
+        Assert.Equal(disposition, step.Disposition);
+        Assert.Contains(text, step.Summary, StringComparison.Ordinal);
+    }
+
+    private static byte[] Bytes(string content) => Encoding.UTF8.GetBytes(content);
+
+    private static string FileText(ReadOnlyMemory<byte>? content) =>
+        content is { } value ? Encoding.UTF8.GetString(value.Span) : "";
+
+    private static string Describe(IEnumerable<Diagnostic> diagnostics) =>
+        string.Join(Environment.NewLine, diagnostics.Select(diagnostic => diagnostic.Message));
+
+    private static ValueTask<CommandResult?> Respond(int code, string output = "") =>
+        ValueTask.FromResult<CommandResult?>(new CommandResult(code, output, ""));
+
+    private static ValueTask<CommandResult?> Pass() => ValueTask.FromResult<CommandResult?>(null);
+
+    private sealed class EngineFixture
+    {
+        public EngineFixture(params string[] hosts) : this(TargetOs.Linux, hosts) { }
+
+        public EngineFixture(TargetOs os, params string[] hosts)
+        {
+            var targets = hosts.Select(id => new TargetHost(id, id, os)).ToArray();
+            Hosts = targets.Select(Transport.AddHost).ToArray();
+            Environment = new EnvironmentConfig("test")
+            {
+                Targets = targets,
+                SecretProviders = [new SecretProviderConfig("test", "test")]
+            };
+            Engine = new GantryEngine(Transport, Resolver);
+        }
+
+        public InMemoryTargetTransport Transport { get; } = new();
+        public TrackingResolver Resolver { get; } = new();
+        public InMemoryTarget[] Hosts { get; }
+        public EnvironmentConfig Environment { get; }
+        public GantryEngine Engine { get; }
+
+        public EngineRequest Request(Pipeline pipeline) => new(pipeline, Environment);
+    }
+
+    private sealed class TrackingResolver : ISecretResolver
+    {
+        public ConcurrentQueue<byte[]> Buffers { get; } = new();
+        public string Content { get; set; } = "test secret";
+
+        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var bytes = Bytes(Content);
+            Buffers.Enqueue(bytes);
+            return ValueTask.FromResult(new SecretLease(bytes));
+        }
+    }
+
+    private sealed class RecordedEvents(Action<ExecutionEvent>? capture = null) : IProgress<ExecutionEvent>
+    {
+        public ConcurrentQueue<ExecutionEvent> Items { get; } = new();
+
+        public void Report(ExecutionEvent value)
+        {
+            Items.Enqueue(value);
+            capture?.Invoke(value);
+        }
+    }
+
+    private sealed class YamlFixture : IDisposable
+    {
+        public YamlFixture()
+        {
+            Directory = System.IO.Directory.CreateTempSubdirectory("gantry-engine-test-").FullName;
+            System.IO.Directory.CreateDirectory(Path.Combine(Directory, "environments"));
+        }
+
+        public string Directory { get; }
+
+        public void Dispose() => System.IO.Directory.Delete(Directory, recursive: true);
+    }
+}

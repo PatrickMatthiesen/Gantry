@@ -2,11 +2,9 @@
 
 # Gantry
 
-Gantry is a controller-only configuration and automation engine for Linux and Windows. Pipelines use a C# builder. The SSH transport is designed to use SFTP and persistent, readable shell commands without installing Gantry on targets.
+Gantry is a controller-only configuration and automation engine for Linux and Windows. Pipelines use a C# builder. The SSH transport uses SFTP and persistent shell sessions without installing Gantry on targets.
 
-The current implementation contains the core models, intermediate representation, builder, and interfaces. The SSH transport, secret providers, engine, manifest parsing, and CLI commands are Phase 2 work.
-
-## Build and test
+## Quick start
 
 Use the .NET 11 SDK.
 
@@ -15,7 +13,19 @@ dotnet build
 dotnet test
 ```
 
-## Phase 2 interfaces
+Run the homelab metrics pipeline with in-memory Linux and Windows targets. Each CLI process starts with fresh demo targets.
+
+```sh
+solution=samples/homelab/gantry.solution.yaml
+dotnet run --project src/Gantry.Cli -- list --solution "$solution"
+dotnet run --project src/Gantry.Cli -- check --solution "$solution" --env home --pipeline metrics-service
+dotnet run --project src/Gantry.Cli -- plan --solution "$solution" --env home --pipeline metrics-service --demo
+dotnet run --project src/Gantry.Cli -- apply --solution "$solution" --env home --pipeline metrics-service --demo
+```
+
+`check` validates the pipeline locally. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
+
+## Project interfaces
 
 | Project | Core interfaces |
 | --- | --- |
