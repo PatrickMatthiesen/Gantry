@@ -1,7 +1,9 @@
+using System.Buffers.Text;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Gantry.Core.Ir;
+using Gantry.Core.Abstractions;
 
 namespace Gantry.Transport.Ssh;
 
@@ -11,9 +13,10 @@ public sealed class PersistentShellChannel : IAsyncDisposable
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(5);
     private readonly Stream _stream;
-    private readonly StreamReader _reader;
+    private readonly Decoder _decoder = Encoding.UTF8.GetDecoder();
     private readonly SemaphoreSlim _commands = new(1);
-    private readonly char[] _buffer = new char[4096];
+    private readonly byte[] _wire = new byte[4096];
+    private readonly char[] _buffer = new char[Encoding.UTF8.GetMaxCharCount(4096)];
     private int _offset;
     private int _length;
     private int _closed;
@@ -27,20 +30,36 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             throw new ArgumentOutOfRangeException(nameof(shell));
 
         _stream = stream;
-        _reader = new StreamReader(stream, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, leaveOpen: true);
         Shell = shell;
     }
 
     public ShellKind Shell { get; }
 
-    public async ValueTask<CommandResult> ExecuteAsync(
-        ShellCommand command,
-        string? workingDirectory = null,
-        CancellationToken cancellationToken = default)
+    public ValueTask<CommandResult> ExecuteAsync(ShellCommand command, string? workingDirectory = null,
+        CancellationToken cancellationToken = default) =>
+        ExecuteCoreAsync(command, workingDirectory, null, null, cancellationToken);
+
+    internal ValueTask<CommandResult> WriteFileAsync(ShellCommand command, ReadOnlyMemory<byte> input,
+        CancellationToken cancellationToken) => ExecuteCoreAsync(command, null, input, null, cancellationToken);
+
+    internal async ValueTask<ZeroingBuffer?> ReadFileAsync(ShellCommand command, CancellationToken cancellationToken)
+    {
+        using var output = new EncodedFile();
+        var result = await ExecuteCoreAsync(command, null, null, output, cancellationToken).ConfigureAwait(false);
+        return result.ExitCode switch
+        {
+            0 => output.Decode(),
+            44 => null,
+            _ => throw new IOException("Could not read a regular target file.")
+        };
+    }
+
+    private async ValueTask<CommandResult> ExecuteCoreAsync(ShellCommand command, string? workingDirectory,
+        ReadOnlyMemory<byte>? input, EncodedFile? output, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(command);
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
-        var script = ShellProtocol.Build(Shell, command, workingDirectory, nonce);
+        var script = ShellProtocol.Build(Shell, command, workingDirectory, nonce, input.HasValue);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(command.Timeout ?? DefaultTimeout);
         var token = timeout.Token;
@@ -54,9 +73,17 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             using var interrupt = token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
             try
             {
-                await WriteAsync(script, token).ConfigureAwait(false);
+                if (input is { } bytes)
+                {
+                    var delimiter = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal) + 1;
+                    await WriteAsync(script[..delimiter], token).ConfigureAwait(false);
+                    await WriteEncodedAsync(bytes, token).ConfigureAwait(false);
+                    await WriteAsync(script[delimiter..], token).ConfigureAwait(false);
+                }
+                else
+                    await WriteAsync(script, token).ConfigureAwait(false);
                 await ReadUntilAsync($"\u001e{nonce}:out\u001f", capture: false, token).ConfigureAwait(false);
-                var stdout = await ReadUntilAsync($"\u001e{nonce}:err\u001f", capture: true, token).ConfigureAwait(false);
+                var stdout = await ReadUntilAsync($"\u001e{nonce}:err\u001f", capture: output is null, token, output).ConfigureAwait(false);
                 var stderr = await ReadUntilAsync($"\u001e{nonce}:exit:", capture: true, token).ConfigureAwait(false);
                 var status = await ReadUntilAsync("\u001f", capture: true, token).ConfigureAwait(false);
                 if (!int.TryParse(status, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exitCode))
@@ -74,6 +101,11 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         }
         finally
         {
+            if (output is not null)
+            {
+                // The unread suffix only contains framing or diagnostics after a successful read.
+                Array.Clear(_buffer, 0, Volatile.Read(ref _closed) == 0 ? _offset : _buffer.Length);
+            }
             _commands.Release();
         }
     }
@@ -103,7 +135,57 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         }
     }
 
-    private async ValueTask<string> ReadUntilAsync(string marker, bool capture, CancellationToken cancellationToken)
+    private async ValueTask WriteEncodedAsync(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    {
+        var encoded = new byte[77];
+        try
+        {
+            for (var offset = 0; offset < bytes.Length;)
+            {
+                var count = Math.Min(57, bytes.Length - offset);
+                Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded, out _, out var written);
+                encoded[written] = (byte)'\n';
+                await _stream.WriteAsync(encoded.AsMemory(0, written + 1), token).ConfigureAwait(false);
+                offset += count;
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(encoded);
+        }
+    }
+
+    private sealed class EncodedFile : IDisposable
+    {
+        private byte[] _buffer = new byte[4096];
+        private int _count;
+
+        public void Append(char character)
+        {
+            if (character > 127)
+                throw new InvalidDataException("The target returned invalid file data.");
+            if (_count == _buffer.Length)
+            {
+                var replacement = new byte[checked(_buffer.Length * 2)];
+                _buffer.CopyTo(replacement, 0);
+                CryptographicOperations.ZeroMemory(_buffer);
+                _buffer = replacement;
+            }
+            _buffer[_count++] = (byte)character;
+        }
+
+        public ZeroingBuffer Decode()
+        {
+            if (Base64.DecodeFromUtf8InPlace(_buffer.AsSpan(0, _count), out var length) != System.Buffers.OperationStatus.Done)
+                throw new InvalidDataException("The target returned invalid file data.");
+            return new ZeroingBuffer(_buffer.AsSpan(0, length).ToArray());
+        }
+
+        public void Dispose() => CryptographicOperations.ZeroMemory(_buffer);
+    }
+
+    private async ValueTask<string> ReadUntilAsync(string marker, bool capture, CancellationToken cancellationToken,
+        EncodedFile? output = null)
     {
         var result = capture ? new StringBuilder() : null;
         var matched = 0;
@@ -111,13 +193,26 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         {
             if (_offset == _length)
             {
-                _length = await _reader.ReadAsync(_buffer.AsMemory(), cancellationToken).ConfigureAwait(false);
-                _offset = 0;
-                if (_length == 0)
-                    throw new EndOfStreamException("The SSH shell closed before it completed the command.");
+                try
+                {
+                    var read = await _stream.ReadAsync(_wire, cancellationToken).ConfigureAwait(false);
+                    if (read == 0)
+                        throw new EndOfStreamException("The SSH shell closed before it completed the command.");
+                    _length = _decoder.GetChars(_wire.AsSpan(0, read), _buffer, flush: false);
+                    _offset = 0;
+                    if (_length == 0)
+                        continue;
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(_wire);
+                }
             }
 
-            var character = _buffer[_offset++];
+            var character = _buffer[_offset];
+            if (output is not null)
+                _buffer[_offset] = '\0';
+            _offset++;
             if (character == marker[matched])
             {
                 if (++matched == marker.Length)
@@ -126,6 +221,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             }
 
             result?.Append(marker.AsSpan(0, matched));
+            for (var index = 0; output is not null && index < matched; index++)
+                output.Append(marker[index]);
             // The first character of every frame marker occurs only at its start.
             if (character == marker[0])
                 matched = 1;
@@ -133,6 +230,7 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             {
                 matched = 0;
                 result?.Append(character);
+                output?.Append(character);
             }
         }
     }
@@ -149,7 +247,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         await _commands.WaitAsync().ConfigureAwait(false);
         try
         {
-            _reader.Dispose();
+            Array.Clear(_buffer);
+            CryptographicOperations.ZeroMemory(_wire);
         }
         finally
         {

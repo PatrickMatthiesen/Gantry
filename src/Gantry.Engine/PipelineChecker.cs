@@ -20,6 +20,22 @@ public sealed class PipelineChecker
         return (new CheckResult(validation.Diagnostics.ToArray()), Stopwatch.GetElapsedTime(started));
     }
 
+    public static InputValidationResult ValidateInputs(EnvironmentConfig environment, InputSchema schema)
+    {
+        var validation = new Validation(environment, default);
+        validation.CheckInputs(schema);
+        validation.CheckInputSecrets();
+        return new InputValidationResult(validation.Diagnostics);
+    }
+
+    public static Diagnostic InvalidInput(EnvironmentConfig environment, string input, string message)
+    {
+        var source = EnvironmentSources.Find(environment);
+        int? line = source?.InputLines.GetValueOrDefault(input);
+        return new Diagnostic("INPUT_VALUE", DiagnosticSeverity.Error, message, source?.File,
+            line is > 0 ? line : source?.InputsLine);
+    }
+
     internal static bool ValidSecretSyntax(SecretRef reference) =>
         char.IsAsciiLetterOrDigit(reference.Provider[0]) &&
         reference.Provider.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.') &&
@@ -50,24 +66,17 @@ public sealed class PipelineChecker
                     Error("SECRET_PROVIDER_DUPLICATE", $"Secret provider '{group.Key}' appears more than once.");
             }
 
+            foreach (var provider in environment.SecretProviders)
+                CheckProvider(provider);
             if (pipeline.Inputs is { } schema)
-            {
-                Diagnostics.AddRange(schema.Validate(environment.Inputs, _source?.File, _source?.InputLines)
-                    .Diagnostics.Select(diagnostic => diagnostic with { Line = diagnostic.Line ?? _source?.InputsLine }));
-                var known = schema.Fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
-                var unknown = environment.Inputs.Keys.Where(key => !known.Contains(key)).Order(StringComparer.Ordinal);
-                var index = Diagnostics.FindIndex(diagnostic => diagnostic.Code == "INPUT_UNKNOWN");
-                foreach (var key in unknown)
-                {
-                    var best = known.Select(name => (Name: name, Distance: Distance(key, name)))
-                        .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
-                        .FirstOrDefault();
-                    if (best.Name is not null && best.Distance <= Math.Clamp(key.Length / 3, 1, 3))
-                        Diagnostics[index] = Diagnostics[index] with { Suggestion = $"Did you mean '{best.Name}'?" };
-                    index++;
-                }
-            }
+                CheckInputs(schema);
 
+            CheckInputSecrets();
+            Block(pipeline.Body, environment.Targets, [], pipeline.Name);
+        }
+
+        public void CheckInputSecrets()
+        {
             foreach (var (key, value) in environment.Inputs)
             {
                 if (value is SecretRef reference)
@@ -76,7 +85,59 @@ public sealed class PipelineChecker
                     CheckSecret(reference, $"Input '{key}'", line is > 0 ? line : _source?.InputsLine);
                 }
             }
-            Block(pipeline.Body, environment.Targets, [], pipeline.Name);
+        }
+
+        public void CheckInputs(InputSchema schema)
+        {
+            Diagnostics.AddRange(schema.Validate(environment.Inputs, _source?.File, _source?.InputLines)
+                .Diagnostics.Select(diagnostic => diagnostic with { Line = diagnostic.Line ?? _source?.InputsLine }));
+            var known = schema.Fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
+            var unknown = environment.Inputs.Keys.Where(key => !known.Contains(key)).Order(StringComparer.Ordinal);
+            var index = Diagnostics.FindIndex(diagnostic => diagnostic.Code == "INPUT_UNKNOWN");
+            foreach (var key in unknown)
+            {
+                var best = known.Select(name => (Name: name, Distance: Distance(key, name)))
+                    .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
+                    .FirstOrDefault();
+                if (best.Name is not null && best.Distance <= Math.Clamp(key.Length / 3, 1, 3))
+                    Diagnostics[index] = Diagnostics[index] with { Suggestion = $"Did you mean '{best.Name}'?" };
+                index++;
+            }
+        }
+
+        private void CheckProvider(SecretProviderConfig provider)
+        {
+            var source = _source?.Providers.GetValueOrDefault(provider.Id);
+            switch (provider.Kind)
+            {
+                case "env":
+                    if (provider.Settings.TryGetValue("prefix", out var prefix) && prefix is not string)
+                        Invalid("prefix", "must be a string");
+                    break;
+                case "file":
+                    if (provider.Settings.GetValueOrDefault("rootDirectory") is not string directory ||
+                        !Path.IsPathFullyQualified(directory) || directory.Contains('\0'))
+                        Invalid("rootDirectory", "must be an absolute directory path");
+                    break;
+                case "azureKeyVault":
+                case "azure-key-vault":
+                    if (provider.Settings.GetValueOrDefault("vaultUri") is not string address ||
+                        !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                        string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
+                        uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/")
+                        Invalid("vaultUri", "must be an HTTPS vault endpoint");
+                    break;
+                default:
+                    Error("SECRET_PROVIDER_CONFIG", $"Secret provider '{provider.Id}' has an unsupported kind.", source?.KindLine);
+                    break;
+            }
+
+            void Invalid(string key, string requirement)
+            {
+                int? line = source?.SettingLines.GetValueOrDefault(key);
+                Error("SECRET_PROVIDER_CONFIG", $"Secret provider '{provider.Id}' setting '{key}' {requirement}.",
+                    line is > 0 ? line : source?.Line);
+            }
         }
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
@@ -109,6 +170,14 @@ public sealed class PipelineChecker
                         Rescue(nested.OnFailure, selected, inherited, path);
                         break;
                     case SessionNode session:
+                        if (session.Shell is { } shell)
+                        {
+                            foreach (var target in targets)
+                            {
+                                if (!Enum.IsDefined(shell) || shell == ShellKind.Sh && target.Os == TargetOs.Windows)
+                                    Error("SESSION_SHELL", $"{path} requests {shell}, which is incompatible with target '{target.Id}' ({target.Os}).");
+                            }
+                        }
                         var sessionValues = new HashSet<ValueRef>(defined);
                         Block(session.Init, targets, sessionValues, $"{path} / Init");
                         Block(session.Body, targets, sessionValues, path);
@@ -242,7 +311,7 @@ public sealed class PipelineChecker
         }
 
         private void Error(string code, string message, int? line = null) =>
-            Diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message, _source?.File, line));
+            Diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message, _source?.File, line ?? _source?.RootLine));
     }
 
     private static int Distance(string left, string right)

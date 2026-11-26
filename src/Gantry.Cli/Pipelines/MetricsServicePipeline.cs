@@ -19,6 +19,11 @@ public static class MetricsServicePipeline
 
     internal static SecretRef DefaultSecret { get; } = new("homelab-vault", "metrics-agent-config");
 
+    internal static Pipeline BuildFromInputs(PipelineInputs inputs) => Build(
+        HomelabInputs.Artifact(inputs, "metricsLinux", DefaultLinux),
+        HomelabInputs.Artifact(inputs, "metricsWindows", DefaultWindows),
+        inputs.Get("metricsSecret", DefaultSecret));
+
     public static Pipeline Build(ArtifactSpec? linux = null, ArtifactSpec? windows = null, SecretRef? secret = null)
     {
         linux ??= DefaultLinux;
@@ -34,7 +39,7 @@ public static class MetricsServicePipeline
                 new PosixFileAccess("metrics-agent", "metrics-agent", UnixFileMode.UserRead | UnixFileMode.UserWrite),
                 new NtfsFileAccess([@"NT SERVICE\MetricsAgent"], [], [@"BUILTIN\Administrators", "SYSTEM"]));
             var service = pipeline.Platform.Select(
-                new SystemdServiceSpec("metrics-agent", "metrics-agent", "/opt/metrics-agent"),
+                new SystemdServiceSpec("metrics-agent", "metrics-agent", "/opt/metrics-agent", Enabled: true),
                 new WindowsServiceSpec("MetricsAgent", @"NT SERVICE\MetricsAgent", WindowsServiceStartupType.Automatic));
 
             pipeline.Scope(new GroupSelector("metrics"), scope =>

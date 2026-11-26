@@ -7,6 +7,14 @@ public static class SharePointSessionPipeline
 {
     public const string Name = "sharepoint-session";
 
+    internal static Pipeline BuildFromInputs(PipelineInputs inputs) => Build(
+        inputs.Parse<Uri?>("sharePointAdminUrl", null, HomelabInputs.HttpUri),
+        HomelabInputs.Guid(inputs, "sharePointClientId"),
+        HomelabInputs.Guid(inputs, "sharePointTenantId"),
+        inputs.Parse<string?>("sharePointThumbprint", null,
+            value => value.Length == 40 && value.All(char.IsAsciiHexDigit) ? value : null),
+        HomelabInputs.Sites(inputs));
+
     public static Pipeline Build(
         Uri? adminUrl = null,
         Guid? clientId = null,

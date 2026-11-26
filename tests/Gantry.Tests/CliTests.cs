@@ -1,3 +1,6 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using Gantry.Cli;
 using Gantry.Cli.Pipelines;
@@ -239,6 +242,8 @@ public sealed class CliTests
         var directory = Directory.CreateTempSubdirectory("gantry-cli-");
         try
         {
+            File.WriteAllText(Path.Combine(directory.FullName, "Gantry.Cli.csproj"),
+                "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"), """
                 name: test
                 pipelineProjects: [Gantry.Cli.csproj]
@@ -247,10 +252,13 @@ public sealed class CliTests
             File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
                 name: home
                 inputs:
-                  credentials:
+                  metricsSecret:
                     provider: test-vault
                     key: private-reference
-                  fixture: do-not-display-this-value
+                  sharePointThumbprint: '0123456789abcdef0123456789abcdef01234567'
+                secretProviders:
+                  - id: test-vault
+                    kind: env
                 """);
             using var output = new StringWriter();
             using var terminal = new StringWriter();
@@ -262,13 +270,13 @@ public sealed class CliTests
             Assert.Equal(0, exitCode);
             Assert.True(factory.SkipSecrets);
             Assert.NotNull(factory.Environment);
-            Assert.IsType<SecretRef>(factory.Environment.Inputs["credentials"]);
-            Assert.Equal("do-not-display-this-value", factory.Environment.Inputs["fixture"]);
+            Assert.IsType<SecretRef>(factory.Environment.Inputs["metricsSecret"]);
+            Assert.Equal("0123456789abcdef0123456789abcdef01234567", factory.Environment.Inputs["sharePointThumbprint"]);
             Assert.Empty(terminal.ToString());
 
             var ndjson = output.ToString();
             Assert.DoesNotContain("private-reference", ndjson);
-            Assert.DoesNotContain("do-not-display-this-value", ndjson);
+            Assert.DoesNotContain("0123456789abcdef0123456789abcdef01234567", ndjson);
             var lines = ndjson.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries);
             Assert.Equal(2, lines.Length);
             using var first = JsonDocument.Parse(lines[0]);
@@ -310,6 +318,198 @@ public sealed class CliTests
         Assert.Equal(12, step.GetProperty("durationMs").GetDouble());
     }
 
+    [Fact]
+    public void ReconcileChangedAnswerKeepsCommentsInAndAroundRewrites()
+    {
+        const string yaml = """
+            # top
+            filtering:
+              # Before rewrites
+              rewrites: # Rewrites heading
+                # Managed entry
+                - domain: panel.home.arpa # Domain
+                  answer: 192.168.1.10 # Managed address
+              # After rewrites
+              enabled: true
+            # End
+            """;
+        var actual = AdGuardReconciler.Reconcile(yaml, [new("panel.home.arpa", "192.168.1.20")], []);
+        Assert.Equal(yaml.Replace("192.168.1.10", "\"192.168.1.20\"", StringComparison.Ordinal), actual);
+    }
+
+    [Theory]
+    [InlineData(200, 0)]
+    [InlineData(302, 1)]
+    public async Task PelicanPublicCheckAcceptsOnlyHttp200(int status, int expectedExitCode)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var pipeline = PelicanUpdatePipeline.Build(publicHealthUrl: new Uri($"http://127.0.0.1:{port}/up"));
+        var update = Assert.IsType<ScopeNode>(pipeline.Body[1]);
+        var restore = Assert.IsType<ScopeNode>(update.Body[^1]);
+        var health = Assert.IsType<ExecWriteNode>(restore.Body[^1]).Command.Linux;
+        var response = Respond();
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Sh);
+        var result = await shell.ExecuteAsync(health, cancellationToken: timeout.Token);
+        await response;
+        Assert.Equal(expectedExitCode, result.ExitCode);
+
+        async Task Respond()
+        {
+            using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
+            await using var stream = connection.GetStream();
+            using var request = new StreamReader(stream, leaveOpen: true);
+            while (await request.ReadLineAsync(timeout.Token) is { Length: > 0 })
+            {
+            }
+            var bytes = Encoding.ASCII.GetBytes($"HTTP/1.1 {status} Response\r\n" +
+                "Location: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            await stream.WriteAsync(bytes, timeout.Token);
+        }
+    }
+
+    [Fact]
+    public async Task DeclaredProjectsResolveAtTheManifestAndReportMissingAndUnsupportedPaths()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-project-test-");
+        try
+        {
+            var solution = Path.Combine(directory.FullName, "gantry.solution.yaml");
+            var project = Path.Combine(directory.CreateSubdirectory("projects").FullName, "Pipelines.csproj");
+            File.WriteAllText(solution, "name: test\nprojects:\n  - projects/Pipelines.csproj");
+            using var terminal = new StringWriter();
+
+            var (missingExit, missing) = await RunList();
+            Assert.Equal(1, missingExit);
+            Assert.Contains("PROJECT_MISSING", missing);
+            Assert.Contains("projects/Pipelines.csproj", missing);
+            Assert.Contains("\"line\":3", missing);
+            File.WriteAllText(project, "<Project />");
+            var (unsupportedExit, unsupported) = await RunList();
+            Assert.Equal(1, unsupportedExit);
+            Assert.Contains("PROJECT_UNSUPPORTED", unsupported);
+            File.WriteAllText(project, RegistryProject);
+            var (validExit, valid) = await RunList();
+            Assert.Equal(0, validExit);
+            Assert.Contains(SharePointSessionPipeline.Name, valid);
+
+            async Task<(int Exit, string Json)> RunList()
+            {
+                using var output = new StringWriter();
+                var exit = await Program.RunAsync(["list", "--solution", solution, "--json"],
+                    console: ConsoleFor(terminal), jsonOutput: output);
+                return (exit, output.ToString());
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("os: wrong", "Target OS must be Linux or Windows", 4)]
+    [InlineData("os: linux\n    os: windows", "duplicate mapping key", 5)]
+    [InlineData("os: linux\n    mystery: value", "Unknown YAML field", 5)]
+    [InlineData("os: linux\ninputs:\n  metricsSecret: {provider: missing, key: credentials}", "unconfigured secret provider", 6)]
+    public async Task CliUsesSourceAwareYamlDiagnostics(string fragment, string expected, int line)
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-yaml-test-");
+        try
+        {
+            var environment = Path.Combine(directory.FullName, "home.yaml");
+            File.WriteAllText(Path.Combine(directory.FullName, "Pipelines.csproj"), RegistryProject);
+            File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"),
+                "name: test\nprojects: [Pipelines.csproj]\nenvironments: [home.yaml]");
+            File.WriteAllText(environment, "targets:\n  - id: host\n    address: localhost\n    " + fragment);
+            using var terminal = new StringWriter();
+            using var output = new StringWriter();
+
+            var exit = await Program.RunAsync(["check", "--solution", directory.FullName, "--env", "home",
+                "--pipeline", MetricsServicePipeline.Name, "--json"], console: ConsoleFor(terminal), jsonOutput: output);
+
+            Assert.Equal(1, exit);
+            Assert.Contains(environment, output.ToString());
+            Assert.Contains(expected, output.ToString());
+            Assert.Contains($"\"line\":{line}", output.ToString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(AdGuardRewritesPipeline.Name, "adguard")]
+    [InlineData(MetricsServicePipeline.Name, "metrics")]
+    [InlineData(PelicanUpdatePipeline.Name, "pelican")]
+    [InlineData(SharePointSessionPipeline.Name, "sharepoint")]
+    public async Task ReferenceFactoriesUseValidatedEnvironmentInputs(string pipelineName, string kind)
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-input-test-");
+        try
+        {
+            File.WriteAllText(Path.Combine(directory.FullName, "Pipelines.csproj"), RegistryProject);
+            File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"),
+                "name: test\nprojects: [Pipelines.csproj]\nenvironments: [home.yaml]");
+            File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
+                secretProviders: [{id: vault, kind: env}]
+                inputs:
+                  adGuardRewrites: [{domain: test.example, answer: 10.1.2.3}]
+                  metricsSecret: {provider: vault, key: changed-key}
+                  metricsLinuxUrl: https://releases.example/metrics.tar.gz
+                  pelicanHealthUrl: https://panel.example/ready
+                  sharePointSites: [https://tenant.example/sites/new-site]
+                """);
+            using var output = new StringWriter();
+            using var terminal = new StringWriter();
+            var factory = new RecordingFactory();
+
+            Assert.Equal(0, await Program.RunAsync(["plan", "--solution", directory.FullName, "--env", "home",
+                "--pipeline", pipelineName], factory, ConsoleFor(terminal), output));
+            var pipeline = Assert.IsType<Pipeline>(factory.Pipeline);
+            var scope = Assert.IsType<ScopeNode>(pipeline.Body[0]);
+            switch (kind)
+            {
+                case "adguard":
+                    var branch = Assert.IsType<WhenNode>(scope.Body[^1]);
+                    var transform = Assert.Single(branch.ThenBody.OfType<TransformFileNode>());
+                    var rewritten = transform.Transform("filtering: {rewrites: []}"u8.ToArray(), null!);
+                    Assert.Contains("test.example", Encoding.UTF8.GetString(rewritten.Span));
+                    Assert.Contains("10.1.2.3", Encoding.UTF8.GetString(rewritten.Span));
+                    break;
+                case "metrics":
+                    var artifact = Assert.IsType<ArtifactInstallNode>(scope.Body[0]);
+                    Assert.Equal("https://releases.example/metrics.tar.gz", artifact.Artifact.Linux.Source.AbsoluteUri);
+                    var secret = Assert.IsType<WriteSecretFileNode>(scope.Body[1]);
+                    Assert.Equal("changed-key", Assert.IsType<Operand<SecretRef>.Literal>(secret.Secret).Value.Key);
+                    break;
+                case "pelican":
+                    var update = Assert.IsType<ScopeNode>(pipeline.Body[1]);
+                    var restore = Assert.IsType<ScopeNode>(update.Body[^1]);
+                    var command = Assert.IsType<ExecWriteNode>(restore.Body[^1]);
+                    Assert.Equal("https://panel.example/ready", command.Command.Linux.Environment!["GANTRY_PANEL_HEALTH_URL"]);
+                    break;
+                case "sharepoint":
+                    var session = Assert.IsType<SessionNode>(Assert.Single(scope.Body));
+                    var site = Assert.IsType<ExecWriteNode>(Assert.Single(session.Body));
+                    Assert.Equal("https://tenant.example/sites/new-site", site.Command.Windows.Environment!["GANTRY_SPO_SITE"]);
+                    break;
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private const string RegistryProject =
+        "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>";
+
     private static YamlMappingNode Mapping(string yaml)
     {
         var document = new YamlStream();
@@ -339,16 +539,17 @@ public sealed class CliTests
     {
         public EnvironmentConfig? Environment { get; private set; }
         public bool SkipSecrets { get; private set; }
+        public Pipeline? Pipeline { get; private set; }
 
         public IGantryEngine Create(EnvironmentConfig environment, bool skipSecrets)
         {
             Environment = environment;
             SkipSecrets = skipSecrets;
-            return new RecordingEngine();
+            return new RecordingEngine(pipeline => Pipeline = pipeline);
         }
     }
 
-    private sealed class RecordingEngine : IGantryEngine
+    private sealed class RecordingEngine(Action<Pipeline> capture) : IGantryEngine
     {
         public Task<CheckResult> CheckAsync(EngineRequest request, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException();
@@ -356,6 +557,7 @@ public sealed class CliTests
         public Task<PlanResult> PlanAsync(
             EngineRequest request, IProgress<ExecutionEvent>? events = null, CancellationToken cancellationToken = default)
         {
+            capture(request.Pipeline);
             string[] path = ["Rollout", "Credentials"];
             events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, ExecutionPhase.Plan, ExecutionEventKind.StepCompleted,
                 path, "node01", Disposition: PlanDisposition.Deferred));

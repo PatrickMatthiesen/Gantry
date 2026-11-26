@@ -11,6 +11,17 @@ public static class AdGuardRewritesPipeline
 
     private static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
+    internal static Pipeline BuildFromInputs(PipelineInputs inputs)
+    {
+        var desired = HomelabInputs.Rewrites(inputs, "adGuardRewrites", removals: false);
+        var removed = HomelabInputs.Rewrites(inputs, "adGuardRemovals", removals: true);
+        var managedDomains = (desired ?? [new DnsRewrite("panel.home.arpa", "")])
+            .Select(rewrite => rewrite.Domain.Trim().TrimEnd('.')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (removed is not null && removed.Any(rewrite => managedDomains.Contains(rewrite.Domain.Trim().TrimEnd('.'))))
+            throw new PipelineInputException("adGuardRemovals");
+        return Build(desired, removed);
+    }
+
     public static Pipeline Build(IReadOnlyList<DnsRewrite>? desired = null, IReadOnlyList<DnsRewrite>? removals = null)
     {
         var managedEntries = desired?.ToArray() ?? [new DnsRewrite("panel.home.arpa", "192.168.1.20")];

@@ -8,6 +8,8 @@ namespace Gantry.Engine;
 
 public sealed class SolutionLoader
 {
+    private static readonly ConditionalWeakTable<SolutionManifest, IReadOnlyList<ProjectEntry>> Projects = new();
+
     public const string DefaultFileName = "gantry.solution.yaml";
 
     public SolutionManifest Load(string path)
@@ -17,33 +19,93 @@ public sealed class SolutionLoader
 
         return Read(path, (file, root) =>
         {
+            Keys(root, file, "name", "environments", "pipelineProjects", "projects");
             var directory = Path.GetDirectoryName(file)!;
             var environments = Optional(root, "environments") is { } entries
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
                 : FindEnvironments(directory);
-            return new SolutionManifest(RequiredString(root, "name", file))
+            var projectNodes = Optional(root, "projects") ?? Optional(root, "pipelineProjects");
+            if (Optional(root, "projects") is not null && Optional(root, "pipelineProjects") is not null)
+                throw Invalid(file, Line(projectNodes!.Start), "Use one project list.");
+            var projects = projectNodes is null ? [] : Sequence(projectNodes, file).Select(node =>
             {
-                PipelineProjects = Optional(root, "pipelineProjects") is { } projects ? Strings(projects, file) : [],
-                Environments = environments.Select(LoadEnvironment).ToArray()
+                var declared = NonEmpty(node, file);
+                try
+                {
+                    return new ProjectEntry(declared, Path.GetFullPath(declared, directory), file, Line(node.Start));
+                }
+                catch (ArgumentException)
+                {
+                    throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
+                }
+            }).ToArray();
+            var loaded = environments.Select(LoadEnvironment).ToArray();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var environment in loaded)
+            {
+                var source = EnvironmentSources.Find(environment)!;
+                if (!names.Add(environment.Name))
+                    throw Invalid(source.File, source.RootLine, "Duplicate environment name.");
+            }
+            var solution = new SolutionManifest(RequiredString(root, "name", file))
+            {
+                PipelineProjects = projects.Select(project => project.Declared).ToArray(),
+                Environments = loaded
             };
+            Projects.Add(solution, projects);
+            return solution;
         });
     }
 
+    public IReadOnlyList<ProjectEntry> ProjectEntries(SolutionManifest solution) =>
+        Projects.TryGetValue(solution, out var entries) ? entries : [];
+
     public EnvironmentConfig LoadEnvironment(string path) => Read(path, (file, root) =>
     {
+        Keys(root, file, "name", "inputs", "targets", "secretProviders");
         var inputs = Optional(root, "inputs") is { } values ? Map(values, file) : new YamlMappingNode();
+        var targets = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
+        var providers = Entries(root, "secretProviders", file).Select(node => Map(node, file)).ToArray();
+        UniqueIds(targets, file, "target");
+        UniqueIds(providers, file, "secret provider");
         var environment = new EnvironmentConfig(OptionalString(root, "name", file) ?? Path.GetFileNameWithoutExtension(file))
         {
-            Targets = Entries(root, "targets", file).Select(node => Target(Map(node, file), file)).ToArray(),
-            SecretProviders = Entries(root, "secretProviders", file)
-                .Select(node => Provider(Map(node, file), file)).ToArray(),
+            Targets = targets.Select(node => Target(node, file)).ToArray(),
+            SecretProviders = providers.Select(node => Provider(node, file)).ToArray(),
             Inputs = Dictionary(inputs, file, recognizeSecrets: true)
         };
-        EnvironmentSources.Add(environment, new EnvironmentSource(file, Line(inputs.Start) ?? Line(root.Start),
-            inputs.Children.ToDictionary(pair => Scalar(pair.Key, file), pair => Line(pair.Key.Start)!.Value,
-                StringComparer.Ordinal)));
+        EnvironmentSources.Add(environment, new EnvironmentSource(file, Line(root.Start), Line(inputs.Start) ?? Line(root.Start),
+            Lines(inputs, file), providers.ToDictionary(node => RequiredString(node, "id", file), node =>
+            {
+                var settings = Optional(node, "settings") is { } settingsNode ? Map(settingsNode, file) : new YamlMappingNode();
+                return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start), Lines(settings, file));
+            }, StringComparer.Ordinal)));
         return environment;
     });
+
+    private static Dictionary<string, int> Lines(YamlMappingNode map, string file) =>
+        map.Children.ToDictionary(pair => Scalar(pair.Key, file), pair => Line(pair.Key.Start)!.Value, StringComparer.Ordinal);
+
+    private static void UniqueIds(IEnumerable<YamlMappingNode> entries, string file, string kind)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in entries)
+        {
+            var id = Required(entry, "id", file);
+            if (!ids.Add(NonEmpty(id, file)))
+                throw Invalid(file, Line(id.Start), $"Duplicate {kind} ID.");
+        }
+    }
+
+    private static void Keys(YamlMappingNode node, string file, params string[] known)
+    {
+        foreach (var key in node.Children.Keys)
+        {
+            var name = Scalar(key, file);
+            if (!known.Contains(name, StringComparer.Ordinal))
+                throw Invalid(file, Line(key.Start), $"Unknown YAML field '{name}'.");
+        }
+    }
 
     private static IEnumerable<string> FindEnvironments(string directory)
     {
@@ -79,6 +141,7 @@ public sealed class SolutionLoader
 
     private static TargetHost Target(YamlMappingNode map, string file)
     {
+        Keys(map, file, "id", "address", "os", "port", "user", "elevate", "groups", "variables");
         var osNode = Required(map, "os", file);
         var os = Scalar(osNode, file).ToLowerInvariant() switch
         {
@@ -106,11 +169,14 @@ public sealed class SolutionLoader
         };
     }
 
-    private static SecretProviderConfig Provider(YamlMappingNode map, string file) =>
-        new(RequiredString(map, "id", file), RequiredString(map, "kind", file))
+    private static SecretProviderConfig Provider(YamlMappingNode map, string file)
+    {
+        Keys(map, file, "id", "kind", "settings");
+        return new SecretProviderConfig(RequiredString(map, "id", file), RequiredString(map, "kind", file))
         {
             Settings = OptionalDictionary(map, "settings", file)
         };
+    }
 
     private static IReadOnlyDictionary<string, object?> OptionalDictionary(YamlMappingNode map, string key, string file) =>
         Optional(map, key) is { } node ? Dictionary(Map(node, file), file) : new Dictionary<string, object?>();
@@ -128,6 +194,7 @@ public sealed class SolutionLoader
                 Optional(map, "provider") is not null && Optional(map, "key") is not null &&
                 (map.Children.Count == 2 || Optional(map, "version") is not null))
             {
+                Keys(map, file, "provider", "key", "version");
                 return new SecretRef(RequiredString(map, "provider", file), RequiredString(map, "key", file),
                     OptionalString(map, "version", file) ?? "latest");
             }
@@ -195,7 +262,12 @@ public sealed class SolutionLoadException(Diagnostic diagnostic) : Exception(dia
     public Diagnostic Diagnostic { get; } = diagnostic;
 }
 
-internal sealed record EnvironmentSource(string File, int? InputsLine, IReadOnlyDictionary<string, int> InputLines);
+public sealed record ProjectEntry(string Declared, string FullPath, string Manifest, int? Line);
+
+internal sealed record ProviderSource(int? Line, int? KindLine, IReadOnlyDictionary<string, int> SettingLines);
+
+internal sealed record EnvironmentSource(string File, int? RootLine, int? InputsLine,
+    IReadOnlyDictionary<string, int> InputLines, IReadOnlyDictionary<string, ProviderSource> Providers);
 
 internal static class EnvironmentSources
 {

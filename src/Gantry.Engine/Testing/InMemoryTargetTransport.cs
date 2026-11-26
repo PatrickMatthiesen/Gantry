@@ -7,6 +7,7 @@ using System.Text;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 
 namespace Gantry.Engine.Testing;
 
@@ -57,6 +58,7 @@ public sealed class InMemoryTarget
     public ConcurrentDictionary<string, (string Owner, string Group)> Ownership { get; }
     public ConcurrentDictionary<string, string> AccessRules { get; }
     public ConcurrentDictionary<string, ServiceState> Services { get; }
+    public ConcurrentDictionary<string, ServiceSpec> ServiceSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<Uri, byte[]> Artifacts { get; } = new();
     public IReadOnlyList<InMemoryTargetSession> Sessions => _sessions.ToArray();
 
@@ -65,6 +67,9 @@ public sealed class InMemoryTarget
 
     /// <summary>Runs when a service goes from running to stopped, before the action returns.</summary>
     public Func<InMemoryTarget, string, CancellationToken, ValueTask>? ServiceStopped { get; set; }
+
+    public Func<string, CancellationToken, ValueTask<ZeroingBuffer?>>? SecretFileReader { get; set; }
+    public Func<string, CancellationToken, ValueTask>? BeforeFilePublication { get; set; }
 
     internal object FileLock { get; } = new();
 
@@ -106,6 +111,50 @@ public sealed class InMemoryTargetSession : ITargetSession
             ? new ReadOnlyMemory<byte>(bytes.ToArray()) : (ReadOnlyMemory<byte>?)null;
         return ValueTask.FromResult(result);
     }
+
+    public async ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        if (Host.SecretFileReader is { } read)
+            return await read(path, cancellationToken).ConfigureAwait(false);
+        return Host.Files.TryGetValue(path, out var content) ? new ZeroingBuffer(content.ToArray()) : null;
+    }
+
+    public ValueTask<string> StageFileAsync(string destination, ReadOnlyMemory<byte> content,
+        CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        var stage = $"{destination}.gantry-{Guid.NewGuid():N}";
+        lock (Host.FileLock)
+        {
+            if (!Host.Files.TryAdd(stage, content.ToArray()))
+                throw new IOException("The stage already exists.");
+            Host.Modes[stage] = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        return ValueTask.FromResult(stage);
+    }
+
+    public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected,
+        CancellationToken cancellationToken = default)
+    {
+        if (Host.BeforeFilePublication is { } before)
+            await before(destinationPath, cancellationToken).ConfigureAwait(false);
+        lock (Host.FileLock)
+        {
+            Check(cancellationToken);
+            if (expected is not null)
+            {
+                var digest = Host.Files.TryGetValue(destinationPath, out var bytes) ? Convert.ToHexString(SHA256.HashData(bytes)) : null;
+                if (!string.Equals(digest, expected.Sha256, StringComparison.OrdinalIgnoreCase))
+                    return false;
+            }
+            AtomicReplaceAsync(stagedPath, destinationPath, cancellationToken).GetAwaiter().GetResult();
+            return true;
+        }
+    }
+
+    public ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default) =>
+        DeleteFileAsync(stagedPath, cancellationToken);
 
     public ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
@@ -198,6 +247,23 @@ public sealed class InMemoryTargetSession : ITargetSession
             case "service-read":
                 var state = Host.Services.GetValueOrDefault(name, ServiceState.Missing);
                 return Success(JsonSerializer.Serialize(new { state = state.ToString() }));
+            case "service-settings-check":
+                var desired = DeserializeService();
+                var actual = Host.ServiceSettings.GetValueOrDefault(name);
+                return Success((desired, actual) switch
+                {
+                    (SystemdServiceSpec expected, SystemdServiceSpec observed) when
+                        (expected.User is null || expected.User == observed.User) &&
+                        (expected.WorkingDirectory is null || expected.WorkingDirectory == observed.WorkingDirectory)
+                        => expected.Enabled is null || expected.Enabled == observed.Enabled ? "1" : "2",
+                    (WindowsServiceSpec expected, WindowsServiceSpec observed) when
+                        expected.Account is null || string.Equals(expected.Account, observed.Account, StringComparison.OrdinalIgnoreCase)
+                        => expected.StartupType == observed.StartupType ? "1" : "2",
+                    _ => "0"
+                });
+            case "service-settings-set":
+                Host.ServiceSettings[name] = DeserializeService();
+                return Success();
             case "service-change":
                 if (!Host.Services.TryGetValue(name, out var prior))
                     return Failed("Service missing.");
@@ -220,9 +286,6 @@ public sealed class InMemoryTargetSession : ITargetSession
                 var oldOwner = Host.Ownership.GetValueOrDefault(path, ("root", "root"));
                 var group = Arg(TargetCommands.GroupKey);
                 Host.Ownership[path] = (argument.Length > 0 ? argument : oldOwner.Item1, group.Length > 0 ? group : oldOwner.Item2);
-                return Success();
-            case "ntfs-restrict":
-                Host.AccessRules[path] = "Current user and SYSTEM";
                 return Success();
             case "ntfs-set":
                 Host.AccessRules[path] = argument;
@@ -256,6 +319,10 @@ public sealed class InMemoryTargetSession : ITargetSession
             default:
                 return Success();
         }
+
+        ServiceSpec DeserializeService() => Target.Os == TargetOs.Windows
+            ? JsonSerializer.Deserialize<WindowsServiceSpec>(argument)!
+            : JsonSerializer.Deserialize<SystemdServiceSpec>(argument)!;
     }
 
     private void Extract(string path, string directory, string format, string digest)

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 
@@ -15,6 +16,17 @@ public interface ITargetSession : IAsyncDisposable
 
     /// <summary>Returns null when the remote file is missing.</summary>
     ValueTask<ReadOnlyMemory<byte>?> ReadFileAsync(string path, CancellationToken cancellationToken = default);
+
+    ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default);
+
+    /// <summary>Writes through an exclusively created file in a private, same-volume staging directory.</summary>
+    ValueTask<string> StageFileAsync(string destination, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default);
+
+    /// <summary>Checks the expected revision and publishes under a target-side lock where supported.</summary>
+    ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected,
+        CancellationToken cancellationToken = default);
+
+    ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default);
 
     ValueTask WriteFileAsync(
         string path,
@@ -56,3 +68,21 @@ public sealed record RemoteFileStat(
     long Length,
     DateTimeOffset LastWriteTime,
     UnixFileMode? Mode = null);
+
+
+/// <summary>A null digest represents a destination that was missing when read.</summary>
+public sealed record FileRevision(string? Sha256);
+
+/// <summary>Owns the supplied array and clears it on dispose.</summary>
+public sealed class ZeroingBuffer(byte[] bytes) : IDisposable
+{
+    private byte[]? _bytes = bytes;
+
+    public ReadOnlyMemory<byte> Bytes => _bytes ?? throw new ObjectDisposedException(nameof(ZeroingBuffer));
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _bytes, null) is { } data)
+            CryptographicOperations.ZeroMemory(data);
+    }
+}

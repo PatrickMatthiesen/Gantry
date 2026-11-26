@@ -1,4 +1,8 @@
 using System.Diagnostics;
+using System.Xml;
+using System.Xml.Linq;
+using Gantry.Core.Dsl;
+using Gantry.Engine;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
@@ -62,13 +66,15 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
 internal sealed class CommandRuntime(
     IGantryServiceFactory factory, GantryServiceFactory demoFactory, IAnsiConsole console, TextWriter output)
 {
-    private static readonly IReadOnlyDictionary<string, Func<Pipeline>> BuiltIns = new Dictionary<string, Func<Pipeline>>(StringComparer.Ordinal)
+    private static readonly IReadOnlyDictionary<string, Func<PipelineInputs, Pipeline>> BuiltIns = new Dictionary<string, Func<PipelineInputs, Pipeline>>(StringComparer.Ordinal)
     {
-        [AdGuardRewritesPipeline.Name] = () => AdGuardRewritesPipeline.Build(),
-        [MetricsServicePipeline.Name] = () => MetricsServicePipeline.Build(),
-        [PelicanUpdatePipeline.Name] = () => PelicanUpdatePipeline.Build(),
-        [SharePointSessionPipeline.Name] = () => SharePointSessionPipeline.Build()
+        [AdGuardRewritesPipeline.Name] = AdGuardRewritesPipeline.BuildFromInputs,
+        [MetricsServicePipeline.Name] = MetricsServicePipeline.BuildFromInputs,
+        [PelicanUpdatePipeline.Name] = PelicanUpdatePipeline.BuildFromInputs,
+        [SharePointSessionPipeline.Name] = SharePointSessionPipeline.BuildFromInputs
     };
+
+    private readonly SolutionLoader _loader = new();
 
     public int List(SolutionOptions settings)
     {
@@ -77,20 +83,21 @@ internal sealed class CommandRuntime(
         var terminal = new SpectreRenderer(console);
         try
         {
-            var solution = CliSolutionLoader.Load(settings.Solution);
-            var pipelines = PipelineNames(solution);
+            var solution = _loader.Load(settings.Solution);
+            var registry = PipelineFactories(solution);
             if (settings.Json)
-                json.Render(solution, pipelines);
+                json.Render(solution, registry.Keys.ToArray());
             else
-                terminal.Render(solution, pipelines);
+                terminal.Render(solution, registry.Keys.ToArray());
             return 0;
         }
-        catch (CliDiagnosticException exception)
+        catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
         {
+            var diagnostic = exception is CliDiagnosticException cli ? cli.Diagnostic : ((SolutionLoadException)exception).Diagnostic;
             if (settings.Json)
-                json.RenderFailure("list", exception.Diagnostic, stopwatch.Elapsed);
+                json.RenderFailure("list", diagnostic, stopwatch.Elapsed);
             else
-                terminal.Render(new CheckResult([exception.Diagnostic]), stopwatch.Elapsed);
+                terminal.Render(new CheckResult([diagnostic]), stopwatch.Elapsed);
             return 1;
         }
     }
@@ -104,15 +111,26 @@ internal sealed class CommandRuntime(
 
         try
         {
-            var solution = CliSolutionLoader.Load(settings.Solution);
+            var solution = _loader.Load(settings.Solution);
             var environment = solution.Environments.FirstOrDefault(environment => environment.Name == settings.Environment)
                 ?? throw Unknown("ENVIRONMENT_UNKNOWN", "environment", settings.Environment,
                     solution.Environments.Select(environment => environment.Name), settings.Solution);
-            var pipelines = PipelineNames(solution);
-            if (!pipelines.Contains(settings.Pipeline, StringComparer.Ordinal))
-                throw Unknown("PIPELINE_UNKNOWN", "pipeline", settings.Pipeline, pipelines, settings.Solution);
+            var registry = PipelineFactories(solution);
+            if (!registry.TryGetValue(settings.Pipeline, out var build))
+                throw Unknown("PIPELINE_UNKNOWN", "pipeline", settings.Pipeline, registry.Keys, settings.Solution);
 
-            var pipeline = BuiltIns[settings.Pipeline]();
+            var validated = PipelineChecker.ValidateInputs(environment, HomelabInputs.Schema);
+            if (!validated.IsValid)
+                return RenderDiagnostics(validated.Diagnostics);
+            Pipeline pipeline;
+            try
+            {
+                pipeline = build(new PipelineInputs(environment.Inputs)) with { Inputs = HomelabInputs.Schema };
+            }
+            catch (PipelineInputException exception)
+            {
+                return RenderFailure(PipelineChecker.InvalidInput(environment, exception.Input, exception.Message));
+            }
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
             IGantryEngine engine;
             if (settings.Demo && phase != ExecutionPhase.Check)
@@ -131,9 +149,9 @@ internal sealed class CommandRuntime(
                     return RenderApply(await engine.ApplyAsync(request, progress, cancellationToken));
             }
         }
-        catch (CliDiagnosticException exception)
+        catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
         {
-            return RenderFailure(exception.Diagnostic);
+            return RenderFailure(exception is CliDiagnosticException cli ? cli.Diagnostic : ((SolutionLoadException)exception).Diagnostic);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -146,11 +164,13 @@ internal sealed class CommandRuntime(
                 "Gantry could not complete the operation."));
         }
 
-        int RenderFailure(Diagnostic diagnostic) => phase switch
+        int RenderFailure(Diagnostic diagnostic) => RenderDiagnostics([diagnostic]);
+
+        int RenderDiagnostics(IReadOnlyList<Diagnostic> diagnostics) => phase switch
         {
-            ExecutionPhase.Check => Render(new CheckResult([diagnostic])),
-            ExecutionPhase.Plan => RenderPlan(new PlanResult([], [diagnostic])),
-            _ => RenderApply(new ApplyResult([], [diagnostic]))
+            ExecutionPhase.Check => Render(new CheckResult(diagnostics)),
+            ExecutionPhase.Plan => RenderPlan(new PlanResult([], diagnostics)),
+            _ => RenderApply(new ApplyResult([], diagnostics))
         };
 
         int Render(CheckResult result)
@@ -188,8 +208,39 @@ internal sealed class CommandRuntime(
     private static readonly Diagnostic DemoNotice =
         new("DEMO", DiagnosticSeverity.Info, "Demo mode uses in-memory targets.");
 
-    private static string[] PipelineNames(SolutionManifest solution) =>
-        solution.PipelineProjects.Any(project => Path.GetFileName(project) == "Gantry.Cli.csproj") ? [.. BuiltIns.Keys] : [];
+    private IReadOnlyDictionary<string, Func<PipelineInputs, Pipeline>> PipelineFactories(SolutionManifest solution)
+    {
+        var result = new Dictionary<string, Func<PipelineInputs, Pipeline>>(StringComparer.Ordinal);
+        foreach (var project in _loader.ProjectEntries(solution))
+        {
+            if (!File.Exists(project.FullPath))
+                throw ProjectError("PROJECT_MISSING", $"Pipeline project '{project.Declared}' does not exist.");
+            if (!Path.GetExtension(project.FullPath).Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
+                !DeclaresHomelabRegistry(project.FullPath))
+                throw ProjectError("PROJECT_UNSUPPORTED", $"Pipeline project '{project.Declared}' has no supported Gantry registry.");
+
+            foreach (var (name, factory) in BuiltIns)
+                result.TryAdd(name, factory);
+
+            CliDiagnosticException ProjectError(string code, string message) =>
+                new(new Diagnostic(code, DiagnosticSeverity.Error, message, project.Manifest, project.Line));
+        }
+        return result;
+    }
+
+    private static bool DeclaresHomelabRegistry(string projectPath)
+    {
+        try
+        {
+            var project = XDocument.Load(projectPath).Root;
+            return project?.Name == "Project" &&
+                project.Elements("PropertyGroup").Elements("GantryPipelineRegistry").Any(entry => entry.Value == "homelab");
+        }
+        catch (Exception exception) when (exception is XmlException or IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
 
     private static CliDiagnosticException Unknown(
         string code, string kind, string name, IEnumerable<string> candidates, string path)

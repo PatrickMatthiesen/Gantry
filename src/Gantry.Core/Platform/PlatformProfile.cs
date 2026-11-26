@@ -99,7 +99,7 @@ public sealed record NtfsFileAccess(
 
 public abstract record ServiceSpec(TargetOs Os, string Name) : IPlatformSpec;
 
-public sealed record SystemdServiceSpec(string Name, string? User = null, string? WorkingDirectory = null)
+public sealed record SystemdServiceSpec(string Name, string? User = null, string? WorkingDirectory = null, bool? Enabled = null)
     : ServiceSpec(TargetOs.Linux, Name);
 
 public enum WindowsServiceStartupType

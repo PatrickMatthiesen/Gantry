@@ -42,13 +42,17 @@ public sealed class SshTargetTransport : ITargetTransport
         var connection = _connectionInfo is null ? CreateDefaultConnection(target, identity!) :
             _connectionInfo(target) ?? throw new InvalidOperationException("The SSH connection factory returned no connection.");
         var ssh = new SshClient(connection);
-        var sftp = new SftpClient(connection) { OperationTimeout = StartupTimeout };
+        var sftp = target.Os == TargetOs.Linux ? null
+            : new SftpClient(connection) { OperationTimeout = StartupTimeout };
         try
         {
             ssh.HostKeyReceived += (_, key) => key.CanTrust = _trustHostKey(target, key);
-            sftp.HostKeyReceived += (_, key) => key.CanTrust = _trustHostKey(target, key);
             await ssh.ConnectAsync(cancellationToken).ConfigureAwait(false);
-            await sftp.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            if (sftp is not null)
+            {
+                sftp.HostKeyReceived += (_, key) => key.CanTrust = _trustHostKey(target, key);
+                await sftp.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            }
 
             var shell = target.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh;
             ValueTask<PersistentShellChannel> OpenShell(ShellKind kind, CancellationToken token) =>
@@ -61,7 +65,7 @@ public sealed class SshTargetTransport : ITargetTransport
         {
             try
             {
-                sftp.Dispose();
+                sftp?.Dispose();
             }
             finally
             {
@@ -137,14 +141,19 @@ public sealed class SshTargetTransport : ITargetTransport
             return;
         }
 
-        // Read the password as data and feed sudo through a pipe, separate from the shell's stdin.
-        await channel.WriteAsync("IFS= read -r __gantry_password || exit 1; " +
-            $"if [ \"$(id -u)\" = 0 ]; then unset __gantry_password; exec {interpreter}; fi; " +
-            $"if ! sudo -n -- {interpreter} </dev/null >/dev/null 2>&1; then " +
-            "printf '%s\\n' \"$__gantry_password\" | sudo -S -p '' -v || exit 1; fi; unset __gantry_password; " +
-            $"sudo -n -- {interpreter}; exit $?\n",
-            cancellationToken).ConfigureAwait(false);
+        var marker = "gantry-" + Guid.NewGuid().ToString("N");
+        await channel.WriteAsync(PasswordSudoCommand(interpreter, marker), cancellationToken).ConfigureAwait(false);
         await channel.WritePasswordAsync(password, cancellationToken).ConfigureAwait(false);
+        await channel.WriteAsync(marker + "\n", cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static string PasswordSudoCommand(string interpreter, string marker)
+    {
+        // If sudo skips the password read, the elevated wrapper consumes the unused line.
+        var wrapper = "while IFS= read -r line; do " +
+            "[ \"$line\" = \"$1\" ] && { unset line; shift; exec \"$@\"; }; done; exit 1";
+        var command = $"sh -c {ShellProtocol.QuoteSh(wrapper)} sh {ShellProtocol.QuoteSh(marker)} {interpreter}";
+        return $"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo -S -p '' -- {command}\n";
     }
 
     private static ConnectionInfo CreateDefaultConnection(TargetHost target, PrivateKeyFile identity)

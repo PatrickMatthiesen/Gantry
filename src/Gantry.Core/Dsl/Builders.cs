@@ -158,3 +158,19 @@ public abstract partial class StepBuilder
         return node.TypedOutput;
     }
 }
+
+/// <summary>Provides typed access to environment values after schema validation.</summary>
+public sealed class PipelineInputs(IReadOnlyDictionary<string, object?> values)
+{
+    public T Get<T>(string name, T fallback) => values.GetValueOrDefault(name) is T value ? value : fallback;
+
+    public T Parse<T>(string name, T fallback, Func<string, T?> parse) where T : class? =>
+        values.GetValueOrDefault(name) is string text
+            ? parse(text) ?? throw new PipelineInputException(name)
+            : fallback;
+}
+
+public sealed class PipelineInputException(string input) : ArgumentException($"Input '{input}' has an invalid value.")
+{
+    public string Input { get; } = input;
+}

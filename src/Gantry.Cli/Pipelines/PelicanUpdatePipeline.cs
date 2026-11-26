@@ -17,6 +17,15 @@ public static class PelicanUpdatePipeline
         new(new Uri("https://artifacts.example.com/pelican/wings-1.0.0-linux-amd64"),
             new string('0', 64), "/usr/local/bin/wings");
 
+    internal static Pipeline BuildFromInputs(PipelineInputs inputs) => Build(
+        HomelabInputs.Artifact(inputs, "pelicanPanel", DefaultPanel),
+        HomelabInputs.Artifact(inputs, "pelicanWings", DefaultWings),
+        inputs.Parse<Version?>("pelicanWingsVersion", null, ParseVersion),
+        inputs.Parse<Version?>("pelicanMinimumWingsVersion", null, ParseVersion),
+        inputs.Parse<Uri?>("pelicanHealthUrl", null, HomelabInputs.HttpUri));
+
+    private static Version? ParseVersion(string value) => Version.TryParse(value, out var version) ? version : null;
+
     public static Pipeline Build(
         ArtifactSpec? panel = null,
         ArtifactSpec? wings = null,
@@ -80,7 +89,7 @@ public static class PelicanUpdatePipeline
                 {
                     Artisan(scope, "up", "Disable panel maintenance mode");
                     scope.ExecWrite(scope.Platform.Linux(new ShellCommand(
-                        """curl --fail --silent --show-error --retry 3 --max-time 15 --output /dev/null -- "$GANTRY_PANEL_HEALTH_URL" """,
+                        """status=$(curl --silent --show-error --retry 3 --max-time 15 --output /dev/null --write-out '%{http_code}' -- "$GANTRY_PANEL_HEALTH_URL") && test "$status" = 200 """,
                         new Dictionary<string, string> { ["GANTRY_PANEL_HEALTH_URL"] = publicHealthUrl.AbsoluteUri })),
                         "Verify public panel");
                 }, name: "Restore panel traffic");

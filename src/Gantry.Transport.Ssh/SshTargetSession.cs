@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Security.Cryptography;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
@@ -9,9 +8,10 @@ using Renci.SshNet.Sftp;
 
 namespace Gantry.Transport.Ssh;
 
-public sealed class SshTargetSession : ITargetSession
+public sealed partial class SshTargetSession : ITargetSession
 {
     private readonly PersistentShellChannel _shell;
+    private readonly PersistentShellChannel _fileShell;
     private readonly Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> _openShell;
     private readonly SftpClient? _sftp;
     private readonly SshClient? _ownedSsh;
@@ -21,10 +21,11 @@ public sealed class SshTargetSession : ITargetSession
 
     internal SshTargetSession(TargetHost target, PersistentShellChannel shell,
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
-        SftpClient? sftp = null, SshClient? ownedSsh = null)
+        SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null)
     {
         Target = target;
         _shell = shell;
+        _fileShell = fileShell ?? shell;
         _openShell = openShell;
         _sftp = sftp;
         _ownedSsh = ownedSsh;
@@ -34,39 +35,85 @@ public sealed class SshTargetSession : ITargetSession
 
     public async ValueTask<ReadOnlyMemory<byte>?> ReadFileAsync(string path, CancellationToken cancellationToken = default)
     {
+        using var file = await ReadSecretFileAsync(path, cancellationToken).ConfigureAwait(false);
+        return file is null ? (ReadOnlyMemory<byte>?)null : file.Bytes.ToArray();
+    }
+
+    public async ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (Target.Os == TargetOs.Linux)
+        {
+            var command = new ShellCommand($$"""
+                (
+                    file={{LinuxPath(path)}}
+                    if [ -L "$file" ]; then exit 45; fi
+                    if [ ! -e "$file" ]; then exit 44; fi
+                    test -f "$file" || exit 45
+                    exec bash -o pipefail -c 'dd if="$1" iflag=nofollow status=none | base64 -w0' sh "$file"
+                )
+                """);
+            return await _fileShell.ReadFileAsync(command, cancellationToken).ConfigureAwait(false);
+        }
+
+        var remotePath = SftpFilePath(path);
         var sftp = GetSftp();
         try
         {
-            await using var remote = await sftp.OpenAsync(SftpPath(path), FileMode.Open, FileAccess.Read, cancellationToken)
+            var entry = await FindEntryAsync(sftp, remotePath, cancellationToken).ConfigureAwait(false);
+            if (entry is null)
+                return null;
+            if (!entry.IsRegularFile || entry.IsSymbolicLink)
+                throw new IOException("The target path must name a regular file.");
+            await using var remote = await sftp.OpenAsync(remotePath, FileMode.Open, FileAccess.Read, cancellationToken)
                 .ConfigureAwait(false);
-            using var output = new MemoryStream();
+            var bytes = new byte[checked((int)entry.Attributes.Size)];
             try
             {
-                await remote.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
-                return output.ToArray();
+                await remote.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+                var extra = new byte[1];
+                try
+                {
+                    if (await remote.ReadAsync(extra, cancellationToken).ConfigureAwait(false) != 0)
+                        throw new IOException("The remote file changed while being read.");
+                }
+                finally
+                {
+                    CryptographicOperations.ZeroMemory(extra);
+                }
+                return new ZeroingBuffer(bytes);
             }
-            finally
+            catch
             {
-                if (output.TryGetBuffer(out var used))
-                    CryptographicOperations.ZeroMemory(used.AsSpan());
+                CryptographicOperations.ZeroMemory(bytes);
+                throw;
             }
         }
         catch (SftpPathNotFoundException)
         {
-            return (ReadOnlyMemory<byte>?)null;
+            return null;
         }
     }
 
     public async ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
-        await using var remote = await GetSftp().OpenAsync(SftpPath(path), FileMode.Create, FileAccess.Write, cancellationToken)
-            .ConfigureAwait(false);
-        await remote.WriteAsync(content, cancellationToken).ConfigureAwait(false);
-        await remote.FlushAsync(cancellationToken).ConfigureAwait(false);
+        var staged = await StageFileAsync(path, content, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await AtomicReplaceAsync(staged, path, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await DeleteStagedFileAsync(staged, cleanup.Token).ConfigureAwait(false);
+        }
     }
 
     public async ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default)
     {
+        if (Target.Os == TargetOs.Linux)
+            return await StatLinuxAsync(path, cancellationToken).ConfigureAwait(false);
+
         var sftp = GetSftp();
         try
         {
@@ -88,7 +135,7 @@ public sealed class SshTargetSession : ITargetSession
                 : RemoteFileKind.Other;
 
             return new RemoteFileStat(kind, attributes.Size, attributes.LastWriteTimeUtc,
-                Target.Os == TargetOs.Linux ? GetUnixMode(attributes) : null);
+                null);
         }
         catch (SftpPathNotFoundException)
         {
@@ -98,62 +145,17 @@ public sealed class SshTargetSession : ITargetSession
 
     public async ValueTask AtomicReplaceAsync(string stagedPath, string destinationPath, CancellationToken cancellationToken = default)
     {
-        var sftp = GetSftp();
-        var source = SftpFilePath(stagedPath);
-        var destination = SftpFilePath(destinationPath);
-        if ((await FindEntryAsync(sftp, source, cancellationToken).ConfigureAwait(false))?.IsSymbolicLink == true ||
-            (await FindEntryAsync(sftp, destination, cancellationToken).ConfigureAwait(false))?.IsSymbolicLink == true)
-            throw new IOException("Atomic replacement requires paths without final symbolic links.");
-
-        try
-        {
-            await Task.Run(() => sftp.RenameFile(source, destination, isPosix: true), cancellationToken).ConfigureAwait(false);
-        }
-        catch (NotSupportedException) when (Target.Os == TargetOs.Windows)
-        {
-            await ReplaceWindowsFileAsync(source, destination, cancellationToken).ConfigureAwait(false);
-        }
-        catch (SftpException exception) when (Target.Os == TargetOs.Windows &&
-            exception.StatusCode is StatusCode.OperationUnsupported or StatusCode.Failure)
-        {
-            await ReplaceWindowsFileAsync(source, destination, cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private async ValueTask ReplaceWindowsFileAsync(string source, string destination, CancellationToken cancellationToken)
-    {
-        var workingDirectory = GetSftp().WorkingDirectory.TrimEnd('/');
-        string AbsolutePath(string path)
-        {
-            var absolute = path.StartsWith('/') ? path : workingDirectory + "/" + path;
-            if (absolute.Length < 4 || !char.IsAsciiLetter(absolute[1]) || absolute[2] != ':' || absolute[3] != '/')
-                throw new NotSupportedException("Windows atomic replacement requires a drive-qualified path.");
-            return absolute[1..].Replace('/', '\\');
-        }
-
-        var script = "$ErrorActionPreference = 'Stop'; " +
-            $"$source = [IO.Path]::GetFullPath({ShellProtocol.QuotePowerShell(AbsolutePath(source))}); " +
-            $"$destination = [IO.Path]::GetFullPath({ShellProtocol.QuotePowerShell(AbsolutePath(destination))}); " +
-            "if ([IO.Path]::GetDirectoryName($source) -ine [IO.Path]::GetDirectoryName($destination)) " +
-            "{ throw 'Stage the file in the destination directory.' }; " +
-            "if (-not [IO.File]::Exists($destination)) { [IO.File]::Move($source, $destination) } " +
-            "elseif ($PSVersionTable.PSEdition -eq 'Core') { [IO.File]::Move($source, $destination, $true) } " +
-            "else { " +
-            "$sourceAcl = Get-Acl -LiteralPath $source; $destinationAcl = Get-Acl -LiteralPath $destination; " +
-            "$sections = [Security.AccessControl.AccessControlSections]'Access, Owner, Group'; " +
-            "if ($sourceAcl.GetSecurityDescriptorSddlForm($sections) -cne " +
-            "$destinationAcl.GetSecurityDescriptorSddlForm($sections)) { " +
-            "throw 'Atomic replacement would retain a different destination ACL.' }; " +
-            "[IO.File]::Replace($source, $destination, [System.Management.Automation.Language.NullString]::Value) }";
-
-        // Isolate the fallback from the caller's PowerShell variables and preferences.
-        var result = await ExecuteAsync(new ShellCommand($"& {{ {script} }}"), cancellationToken).ConfigureAwait(false);
-        if (result.ExitCode != 0)
-            throw new IOException("Windows could not replace the staged file atomically.");
+        if (!await PublishStagedFileAsync(stagedPath, destinationPath, null, cancellationToken).ConfigureAwait(false))
+            throw new IOException("Could not replace the target file atomically.");
     }
 
     public async ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default)
     {
+        if (Target.Os == TargetOs.Linux)
+        {
+            await RequireFileCommandAsync(new ShellCommand($"rm -f -- {LinuxPath(path)}"), cancellationToken).ConfigureAwait(false);
+            return;
+        }
         try
         {
             var entry = await FindEntryAsync(GetSftp(), SftpFilePath(path), cancellationToken).ConfigureAwait(false);
@@ -191,15 +193,13 @@ public sealed class SshTargetSession : ITargetSession
 
     public async ValueTask ChmodAsync(string path, UnixFileMode mode, CancellationToken cancellationToken = default)
     {
-        var sftp = GetSftp();
         if (Target.Os != TargetOs.Linux)
             throw new PlatformNotSupportedException("Unix file modes require a Linux target.");
         if (((int)mode & ~0xFFF) != 0)
             throw new ArgumentOutOfRangeException(nameof(mode));
 
-        // SSH.NET accepts octal digits in a decimal Int16, such as 600 for owner read/write.
-        var permissions = short.Parse(Convert.ToString((int)mode, 8), CultureInfo.InvariantCulture);
-        await Task.Run(() => sftp.ChangePermissions(SftpPath(path), permissions), cancellationToken).ConfigureAwait(false);
+        await RequireFileCommandAsync(new ShellCommand($"chmod {Convert.ToString((int)mode, 8)} -- {LinuxPath(path)}"),
+            cancellationToken).ConfigureAwait(false);
     }
 
     public ValueTask<CommandResult> ExecuteAsync(ShellCommand command, CancellationToken cancellationToken = default) =>
@@ -233,7 +233,7 @@ public sealed class SshTargetSession : ITargetSession
                 throw new InvalidOperationException("A child SSH session with that name is already open.");
 
             var channel = await _openShell(shell ?? _shell.Shell, cancellationToken).ConfigureAwait(false);
-            var child = new SshTargetSession(Target, channel, _openShell, _sftp);
+            var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell);
             _children[name] = child;
             return child;
         }
@@ -307,21 +307,4 @@ public sealed class SshTargetSession : ITargetSession
             : path;
     }
 
-    private static UnixFileMode GetUnixMode(SftpFileAttributes attributes)
-    {
-        var mode = (UnixFileMode)0;
-        if (attributes.OwnerCanRead) mode |= UnixFileMode.UserRead;
-        if (attributes.OwnerCanWrite) mode |= UnixFileMode.UserWrite;
-        if (attributes.OwnerCanExecute) mode |= UnixFileMode.UserExecute;
-        if (attributes.GroupCanRead) mode |= UnixFileMode.GroupRead;
-        if (attributes.GroupCanWrite) mode |= UnixFileMode.GroupWrite;
-        if (attributes.GroupCanExecute) mode |= UnixFileMode.GroupExecute;
-        if (attributes.OthersCanRead) mode |= UnixFileMode.OtherRead;
-        if (attributes.OthersCanWrite) mode |= UnixFileMode.OtherWrite;
-        if (attributes.OthersCanExecute) mode |= UnixFileMode.OtherExecute;
-        if (attributes.IsUIDBitSet) mode |= UnixFileMode.SetUser;
-        if (attributes.IsGroupIDBitSet) mode |= UnixFileMode.SetGroup;
-        if (attributes.IsStickyBitSet) mode |= UnixFileMode.StickyBit;
-        return mode;
-    }
 }

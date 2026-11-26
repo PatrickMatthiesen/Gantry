@@ -34,3 +34,19 @@ secretProviders:
     kind: azure-key-vault
     settings:
       vaultUri: https://gantry-homelab.vault.azure.net/
+
+inputs:
+  adGuardRewrites:
+    - domain: panel.home.arpa
+      answer: 192.168.1.20
+  adGuardRemovals: []
+  pelicanHealthUrl: https://panel.home.arpa/up
+  pelicanWingsVersion: 1.0.0
+  pelicanMinimumWingsVersion: 1.0.0
+  metricsSecret:
+    provider: homelab-vault
+    key: metrics-agent-config
+  # Pin release overrides with metricsLinuxUrl, metricsLinuxSha256, metricsWindowsUrl,
+  # metricsWindowsSha256, pelicanPanelUrl, pelicanPanelSha256, pelicanWingsUrl and pelicanWingsSha256.
+  # Configure SharePoint with sharePointAdminUrl, sharePointClientId, sharePointTenantId,
+  # sharePointThumbprint and the sharePointSites URL list.

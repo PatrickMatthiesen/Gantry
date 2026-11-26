@@ -10,7 +10,7 @@ internal static class ShellProtocol
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
         "$OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; ";
 
-    internal static string Build(ShellKind shell, ShellCommand command, string? workingDirectory, string nonce)
+    internal static string Build(ShellKind shell, ShellCommand command, string? workingDirectory, string nonce, bool input = false)
     {
         ArgumentNullException.ThrowIfNull(command.Script);
         if (command.Script.Contains('\0'))
@@ -28,9 +28,11 @@ internal static class ShellProtocol
         }
 
         return shell == ShellKind.Sh
-            ? BuildSh(command.Script, environment, workingDirectory, nonce)
+            ? BuildSh(command.Script, environment, workingDirectory, nonce, input)
             : BuildPowerShell(command.Script, environment, workingDirectory, nonce);
     }
+
+    internal static string PayloadDelimiter(string nonce) => "__gantry_payload_" + nonce;
 
     internal static string QuoteSh(string value) => "'" + value.Replace("'", "'\"'\"'") + "'";
     internal static string QuotePowerShell(string value)
@@ -49,8 +51,9 @@ internal static class ShellProtocol
         (char.IsAsciiLetter(name[0]) || name[0] == '_') &&
         name.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
 
-    private static string BuildSh(string script, KeyValuePair<string, string>[] environment, string? directory, string nonce)
+    private static string BuildSh(string script, KeyValuePair<string, string>[] environment, string? directory, string nonce, bool input)
     {
+        var delimiter = input ? PayloadDelimiter(nonce) : "";
         var operation = new StringBuilder();
         var scoped = environment.Length > 0 || directory is not null;
         if (scoped)
@@ -73,7 +76,8 @@ internal static class ShellProtocol
               command rm -f -- "$__gantry_err"
               if {
             {{operation}}
-              } </dev/null 2>&9 8<&- 9>&-; then __gantry_status=0; else __gantry_status=$?; fi
+              } {{(input ? "<<'" + delimiter + "'" : "</dev/null")}} 2>&9 8<&- 9>&-; then __gantry_status=0; else __gantry_status=$?; fi
+            {{delimiter}}
               exec 9>&-
               printf '\036%s:err\037' '{{nonce}}'
               command cat <&8
@@ -117,15 +121,17 @@ internal static class ShellProtocol
         var expression = PowerShellString(script);
         return $"[Console]::Write(([char]30 + '{nonce}:out' + [char]31)); " +
             "$__gantryStatus = $null; $__gantryCwd = $null; $__gantryErr = $null; " +
-            "try { $__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; " +
+            "$__gantryOldError = [Console]::Error; $__gantryDirectError = [IO.StringWriter]::new(); " +
+            "try { [Console]::SetError($__gantryDirectError); $__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; " +
             ". { try { " + setup + "$global:LASTEXITCODE = 0; " +
             $". ([scriptblock]::Create({expression})); " +
             "$__gantrySuccess = $?; " +
             "if ($LASTEXITCODE -ne 0) { $__gantryStatus = $LASTEXITCODE } " +
             "elseif ($__gantrySuccess) { $__gantryStatus = 0 } else { $__gantryStatus = 1 } " +
             "} catch { $__gantryStatus = 1; Write-Error -ErrorRecord $_ -ErrorAction Continue } } 2> $__gantryErr " +
-            "| Out-Default } catch { $__gantryStatus = 125 } finally { " + cleanup +
+            "| Out-Default } catch { $__gantryStatus = 125 } finally { [Console]::SetError($__gantryOldError); " + cleanup +
             $"[Console]::Write(([char]30 + '{nonce}:err' + [char]31)); " +
+            "[Console]::Write($__gantryDirectError.ToString()); $__gantryDirectError.Dispose(); " +
             "if ($null -ne $__gantryErr) { try { $__gantryErrorText = Get-Content -LiteralPath $__gantryErr -Raw " +
             "-ErrorAction Stop; [Console]::Write($__gantryErrorText); " +
             "if ($__gantryStatus -eq 0 -and $__gantryErrorText) { $__gantryStatus = 1 } " +

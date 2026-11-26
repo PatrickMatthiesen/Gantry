@@ -35,6 +35,22 @@ internal static class TargetCommands
             _ => throw new ArgumentException("Unsupported service specification.", nameof(service))
         }, "service-change", service.Name, action.ToString());
 
+    public static ShellCommand CheckServiceSettings(ServiceSpec service) => ServiceSettings(service, apply: false);
+
+    public static ShellCommand SetServiceSettings(ServiceSpec service) => ServiceSettings(service, apply: true);
+
+    private static ShellCommand ServiceSettings(ServiceSpec service, bool apply)
+    {
+        var command = service switch
+        {
+            SystemdServiceSpec linux => apply ? LinuxOsCommands.SetServiceSettings(linux) : LinuxOsCommands.CheckServiceSettings(linux),
+            WindowsServiceSpec windows => apply ? WindowsOsCommands.SetServiceSettings(windows) : WindowsOsCommands.CheckServiceSettings(windows),
+            _ => throw new ArgumentException("Unsupported service specification.", nameof(service))
+        };
+        return TagService(command, apply ? "service-settings-set" : "service-settings-check", service.Name,
+            JsonSerializer.Serialize(service, service.GetType()));
+    }
+
     private static ShellCommand TagService(ShellCommand command, string operation, string name, string argument = "") =>
         command with
         {
@@ -61,20 +77,6 @@ internal static class TargetCommands
                 fi
             )
             """, [(PathKey, path), (ArgumentKey, access.Owner ?? ""), (GroupKey, access.Group ?? "")]);
-
-    public static ShellCommand RestrictNtfs(string path) => Command("ntfs-restrict", PowerShell("""
-        $acl = Get-Acl -LiteralPath $env:GANTRY_ENGINE_PATH
-        $acl.SetAccessRuleProtection($true, $false)
-        foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRuleSpecific($rule) }
-        $current = [Security.Principal.WindowsIdentity]::GetCurrent()
-        try {
-            foreach ($sid in @($current.User, [Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
-                $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
-                $acl.SetAccessRule($rule)
-            }
-            Set-Acl -LiteralPath $env:GANTRY_ENGINE_PATH -AclObject $acl
-        } finally { $current.Dispose() }
-        """), [(PathKey, path)]);
 
     private const string DesiredNtfs = """
         $desired = @{}

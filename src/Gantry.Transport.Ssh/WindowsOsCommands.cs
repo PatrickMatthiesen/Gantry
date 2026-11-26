@@ -66,6 +66,50 @@ public static class WindowsOsCommands
             """);
     }
 
+    public static ShellCommand CheckServiceSettings(WindowsServiceSpec service)
+    {
+        var mode = service.StartupType switch
+        {
+            WindowsServiceStartupType.Automatic or WindowsServiceStartupType.AutomaticDelayed => "Auto",
+            WindowsServiceStartupType.Manual => "Manual",
+            WindowsServiceStartupType.Disabled => "Disabled",
+            _ => throw new ArgumentOutOfRangeException(nameof(service))
+        };
+        return Isolated($$"""
+            {{GetService(service.Name)}}
+            if ($null -eq $service) { throw 'The service was not found.' }
+            $config = Get-CimInstance Win32_Service | Where-Object { $_.Name -ieq $service.Name }
+            if ($null -eq $config) { throw 'The service configuration was not found.' }
+            $key = 'SYSTEM\CurrentControlSet\Services\' + $service.Name
+            $delayed = (Get-ItemProperty -LiteralPath ('HKLM:\' + $key)).DelayedAutoStart -eq 1
+            $account = {{ShellProtocol.QuotePowerShell(service.Account ?? "")}}
+            if ($account -and $account -ine $config.StartName) { '0' }
+            elseif ($config.StartMode -eq '{{mode}}' -and
+                ('{{mode}}' -ne 'Auto' -or $delayed -eq ${{(service.StartupType == WindowsServiceStartupType.AutomaticDelayed ? "true" : "false")}})) { '1' }
+            else { '2' }
+            """);
+    }
+
+    public static ShellCommand SetServiceSettings(WindowsServiceSpec service)
+    {
+        var startup = SetStartupType(service);
+        if (service.Account is null)
+            return startup;
+        var account = ShellProtocol.QuotePowerShell(service.Account);
+        return new ShellCommand(startup.Script + "\n" + Isolated($$"""
+            {{GetService(service.Name)}}
+            $config = Get-CimInstance Win32_Service | Where-Object { $_.Name -ieq $service.Name }
+            $account = {{account}}
+            if ($account -ine $config.StartName) {
+                if ($account -notmatch '^(LocalSystem|NT AUTHORITY\\(LocalService|NetworkService)|NT SERVICE\\[^\\]+|[^\\]+\\[^\\]+\$)$') {
+                    throw 'The service account requires credentials.'
+                }
+                & sc.exe config $service.Name 'obj=' $account
+                if ($LASTEXITCODE -ne 0) { throw 'Could not set the service account.' }
+            }
+            """).Script);
+    }
+
     public static ServiceState ParseServiceState(string json) => LinuxOsCommands.ParseServiceState(json);
 
     public static ShellCommand ReadFileAccess(string path)

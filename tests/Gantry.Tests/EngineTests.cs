@@ -602,6 +602,232 @@ public sealed class EngineTests
     private static string Describe(IEnumerable<Diagnostic> diagnostics) =>
         string.Join(Environment.NewLine, diagnostics.Select(diagnostic => diagnostic.Message));
 
+    [Fact]
+    public async Task NestedDisjointSelectorCannotReenterAnInactiveAncestorCohort()
+    {
+        var fixture = new EngineFixture("a", "b", "outside");
+        var commands = new ConcurrentQueue<(string Host, string Script)>();
+        foreach (var host in fixture.Hosts)
+            host.CommandHandler = (session, command, _) =>
+            {
+                commands.Enqueue((session.Target.Id, command.Script));
+                return Respond(0);
+            };
+        var pipeline = PipelineBuilder.Build("ancestor", graph =>
+            graph.Scope(new UnionSelector(new HostSelector("a"), new HostSelector("b")), outer =>
+            {
+                outer.When(true, branch => branch.Scope(new HostSelector("outside"), disjoint =>
+                {
+                    disjoint.ExecWrite(new ShellCommand("outside worked"));
+                    disjoint.Scope(new HostSelector("b"), reentry => reentry.ExecWrite(new ShellCommand("reentered")));
+                }));
+            }, dispatch: new DispatchPolicy.Serial()));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.Equal([("outside", "outside worked"), ("outside", "outside worked"), ("b", "reentered")], commands.ToArray());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RestoresPreviouslyRunningServiceWhenStopResponseIsLost(bool cancel)
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        using var cancellation = new CancellationTokenSource();
+        InMemoryTargetSession? disconnected = null;
+        host.CommandHandler = (session, command, token) =>
+        {
+            if (ReferenceEquals(session, disconnected))
+                throw new EndOfStreamException();
+            if (command.Script.StartsWith("systemctl stop", StringComparison.Ordinal))
+            {
+                host.Services[AdGuard.Name] = ServiceState.Stopped;
+                disconnected = session;
+                if (cancel)
+                    cancellation.Cancel();
+                token.ThrowIfCancellationRequested();
+                throw new EndOfStreamException();
+            }
+            return Pass();
+        };
+        var pipeline = PipelineBuilder.Build("recovery", graph =>
+            graph.ServiceAction(graph.Platform.Linux(AdGuard), ServiceAction.Stop));
+        var run = fixture.Engine.ApplyAsync(fixture.Request(pipeline), cancellationToken: cancellation.Token);
+
+        if (cancel)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await run);
+        else
+            Assert.False((await run).Succeeded);
+        Assert.NotNull(disconnected);
+        Assert.Equal(ServiceState.Running, host.Services[AdGuard.Name]);
+        Assert.Equal(3, host.Sessions.Count);
+        Assert.All(host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Fact]
+    public async Task PlanDefersTransformOfAFileThatAnEarlierStepWillCreate()
+    {
+        var fixture = new EngineFixture("a");
+        var calls = 0;
+        var pipeline = PipelineBuilder.Build("deferred", graph =>
+        {
+            var path = graph.Platform.Linux("/new");
+            graph.WriteFile(path, Bytes("created"));
+            graph.TransformFile(path, current =>
+            {
+                calls++;
+                return Bytes(FileText(current ?? throw new InvalidOperationException()) + " updated");
+            }, name: "Transform");
+        });
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        AssertStep(plan, "Transform", PlanDisposition.Deferred, "Provisional");
+        Assert.Equal(0, calls);
+        Assert.True((await fixture.Engine.ApplyAsync(fixture.Request(pipeline))).Succeeded);
+        Assert.Equal(1, calls);
+        Assert.Equal("created updated", Encoding.UTF8.GetString(fixture.Hosts[0].Files["/new"]));
+    }
+
+    [Fact]
+    public async Task TransformRejectsAWriteImmediatelyBeforePublication()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Files["/config"] = Bytes("old");
+        host.BeforeFilePublication = (path, _) =>
+        {
+            host.Files[path] = Bytes("concurrent writer");
+            return ValueTask.CompletedTask;
+        };
+        var pipeline = PipelineBuilder.Build("conditional", graph =>
+            graph.TransformFile(graph.Platform.Linux("/config"), _ => Bytes("transformed")));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "FILE_CHANGED");
+        Assert.Equal("concurrent writer", Encoding.UTF8.GetString(host.Files["/config"]));
+        Assert.Single(host.Files);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SecretDriftReadClearsTransportBufferOnSuccessAndFailure(bool fail)
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var buffer = Bytes("remote secret");
+        host.SecretFileReader = (_, _) => ValueTask.FromResult<ZeroingBuffer?>(new ZeroingBuffer(buffer));
+        host.Files["/secret"] = Bytes("remote secret");
+        host.Modes["/secret"] = Private.Mode;
+        var access = Private with { Owner = "root" };
+        if (fail)
+            host.CommandHandler = (_, command, _) => command.Script.Contains("stat --printf", StringComparison.Ordinal)
+                ? Respond(1) : Pass();
+        var pipeline = PipelineBuilder.Build("zero", graph => graph.WriteSecretFile(graph.Platform.Linux("/secret"),
+            new SecretRef("test", "key"), graph.Platform.Linux(access)));
+
+        var result = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.Equal(!fail, result.Succeeded);
+        Assert.All(buffer, value => Assert.Equal(0, value));
+    }
+
+    [Theory]
+    [InlineData(TargetOs.Linux)]
+    [InlineData(TargetOs.Windows)]
+    public async Task EnsureReconcilesSettingsEvenWhenTheServiceIsAlreadyRunning(TargetOs os)
+    {
+        var fixture = new EngineFixture(os, "a");
+        var host = fixture.Hosts[0];
+        var linux = new SystemdServiceSpec("metrics", "metrics", "/opt/metrics", Enabled: true);
+        var windows = new WindowsServiceSpec("metrics", "NT SERVICE\\metrics", WindowsServiceStartupType.Automatic);
+        host.Services["metrics"] = ServiceState.Running;
+        host.ServiceSettings["metrics"] = os == TargetOs.Linux
+            ? linux with { Enabled = false, WorkingDirectory = "/old" }
+            : windows with { StartupType = WindowsServiceStartupType.Manual };
+        var pipeline = PipelineBuilder.Build("service", graph =>
+            graph.ServiceEnsure(graph.Platform.Select(linux, windows), name: "Ensure metrics"));
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+        var apply = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        AssertStep(plan, "Ensure metrics", PlanDisposition.Change, "Service settings");
+        Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
+        Assert.Equal(os == TargetOs.Linux ? (ServiceSpec)linux : windows, host.ServiceSettings["metrics"]);
+        Assert.Equal(ServiceState.Running, host.Services["metrics"]);
+        Assert.Contains((await fixture.Engine.PlanAsync(fixture.Request(pipeline))).Steps,
+            step => step.Path[^1] == "Ensure metrics" && step.Disposition == PlanDisposition.NoChange);
+    }
+
+    [Fact]
+    public async Task OfflineCheckPointsToProviderSettingsAndIncompatibleSession()
+    {
+        using var fixture = new YamlFixture();
+        var path = Path.Combine(fixture.Directory, "providers.yaml");
+        File.WriteAllText(path, """
+            name: home
+            targets: [{id: windows, os: windows, address: localhost}]
+            secretProviders:
+              - id: mystery
+                kind: unsupported
+              - id: local
+                kind: file
+              - id: vault
+                kind: azureKeyVault
+                settings:
+                  vaultUri: http://insecure.example/secrets
+            """);
+        var environment = new SolutionLoader().LoadEnvironment(path);
+        var engineFixture = new EngineFixture(TargetOs.Windows, "windows");
+        var graph = PipelineBuilder.Build("offline", pipeline =>
+            pipeline.Scope(new AllTargets(), scope => scope.Session("Wrong shell", _ => { }, _ => { }, shell: ShellKind.Sh)));
+
+        var check = await engineFixture.Engine.CheckAsync(new EngineRequest(graph, environment));
+
+        Assert.False(check.Succeeded);
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SECRET_PROVIDER_CONFIG" && diagnostic.Line == 5);
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SECRET_PROVIDER_CONFIG" && diagnostic.Line == 6);
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SECRET_PROVIDER_CONFIG" && diagnostic.Line == 11);
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SESSION_SHELL" &&
+            diagnostic.Message.Contains("Wrong shell", StringComparison.Ordinal));
+        Assert.All(check.Diagnostics, diagnostic => Assert.Equal(path, diagnostic.FilePath));
+        Assert.Empty(engineFixture.Hosts[0].Sessions);
+    }
+
+    [Fact]
+    public async Task AppliesPosixModeBeforeTransferringStagedOwnership()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var desired = new PosixFileAccess("agent", "agent", UnixFileMode.UserRead);
+        var ownershipWasSet = false;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Script.Contains("chown --", StringComparison.Ordinal))
+            {
+                var path = command.Environment!["GANTRY_ENGINE_PATH"];
+                ownershipWasSet = host.Modes.GetValueOrDefault(path) == desired.Mode;
+            }
+            return Pass();
+        };
+        var pipeline = PipelineBuilder.Build("permissions", graph =>
+            graph.WriteFile(graph.Platform.Linux("/config"), Bytes("config"), graph.Platform.Linux(desired)));
+
+        var result = await fixture.Engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.True(result.Succeeded, Describe(result.Diagnostics));
+        Assert.True(ownershipWasSet);
+        Assert.Equal(("agent", "agent"), host.Ownership["/config"]);
+        Assert.Single(host.Files);
+    }
+
     private static ValueTask<CommandResult?> Respond(int code, string output = "") =>
         ValueTask.FromResult<CommandResult?>(new CommandResult(code, output, ""));
 
@@ -618,7 +844,7 @@ public sealed class EngineTests
             Environment = new EnvironmentConfig("test")
             {
                 Targets = targets,
-                SecretProviders = [new SecretProviderConfig("test", "test")]
+                SecretProviders = [new SecretProviderConfig("test", "env")]
             };
             Engine = new GantryEngine(Transport, Resolver);
         }

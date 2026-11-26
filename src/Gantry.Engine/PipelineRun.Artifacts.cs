@@ -7,6 +7,8 @@ namespace Gantry.Engine;
 
 internal sealed partial class PipelineRun
 {
+    private static string StagePath(string path) => $"{path}.gantry-{Guid.NewGuid():N}";
+
     private async Task<OperationResult> InstallArtifact(HostContext host, ArtifactSpec artifact, ValueRef<ChangeResult> output)
     {
         var separator = host.Os == TargetOs.Linux ? '/' : '\\';
@@ -60,14 +62,14 @@ internal sealed partial class PipelineRun
             }
             finally
             {
-                await RemoveStage(host, archive).ConfigureAwait(false);
+                await host.ControlSession.DeleteFileAsync(archive, CancellationToken.None).ConfigureAwait(false);
             }
         }
         return SetChange(host, output, true);
     }
 
     private async Task<string> ReadReceipt(HostContext host, string path) =>
-        await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false) is { } data
+        await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false) is { } data
             ? Encoding.ASCII.GetString(data.Span).Trim() : "";
 
     private async Task<string> ReadDigest(HostContext host, string path)

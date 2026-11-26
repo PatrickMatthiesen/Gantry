@@ -3,6 +3,7 @@ using System.Diagnostics;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Secrets;
 
 namespace Gantry.Engine;
@@ -49,7 +50,7 @@ internal sealed partial class PipelineRun(
             {
                 var hosts = inventory.Where(target => _connected.ContainsKey(target.Id))
                     .Select(target => _connected[target.Id]).ToArray();
-                var result = await Block(request.Pipeline.Body, hosts, inventory, [], path, new FailurePolicy.Stop())
+                var result = await Block(request.Pipeline.Body, hosts, new HashSet<string>(StringComparer.Ordinal), [], path, new FailurePolicy.Stop())
                     .ConfigureAwait(false);
                 foreach (var failure in result.Failures)
                     Record(failure, DiagnosticSeverity.Error);
@@ -62,6 +63,8 @@ internal sealed partial class PipelineRun(
         }
         finally
         {
+            if (!Planning && cancellationToken.IsCancellationRequested)
+                await RecoverStops(_connected.Values, path).ConfigureAwait(false);
             await CloseSessions(_connected.Values, path).ConfigureAwait(false);
             Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));
         }
@@ -100,7 +103,7 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Block(IReadOnlyList<IrNode> nodes, HostContext[] hosts,
-        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
+        HashSet<string> excluded, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
     {
         var result = new BlockResult();
         foreach (var node in nodes)
@@ -112,9 +115,9 @@ internal sealed partial class PipelineRun(
             string[] path = [.. parent, node.Name];
             var step = node switch
             {
-                ScopeNode scope => await Scope(scope, hosts, inventory, limits, path).ConfigureAwait(false),
-                SessionNode session => await Session(session, hosts, inventory, limits, path).ConfigureAwait(false),
-                WhenNode conditional => await Conditional(conditional, hosts, inventory, limits, path, policy).ConfigureAwait(false),
+                ScopeNode scope => await Scope(scope, hosts, excluded, limits, path).ConfigureAwait(false),
+                SessionNode session => await Session(session, hosts, excluded, limits, path).ConfigureAwait(false),
+                WhenNode conditional => await Conditional(conditional, hosts, excluded, limits, path, policy).ConfigureAwait(false),
                 _ => await Across(hosts, limits, host => host.Id, path, policy, host => Leaf(node, host, path))
                     .ConfigureAwait(false)
             };
@@ -129,16 +132,18 @@ internal sealed partial class PipelineRun(
             }
             if (policy is not FailurePolicy.Continue)
                 break;
-            hosts = hosts.Where(host => !step.FailedHosts.Contains(host.Id)).ToArray();
+            excluded = new HashSet<string>(excluded, StringComparer.Ordinal);
+            excluded.UnionWith(step.FailedHosts);
+            hosts = hosts.Where(host => !excluded.Contains(host.Id)).ToArray();
         }
         return result;
     }
 
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
-        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
         var selected = scope.Targets.Resolve(request.Environment.Targets);
-        var hosts = ScopeHosts(selected, parentHosts, inventory);
+        var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
 
@@ -157,10 +162,11 @@ internal sealed partial class PipelineRun(
             var result = new BlockResult();
             foreach (var cohort in hosts.Chunk(size))
             {
-                var block = await Block(scope.Body, cohort.Select(host => host.Fork()).ToArray(), selected,
+                var cohortExcluded = ExcludeOtherHosts(excluded, selected.Select(target => target.Id), cohort);
+                var block = await Block(scope.Body, cohort.Select(host => host.Fork()).ToArray(), cohortExcluded,
                     narrowed, path, scope.OnFailure).ConfigureAwait(false);
                 if (!block.Succeeded && !Planning && scope.OnFailure is FailurePolicy.Rescue rescue)
-                    block = await Rescue(rescue, block, cohort, selected, narrowed, path).ConfigureAwait(false);
+                    block = await Rescue(rescue, block, cohort, cohortExcluded, narrowed, path).ConfigureAwait(false);
 
                 result.Merge(block);
                 if (!block.Succeeded && scope.OnFailure is not FailurePolicy.Continue)
@@ -174,26 +180,34 @@ internal sealed partial class PipelineRun(
         }
     }
 
-    private HostContext[] ScopeHosts(
-        IReadOnlyList<TargetHost> selected, HostContext[] parents, IReadOnlyList<TargetHost> parentInventory)
+    private HostContext[] ScopeHosts(IReadOnlyList<TargetHost> selected, HostContext[] parents,
+        HashSet<string> excluded)
     {
-        var logicalParentIds = parentInventory.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
         var available = parents.ToDictionary(host => host.Id, StringComparer.Ordinal);
         var hosts = new List<HostContext>();
         foreach (var target in selected)
         {
             if (available.TryGetValue(target.Id, out var parent))
                 hosts.Add(parent);
-            // A nested scope may target a different group. An overlapping target still belongs to its parent cohort.
-            else if (!logicalParentIds.Contains(target.Id) && _connected.TryGetValue(target.Id, out var external))
-                hosts.Add(external);
+            else if (!excluded.Contains(target.Id) && _connected.TryGetValue(target.Id, out var outside))
+                hosts.Add(outside);
         }
         return hosts.ToArray();
     }
 
-    private async Task<BlockResult> Session(SessionNode session, HostContext[] parents,
-        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+    private static HashSet<string> ExcludeOtherHosts(HashSet<string> inherited, IEnumerable<string> candidates,
+        IReadOnlyList<HostContext> eligible)
     {
+        var allowed = eligible.Select(host => host.Id).ToHashSet(StringComparer.Ordinal);
+        var excluded = new HashSet<string>(inherited, StringComparer.Ordinal);
+        excluded.UnionWith(candidates.Where(candidate => !allowed.Contains(candidate)));
+        return excluded;
+    }
+
+    private async Task<BlockResult> Session(SessionNode session, HostContext[] parents,
+        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
+    {
+        var candidates = parents.Select(parent => parent.Id).ToArray();
         var opened = new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal);
         var started = Stopwatch.GetTimestamp();
         Report(ExecutionEventKind.ScopeStarted, path);
@@ -207,12 +221,13 @@ internal sealed partial class PipelineRun(
             }, "SESSION_OPEN", "Could not open the child session.").ConfigureAwait(false);
             var children = parents.Where(parent => opened.ContainsKey(parent.Id))
                 .Select(parent => opened[parent.Id]).ToArray();
+            var sessionExcluded = ExcludeOtherHosts(excluded, candidates, children);
 
             var result = new BlockResult();
             if (opening.Succeeded || session.OnFailure is FailurePolicy.Continue)
             {
                 var initialCounts = children.ToDictionary(child => child.Id, child => child.Plan.Mutations);
-                result.Merge(await Block(session.Init, children, inventory, limits, [.. path, "Init"], session.OnFailure)
+                result.Merge(await Block(session.Init, children, sessionExcluded, limits, [.. path, "Init"], session.OnFailure)
                     .ConfigureAwait(false));
 
                 if (result.Succeeded || session.OnFailure is FailurePolicy.Continue)
@@ -221,18 +236,19 @@ internal sealed partial class PipelineRun(
                     if (Planning)
                     {
                         var deferred = ready.Where(child => child.Plan.Mutations != initialCounts[child.Id]).ToArray();
-                        DeferBlock(session.Body, deferred, inventory, path, "Pending session initialization.");
+                        DeferBlock(session.Body, deferred, ExcludeOtherHosts(sessionExcluded, candidates, deferred),
+                            path, "Pending session initialization.");
                         ready = ready.Except(deferred).ToArray();
                     }
-                    result.Merge(await Block(session.Body, ready, inventory, limits, path, session.OnFailure)
-                        .ConfigureAwait(false));
+                    result.Merge(await Block(session.Body, ready, ExcludeOtherHosts(sessionExcluded, candidates, ready),
+                        limits, path, session.OnFailure).ConfigureAwait(false));
                 }
             }
             if ((!opening.Succeeded || !result.Succeeded) && !Planning && session.OnFailure is FailurePolicy.Rescue rescue)
             {
                 var parentsById = parents.ToDictionary(parent => parent.Id, StringComparer.Ordinal);
                 var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.Session, child.Shell)).ToArray();
-                result = await Rescue(rescue, result, rescueContexts, inventory, limits, path).ConfigureAwait(false);
+                result = await Rescue(rescue, result, rescueContexts, sessionExcluded, limits, path).ConfigureAwait(false);
             }
             result.Merge(opening);
             return result;
@@ -245,8 +261,9 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Conditional(WhenNode conditional, HostContext[] hosts,
-        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+        HashSet<string> excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
     {
+        var candidates = hosts.Select(host => host.Id).ToArray();
         var choices = new ConcurrentDictionary<string, bool>();
         var pending = new ConcurrentDictionary<string, byte>();
         var result = await Across(hosts, limits, host => host.Id, path, policy, host =>
@@ -266,22 +283,24 @@ internal sealed partial class PipelineRun(
             return result;
 
         var undetermined = hosts.Where(host => pending.ContainsKey(host.Id)).ToArray();
-        DeferBlock(conditional.ThenBody, undetermined, inventory, [.. path, "Then"], "Pending condition.");
-        DeferBlock(conditional.OtherwiseBody, undetermined, inventory, [.. path, "Otherwise"], "Pending condition.");
+        var pendingExcluded = ExcludeOtherHosts(excluded, candidates, undetermined);
+        DeferBlock(conditional.ThenBody, undetermined, pendingExcluded, [.. path, "Then"], "Pending condition.");
+        DeferBlock(conditional.OtherwiseBody, undetermined, pendingExcluded, [.. path, "Otherwise"], "Pending condition.");
         var thenHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && choice)
             .Select(host => host.Fork()).ToArray();
         var otherwiseHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && !choice)
             .Select(host => host.Fork()).ToArray();
 
-        var then = await Block(conditional.ThenBody, thenHosts, inventory, limits, [.. path, "Then"], policy).ConfigureAwait(false);
+        var then = await Block(conditional.ThenBody, thenHosts, ExcludeOtherHosts(excluded, candidates, thenHosts),
+            limits, [.. path, "Then"], policy).ConfigureAwait(false);
         result.Merge(then);
         if (then.Succeeded || policy is FailurePolicy.Continue)
-            result.Merge(await Block(conditional.OtherwiseBody, otherwiseHosts, inventory, limits, [.. path, "Otherwise"], policy)
-                .ConfigureAwait(false));
+            result.Merge(await Block(conditional.OtherwiseBody, otherwiseHosts, ExcludeOtherHosts(excluded, candidates, otherwiseHosts),
+                limits, [.. path, "Otherwise"], policy).ConfigureAwait(false));
         return result;
     }
 
-    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, IReadOnlyList<TargetHost> inventory,
+    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, HashSet<string> excluded,
         string[] parent, string reason)
     {
         if (hosts.Length == 0)
@@ -293,15 +312,17 @@ internal sealed partial class PipelineRun(
             {
                 case ScopeNode scope:
                     var selected = scope.Targets.Resolve(request.Environment.Targets);
-                    DeferBlock(scope.Body, ScopeHosts(selected, hosts, inventory), selected, path, reason);
+                    var selectedHosts = ScopeHosts(selected, hosts, excluded);
+                    DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
+                        selected.Select(target => target.Id), selectedHosts), path, reason);
                     break;
                 case SessionNode session:
-                    DeferBlock(session.Init, hosts, inventory, [.. path, "Init"], reason);
-                    DeferBlock(session.Body, hosts, inventory, path, reason);
+                    DeferBlock(session.Init, hosts, excluded, [.. path, "Init"], reason);
+                    DeferBlock(session.Body, hosts, excluded, path, reason);
                     break;
                 case WhenNode conditional:
-                    DeferBlock(conditional.ThenBody, hosts, inventory, [.. path, "Then"], reason);
-                    DeferBlock(conditional.OtherwiseBody, hosts, inventory, [.. path, "Otherwise"], reason);
+                    DeferBlock(conditional.ThenBody, hosts, excluded, [.. path, "Then"], reason);
+                    DeferBlock(conditional.OtherwiseBody, hosts, excluded, [.. path, "Otherwise"], reason);
                     break;
                 default:
                     foreach (var host in hosts)
@@ -315,11 +336,11 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Rescue(FailurePolicy.Rescue rescue, BlockResult original, HostContext[] hosts,
-        IReadOnlyList<TargetHost> inventory, ScopeLimit[] limits, string[] path)
+        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
         string[] rescuePath = [.. path, "Rescue"];
         var result = await Block(rescue.Body, hosts.Select(host => host.Fork()).ToArray(),
-            inventory, limits, rescuePath, new FailurePolicy.Continue()).ConfigureAwait(false);
+            excluded, limits, rescuePath, new FailurePolicy.Continue()).ConfigureAwait(false);
         if (rescue.Report != RescueReport.Recovered || !result.Succeeded)
         {
             result.Merge(original);
@@ -505,19 +526,19 @@ internal sealed partial class PipelineRun(
     }
 
     private sealed class HostContext(
-        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values, HashSet<string> stopped,
+        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values, Dictionary<string, ServiceSpec> stopped,
         PlanState plan, ShellState shell) : IValueReader
     {
         private static readonly object Deferred = new();
 
-        public HostContext(ITargetSession session) : this(session, session, [], new HashSet<string>(Comparer(session)),
+        public HostContext(ITargetSession session) : this(session, session, [], new Dictionary<string, ServiceSpec>(Comparer(session)),
             new PlanState(Comparer(session)), new ShellState()) { }
 
         public ITargetSession Session { get; } = session;
         public ITargetSession ControlSession { get; } = controlSession;
         public TargetOs Os => Session.Target.Os;
         public string Id => Session.Target.Id;
-        public HashSet<string> Stopped { get; } = stopped;
+        public Dictionary<string, ServiceSpec> Stopped { get; } = stopped;
         public PlanState Plan { get; } = plan;
         public ShellState Shell { get; } = shell;
 

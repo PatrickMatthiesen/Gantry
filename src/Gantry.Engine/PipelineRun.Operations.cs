@@ -55,7 +55,7 @@ internal sealed partial class PipelineRun
                 return OperationResult.NoChange;
             case ReadFileNode read:
                 var path = read.Path.Select(host.Os);
-                var content = await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
+                var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Files.Contains(path) || host.Plan.StoppedService || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
                 host.Set(read.Output, content);
@@ -116,7 +116,13 @@ internal sealed partial class PipelineRun
     private async Task<OperationResult> FileOperation(HostContext host, ValueRef<ChangeResult> output, string path,
         FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> getDesired, bool transform)
     {
-        var current = await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
+        if (Planning && transform && IsProvisional(host, path))
+        {
+            host.Defer(output);
+            return new OperationResult(PlanDisposition.Deferred, "Provisional file comparison. A prior operation can change the file.");
+        }
+
+        var current = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
         var desired = getDesired(current);
         var sameContent = SameFile(current, desired);
         var sameAccess = access is null || await AccessMatches(host, path, access, current.HasValue).ConfigureAwait(false);
@@ -135,7 +141,7 @@ internal sealed partial class PipelineRun
         }
 
         if (changed)
-            await ReplaceFile(host, path, desired, access, secret: false, verifyCurrent: transform, current).ConfigureAwait(false);
+            await ReplaceFile(host, path, desired, access, verifyCurrent: transform, current).ConfigureAwait(false);
         return SetChange(host, output, changed);
     }
 
@@ -155,11 +161,11 @@ internal sealed partial class PipelineRun
 
         var path = node.Path.Select(host.Os);
         var access = node.Access.Select(host.Os);
-        var current = await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
-        var accessMatches = await AccessMatches(host, path, access, current.HasValue).ConfigureAwait(false);
+        using var current = await host.ControlSession.ReadSecretFileAsync(path, cancellationToken).ConfigureAwait(false);
+        var accessMatches = await AccessMatches(host, path, access, current is not null).ConfigureAwait(false);
         var lease = await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
         _activeSecrets.Enqueue((lease, _redactor.Register(lease)));
-        var changed = !current.HasValue || !_drift.Matches(lease, current.Value.Span) || !accessMatches;
+        var changed = current is null || !_drift.Matches(lease, current.Bytes.Span) || !accessMatches;
         if (Planning)
         {
             host.Defer(node.Output);
@@ -170,60 +176,64 @@ internal sealed partial class PipelineRun
         }
 
         if (changed)
-            await ReplaceFile(host, path, lease.Bytes, access, secret: true).ConfigureAwait(false);
+            await ReplaceFile(host, path, lease.Bytes, access).ConfigureAwait(false);
         return SetChange(host, node.Output, changed);
     }
 
     private async Task ReplaceFile(HostContext host, string path, ReadOnlyMemory<byte> desired, FileAccessSpec? access,
-        bool secret, bool verifyCurrent = false, ReadOnlyMemory<byte>? current = null)
+        bool verifyCurrent = false, ReadOnlyMemory<byte>? current = null)
     {
-        var stage = StagePath(path);
-        var moved = false;
+        var session = host.ControlSession;
+        if (access is PosixFileAccess posix && (posix.Owner is not null || posix.Group is not null) &&
+            (posix.Mode & (UnixFileMode.SetUser | UnixFileMode.SetGroup)) != 0)
+            throw new StepException("FILE_ACCESS", "An ownership change cannot preserve set-user-ID or set-group-ID modes.");
+
+        var stage = await session.StageFileAsync(path, desired, cancellationToken).ConfigureAwait(false);
+        var published = false;
         try
         {
-            if (secret)
-            {
-                await host.Session.WriteFileAsync(stage, ReadOnlyMemory<byte>.Empty, cancellationToken).ConfigureAwait(false);
-                if (host.Os == TargetOs.Linux)
-                    await host.Session.ChmodAsync(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite, cancellationToken)
-                        .ConfigureAwait(false);
-                else
-                    await RunCommand(host, TargetCommands.RestrictNtfs(stage), "FILE_ACCESS", "Could not restrict the staged file.")
-                        .ConfigureAwait(false);
-            }
-            await host.Session.WriteFileAsync(stage, desired, cancellationToken).ConfigureAwait(false);
             if (access is not null)
                 await ApplyAccess(host, stage, access).ConfigureAwait(false);
             else if (host.Os == TargetOs.Linux &&
-                await host.Session.StatAsync(path, cancellationToken).ConfigureAwait(false) is { Mode: { } mode })
-                await host.Session.ChmodAsync(stage, mode, cancellationToken).ConfigureAwait(false);
+                await session.StatAsync(path, cancellationToken).ConfigureAwait(false) is { Kind: RemoteFileKind.File, Mode: { } mode })
+                await session.ChmodAsync(stage, mode, cancellationToken).ConfigureAwait(false);
 
-            if (verifyCurrent)
-            {
-                var latest = await host.Session.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
-                if (current.HasValue != latest.HasValue || current.HasValue && !SameFile(latest, current.Value))
-                    throw new StepException("FILE_CHANGED", "The target file changed while the transform was staged.");
-            }
-
-            await host.ControlSession.AtomicReplaceAsync(stage, path, cancellationToken).ConfigureAwait(false);
-            moved = true;
+            var expected = verifyCurrent
+                ? new FileRevision(current.HasValue ? Convert.ToHexString(SHA256.HashData(current.Value.Span)) : null)
+                : null;
+            published = await session.PublishStagedFileAsync(stage, path, expected, cancellationToken).ConfigureAwait(false);
+            if (!published)
+                throw new StepException("FILE_CHANGED", "The target file changed while the transform was staged.");
         }
         finally
         {
-            if (!moved)
-                await RemoveStage(host, stage).ConfigureAwait(false);
+            if (!await CleanFileStage(session, stage).ConfigureAwait(false) && published)
+                throw new StepException("STAGE_CLEANUP", "Could not remove the staging directory after publication.");
         }
     }
 
-    private async Task RemoveStage(HostContext host, string stage)
+    private async Task<bool> CleanFileStage(ITargetSession session, string stage)
     {
+        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
-            await host.Session.DeleteFileAsync(stage, CancellationToken.None).ConfigureAwait(false);
+            await session.DeleteStagedFileAsync(stage, cleanup.Token).ConfigureAwait(false);
+            return true;
         }
         catch (Exception)
         {
-            throw new StepException("STAGE_CLEANUP", "Could not clean up the staged file after a failed operation.");
+            try
+            {
+                await using var replacement = await transport.OpenSessionAsync(session.Target, cleanup.Token).ConfigureAwait(false);
+                if (replacement.Target.Elevate && !await replacement.CheckElevationAsync(cleanup.Token).ConfigureAwait(false))
+                    return false;
+                await replacement.DeleteStagedFileAsync(stage, cleanup.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
     }
 
@@ -234,7 +244,7 @@ internal sealed partial class PipelineRun
         switch (access)
         {
             case PosixFileAccess posix:
-                var stat = await host.Session.StatAsync(path, cancellationToken).ConfigureAwait(false);
+                var stat = await host.ControlSession.StatAsync(path, cancellationToken).ConfigureAwait(false);
                 if (stat?.Mode != posix.Mode)
                     return false;
                 if (posix.Owner is null && posix.Group is null)
@@ -258,10 +268,10 @@ internal sealed partial class PipelineRun
         switch (access)
         {
             case PosixFileAccess posix:
+                await host.ControlSession.ChmodAsync(path, posix.Mode, cancellationToken).ConfigureAwait(false);
                 if (posix.Owner is not null || posix.Group is not null)
                     await RunCommand(host, TargetCommands.SetPosixIdentity(path, posix), "FILE_ACCESS",
                         "Could not set file ownership.").ConfigureAwait(false);
-                await host.Session.ChmodAsync(path, posix.Mode, cancellationToken).ConfigureAwait(false);
                 break;
             case NtfsFileAccess ntfs:
                 await RunCommand(host, TargetCommands.SetNtfs(path, ntfs), "FILE_ACCESS",
@@ -283,24 +293,59 @@ internal sealed partial class PipelineRun
     {
         var service = node.Service.Select(host.Os);
         var state = await ReadService(host, service).ConfigureAwait(false);
-        RequireValues(host, node.RestartOnChange);
         if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         ValidateServiceState(state);
+        var settingsChanged = false;
+        var settingsRequireRestart = false;
+        if (service is not SystemdServiceSpec { User: null, WorkingDirectory: null, Enabled: null })
+        {
+            var settings = await RunCommand(host, TargetCommands.CheckServiceSettings(service), "SERVICE_SETTINGS",
+                "Could not read the service settings.").ConfigureAwait(false);
+            var settingsStatus = settings.StandardOutput.Trim();
+            if (settingsStatus is not ("0" or "1" or "2"))
+                throw new StepException("SERVICE_SETTINGS", "The service settings could not be determined.");
+            settingsChanged = settingsStatus != "1";
+            settingsRequireRestart = settingsStatus == "0";
+        }
+
+        if (settingsChanged && Planning)
+        {
+            host.Defer(node.Output);
+            return new OperationResult(PlanDisposition.Change, "Service settings need updating.");
+        }
+
+        RequireValues(host, node.RestartOnChange);
         var action = node.DesiredState switch
         {
             ServiceState.Stopped when state != ServiceState.Stopped => ServiceAction.Stop,
             ServiceState.Running when state != ServiceState.Running => ServiceAction.Start,
-            ServiceState.Running when node.RestartOnChange.Any(value => host.Read(value).Changed) => ServiceAction.Restart,
+            ServiceState.Running when settingsRequireRestart || node.RestartOnChange.Any(value => host.Read(value).Changed) => ServiceAction.Restart,
             _ => (ServiceAction?)null
         };
-        return await PerformServiceAction(host, service, action, node.Output).ConfigureAwait(false);
+        if (settingsChanged && action != ServiceAction.Stop)
+            await ReconcileServiceSettings(host, service).ConfigureAwait(false);
+        var result = await PerformServiceAction(host, service, action, state, node.Output).ConfigureAwait(false);
+        if (settingsChanged && action == ServiceAction.Stop)
+            await ReconcileServiceSettings(host, service).ConfigureAwait(false);
+
+        return settingsChanged ? SetChange(host, node.Output, true) : result;
+    }
+
+    private async Task ReconcileServiceSettings(HostContext host, ServiceSpec service)
+    {
+        await RunCommand(host, TargetCommands.SetServiceSettings(service), "SERVICE_SETTINGS",
+            "Could not apply the service settings.").ConfigureAwait(false);
+        var verified = await RunCommand(host, TargetCommands.CheckServiceSettings(service), "SERVICE_SETTINGS",
+            "Could not verify the service settings.").ConfigureAwait(false);
+        if (verified.StandardOutput.Trim() != "1")
+            throw new StepException("SERVICE_SETTINGS", "The service settings did not reach their expected values.");
     }
 
     private async Task<OperationResult> ChangeService(HostContext host, ServiceSpec service, ServiceAction action,
         ValueRef<ChangeResult> output)
     {
-        if (!Planning && action == ServiceAction.RestoreIfStoppedByRun && !host.Stopped.Contains(service.Name))
+        if (!Planning && action == ServiceAction.RestoreIfStoppedByRun && !host.Stopped.ContainsKey(service.Name))
             return SetChange(host, output, false);
 
         var state = await ReadService(host, service).ConfigureAwait(false);
@@ -318,47 +363,82 @@ internal sealed partial class PipelineRun
         if (!Planning && work is null && action == ServiceAction.Start)
             host.Stopped.Remove(service.Name);
 
-        return await PerformServiceAction(host, service, work, output).ConfigureAwait(false);
+        return await PerformServiceAction(host, service, work, state, output).ConfigureAwait(false);
     }
 
     private async Task<OperationResult> PerformServiceAction(HostContext host, ServiceSpec service,
-        ServiceAction? action, ValueRef<ChangeResult> output)
+        ServiceAction? action, ServiceState prior, ValueRef<ChangeResult> output)
     {
         if (!Planning && action.HasValue)
         {
             var stopping = action.Value == ServiceAction.Stop;
+            if (stopping && prior == ServiceState.Running)
+                host.Stopped[service.Name] = service;
+
             try
             {
                 await RunCommand(host, TargetCommands.ChangeService(service, action.Value), "SERVICE_ACTION",
                     "The service action failed.").ConfigureAwait(false);
+                var state = await ReadService(host, service).ConfigureAwait(false);
+                if (state != (stopping ? ServiceState.Stopped : ServiceState.Running))
+                    throw new StepException("SERVICE_VERIFY", "The service did not reach its expected state.");
             }
-            catch (Exception) when (stopping && !cancellationToken.IsCancellationRequested)
+            catch (Exception exception) when (stopping && !cancellationToken.IsCancellationRequested &&
+                exception is not StepException { Code: "SERVICE_ACTION" })
             {
-                await CheckFailedStop(host, service).ConfigureAwait(false);
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                await RecoverHostStops(host, cleanup.Token).ConfigureAwait(false);
                 throw;
             }
-            if (stopping)
-                host.Stopped.Add(service.Name);
-            var state = await ReadService(host, service).ConfigureAwait(false);
-            if (state != (stopping ? ServiceState.Stopped : ServiceState.Running))
-                throw new StepException("SERVICE_VERIFY", "The service did not reach its expected state.");
             if (!stopping)
                 host.Stopped.Remove(service.Name);
         }
         return SetChange(host, output, action.HasValue);
     }
 
-    private async Task CheckFailedStop(HostContext host, ServiceSpec service)
+    private async Task RecoverStops(IEnumerable<HostContext> hosts, string[] path)
     {
+        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var failures = await Task.WhenAll(hosts.Select(async host =>
+            await RecoverHostStops(host, cleanup.Token).ConfigureAwait(false) ? null : host.Id)).ConfigureAwait(false);
+        foreach (var target in failures.OfType<string>())
+            Record(new Failure(target, path, "SERVICE_RECOVERY", "Could not restore a service stopped by the run."),
+                DiagnosticSeverity.Error);
+    }
+
+    private async Task<bool> RecoverHostStops(HostContext host, CancellationToken token)
+    {
+        if (host.Stopped.Count == 0)
+            return true;
+
         try
         {
-            // A service may stop before its command reports a shutdown error.
-            if (await ReadService(host, service).ConfigureAwait(false) == ServiceState.Stopped)
-                host.Stopped.Add(service.Name);
+            await using var session = await transport.OpenSessionAsync(host.ControlSession.Target, token).ConfigureAwait(false);
+            if (session.Target.Elevate && !await session.CheckElevationAsync(token).ConfigureAwait(false))
+                return false;
+            foreach (var service in host.Stopped.Values.ToArray())
+            {
+                try
+                {
+                    // Starting an already running service is safe. On systemd this also reconciles a queued stop job.
+                    var start = await session.ExecuteAsync(TargetCommands.ChangeService(service, ServiceAction.Start), token)
+                        .ConfigureAwait(false);
+                    if (start.ExitCode != 0)
+                        continue;
+                    var status = await session.ExecuteAsync(TargetCommands.ReadService(service), token).ConfigureAwait(false);
+                    if (status.ExitCode == 0 && LinuxOsCommands.ParseServiceState(status.StandardOutput) == ServiceState.Running)
+                        host.Stopped.Remove(service.Name);
+                }
+                catch (Exception) when (!token.IsCancellationRequested)
+                {
+                    // Continue with the remaining services while the cleanup token is usable.
+                }
+            }
+            return host.Stopped.Count == 0;
         }
-        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception)
         {
-            // Keep the original action error when the target cannot report its state.
+            return false;
         }
     }
 
@@ -446,8 +526,6 @@ internal sealed partial class PipelineRun
     private static bool SameFile(ReadOnlyMemory<byte>? current, ReadOnlyMemory<byte> desired) =>
         current is { } value && value.Length == desired.Length &&
         SHA256.HashData(value.Span).AsSpan().SequenceEqual(SHA256.HashData(desired.Span));
-
-    private static string StagePath(string path) => $"{path}.gantry-{Guid.NewGuid():N}";
 
     private static ValueRef? OutputOf(IrNode node) => node switch
     {
