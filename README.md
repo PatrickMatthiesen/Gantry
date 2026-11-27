@@ -4,6 +4,8 @@
 
 Gantry is a controller-only configuration and automation engine for Linux and Windows. Pipelines use a C# builder. The SSH transport uses persistent shells and Windows SFTP without installing Gantry on targets.
 
+See [Gantry concepts](docs/concepts.md) for terminology and the planned v0.2 configuration and CLI behavior.
+
 ## Quick start
 
 Use the .NET 11 SDK.

@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 
@@ -21,11 +23,44 @@ public interface IGantryEngine
         CancellationToken cancellationToken = default);
 }
 
-public sealed record EngineRequest(Pipeline Pipeline, EnvironmentConfig Environment);
+public sealed record EngineRequest(Pipeline Pipeline, EnvironmentConfig Environment)
+{
+    /// <summary>Restricts targets by a case-insensitive glob on target ID or address.</summary>
+    public string? TargetFilter { get; init; }
+}
 
 public sealed record CheckResult(IReadOnlyList<Diagnostic> Diagnostics)
 {
+    public IReadOnlyList<ResolvedValueInfo> Provenance { get; init; } = [];
     public bool Succeeded => Diagnostics.All(diagnostic => diagnostic.Severity != DiagnosticSeverity.Error);
+}
+
+/// <summary>Contains sanitized display text only. Use FromValue to convert a raw configuration value.</summary>
+public sealed record ResolvedValueInfo(string Key, string Scope, string DisplayValue, ConfigOrigin Origin)
+{
+    private const string Redacted = "[redacted]";
+    private static readonly JsonSerializerOptions DisplayOptions = new()
+    {
+        Converters = { new SecretDisplayConverter() }
+    };
+
+    /// <summary>Formats a manifest value and redacts secret references, including references in collections.</summary>
+    public static ResolvedValueInfo FromValue(string key, string scope, object? value, ConfigOrigin origin) =>
+        new(key, scope, value switch
+        {
+            string text => text,
+            SecretRef => Redacted,
+            _ => JsonSerializer.Serialize(value, DisplayOptions)
+        }, origin);
+
+    private sealed class SecretDisplayConverter : JsonConverter<SecretRef>
+    {
+        public override SecretRef Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+
+        public override void Write(Utf8JsonWriter writer, SecretRef value, JsonSerializerOptions options) =>
+            writer.WriteStringValue(Redacted);
+    }
 }
 
 public sealed record PlanResult(IReadOnlyList<PlannedStep> Steps, IReadOnlyList<Diagnostic> Diagnostics)

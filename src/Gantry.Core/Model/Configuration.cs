@@ -1,4 +1,21 @@
+using System.Collections.Immutable;
+
 namespace Gantry.Core.Model;
+
+public enum ConfigLayer
+{
+    SolutionDefaults,
+    Environment,
+    Project,
+    Target,
+    Cli
+}
+
+/// <summary>Identifies the source of a winning value. File line numbers are one-based.</summary>
+public sealed record ConfigOrigin(ConfigLayer Layer, string? FilePath, int? Line);
+
+/// <summary>A schema for all targets when Group is null or empty, or for members of the named group.</summary>
+public sealed record TargetSchemaRule(string? Group, InputSchema Schema);
 
 public enum TargetOs
 {
@@ -14,6 +31,8 @@ public sealed record TargetHost(string Id, string Address, TargetOs Os)
     public bool Elevate { get; init; }
     public IReadOnlyDictionary<string, object?> Variables { get; init; } =
         new Dictionary<string, object?>();
+    public IReadOnlyDictionary<string, ConfigOrigin> VariableOrigins { get; init; } =
+        ImmutableDictionary<string, ConfigOrigin>.Empty;
 }
 
 public sealed record SecretRef
@@ -41,10 +60,14 @@ public sealed record SecretProviderConfig(string Id, string Kind)
 
 public sealed record EnvironmentConfig(string Name)
 {
+    public bool Protected { get; init; }
+    public string? SourceFile { get; init; }
     public IReadOnlyList<TargetHost> Targets { get; init; } = [];
     public IReadOnlyList<SecretProviderConfig> SecretProviders { get; init; } = [];
     public IReadOnlyDictionary<string, object?> Inputs { get; init; } =
         new Dictionary<string, object?>();
+    public IReadOnlyDictionary<string, ConfigOrigin> InputOrigins { get; init; } =
+        ImmutableDictionary<string, ConfigOrigin>.Empty;
 }
 
 /// <summary>The format-independent model for gantry.solution.toml or a YAML manifest.</summary>
@@ -52,6 +75,11 @@ public sealed record SolutionManifest(string Name)
 {
     public const string DefaultFileName = "gantry.solution.toml";
 
+    public string? DefaultEnvironment { get; init; }
+    public IReadOnlyDictionary<string, object?> Defaults { get; init; } =
+        ImmutableDictionary<string, object?>.Empty;
+    public InputSchema? EnvironmentSchema { get; init; }
+    public IReadOnlyList<TargetSchemaRule> TargetSchemas { get; init; } = [];
     public IReadOnlyList<EnvironmentConfig> Environments { get; init; } = [];
     public IReadOnlyList<string> PipelineProjects { get; init; } = [];
 }

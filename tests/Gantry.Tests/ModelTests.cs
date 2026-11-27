@@ -1,3 +1,5 @@
+using System.Text.Json;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
@@ -112,5 +114,103 @@ public sealed class ModelTests
             unknown => Assert.Equal("INPUT_UNKNOWN", unknown.Code));
         Assert.Throws<ArgumentException>(() => new InputSchema([.. schema.Fields, .. schema.Fields]));
         Assert.Throws<ArgumentException>(() => new SecretRef("vault", ""));
+    }
+
+    [Theory]
+    [InlineData(InputFormat.IpAddress, "192.0.2.10", "example.com")]
+    [InlineData(InputFormat.IpAddress, "2001:db8::10", "192.0.2.256")]
+    [InlineData(InputFormat.Ipv4, "192.0.2.10", "2001:db8::10")]
+    [InlineData(InputFormat.Ipv4, "127.0.0.1", "127.1")]
+    [InlineData(InputFormat.Ipv6, "2001:db8::10", "192.0.2.10")]
+    [InlineData(InputFormat.Ipv6, "::ffff:192.0.2.10", "[2001:db8::10]:22")]
+    [InlineData(InputFormat.Fqdn, "Panel01.home.arpa.", "panel01")]
+    [InlineData(InputFormat.Fqdn, "db-01.home.arpa", "-db.home.arpa")]
+    [InlineData(InputFormat.Fqdn, "db.home.arpa", "192.0.2.10")]
+    [InlineData(InputFormat.Uri, "https://example.com/status", "/status")]
+    [InlineData(InputFormat.Uri, "urn:example:test", "https://example.com/invalid path")]
+    public void SchemaValidatesStringFormatsWithSourceLocations(InputFormat format, string valid, string invalid)
+    {
+        var schema = new InputSchema([new("value", InputFieldType.String, Format: format)]);
+        Assert.True(schema.Validate(new Dictionary<string, object?> { ["value"] = valid }).IsValid);
+
+        var result = schema.Validate(new Dictionary<string, object?> { ["value"] = invalid },
+            "env.yaml", new Dictionary<string, int> { ["value"] = 12 });
+
+        Assert.False(result.IsValid);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("INPUT_FORMAT", diagnostic.Code);
+        Assert.Equal("env.yaml", diagnostic.FilePath);
+        Assert.Equal(12, diagnostic.Line);
+        Assert.NotNull(diagnostic.Suggestion);
+    }
+
+    [Fact]
+    public void OpenSchemaAllowsUnknownKeysAndStillEnforcesRequiredFieldsAndPatterns()
+    {
+        var schema = new InputSchema([
+            new("fqdn", InputFieldType.String, Required: true, Format: InputFormat.Fqdn, Pattern: @"\A[^.]+\.home\.arpa\z")
+        ], allowUnknownKeys: true);
+        var values = new Dictionary<string, object?> { ["fqdn"] = "panel.home.arpa", ["pipelineKey"] = true };
+
+        Assert.True(schema.AllowUnknownKeys);
+        Assert.True(schema.Validate(values).IsValid);
+        values["fqdn"] = "panel.example.com";
+        var pattern = Assert.Single(schema.Validate(values, "config.yaml",
+            new Dictionary<string, int> { ["fqdn"] = 4 }).Diagnostics);
+        Assert.Equal("INPUT_FORMAT", pattern.Code);
+        Assert.Equal("config.yaml", pattern.FilePath);
+        Assert.Equal(4, pattern.Line);
+        Assert.NotNull(pattern.Suggestion);
+        values.Remove("fqdn");
+        Assert.Equal("INPUT_REQUIRED", Assert.Single(schema.Validate(values).Diagnostics).Code);
+    }
+
+    [Fact]
+    public void SchemaRejectsInvalidPatternDefinitionsAndReportsMatchTimeout()
+    {
+        Assert.Throws<ArgumentException>(() => new InputSchema([new("value", InputFieldType.String, Pattern: "[")]));
+        Assert.Throws<ArgumentException>(() => new InputSchema([new("value", InputFieldType.Int, Format: InputFormat.Ipv4)]));
+        var schema = new InputSchema([new("value", InputFieldType.String, Pattern: "^(a+)+$")]);
+
+        var diagnostic = Assert.Single(schema.Validate(new Dictionary<string, object?>
+        {
+            ["value"] = new string('a', 4096) + "!"
+        }).Diagnostics);
+
+        Assert.Equal("INPUT_FORMAT", diagnostic.Code);
+        Assert.Contains("timed out", diagnostic.Message);
+    }
+
+    [Theory]
+    [InlineData("wings01", "wings01.home.arpa", "wings*", true)]
+    [InlineData("wings", "wings.home.arpa", "wings*", true)]
+    [InlineData("wings01", "wings01.home.arpa", "*.HOME.ARPA", true)]
+    [InlineData("panel01", "panel01.home.arpa", "panel0?", true)]
+    [InlineData("panel001", "panel001.home.arpa", "panel0?", false)]
+    [InlineData("panel01", "panel01.home.arpa", "PANEL01", true)]
+    [InlineData("panel01", "panel01.home.arpa", "panel", false)]
+    [InlineData("panel01", "panel01.home.arpa", "panel[0-9]*", false)]
+    [InlineData("wings0102", "wings0102.home.arpa", "*01*?2", true)]
+    public void TargetGlobMatchesWholeIdOrAddress(string id, string address, string pattern, bool expected)
+    {
+        Assert.Equal(expected, TargetGlobMatcher.Matches(new TargetHost(id, address, TargetOs.Linux), pattern));
+    }
+
+    [Fact]
+    public void ProvenanceRedactsSecretReferencesBeforeRenderingOrSerialization()
+    {
+        var origin = new ConfigOrigin(ConfigLayer.Environment, "env.yaml", 8);
+        var secret = new SecretRef("private-provider", "private-key", "private-version");
+        var direct = ResolvedValueInfo.FromValue("token", "input", secret, origin);
+        var nested = ResolvedValueInfo.FromValue("settings", "target:panel01",
+            new Dictionary<string, object?> { ["tokens"] = new[] { secret }, ["enabled"] = true }, origin);
+        var json = JsonSerializer.Serialize(new CheckResult([]) { Provenance = [direct, nested] });
+
+        Assert.Equal("[redacted]", direct.DisplayValue);
+        Assert.Equal(origin, direct.Origin);
+        Assert.Equal("""{"tokens":["[redacted]"],"enabled":true}""", nested.DisplayValue);
+        Assert.DoesNotContain("private-provider", json);
+        Assert.DoesNotContain("private-key", json);
+        Assert.DoesNotContain("private-version", json);
     }
 }
