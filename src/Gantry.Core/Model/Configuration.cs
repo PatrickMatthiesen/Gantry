@@ -29,6 +29,9 @@ public sealed record TargetHost(string Id, string Address, TargetOs Os)
     public string? User { get; init; }
     public int Port { get; init; } = 22;
     public bool Elevate { get; init; }
+    public string? Proxy { get; init; }
+    public SshProxyConfig? ResolvedProxy { get; init; }
+    public ConfigOrigin? ProxyOrigin { get; init; }
     public IReadOnlyDictionary<string, object?> Variables { get; init; } =
         new Dictionary<string, object?>();
     public IReadOnlyDictionary<string, ConfigOrigin> VariableOrigins { get; init; } =
@@ -70,6 +73,9 @@ public sealed record EnvironmentConfig(string Name)
     public string? SourceFile { get; init; }
     public IReadOnlyList<TargetHost> Targets { get; init; } = [];
     public IReadOnlyList<SecretProviderConfig> SecretProviders { get; init; } = [];
+    public IReadOnlyDictionary<string, SshProxyConfig> SshProxies { get; init; } =
+        ImmutableDictionary<string, SshProxyConfig>.Empty;
+    public string? DefaultProxy { get; init; }
     public IReadOnlyDictionary<string, object?> Inputs { get; init; } =
         new Dictionary<string, object?>();
     public IReadOnlyDictionary<string, ConfigOrigin> InputOrigins { get; init; } =
@@ -82,6 +88,9 @@ public sealed record SolutionManifest(string Name)
     public const string DefaultFileName = "gantry.solution.yaml";
 
     public string? DefaultEnvironment { get; init; }
+    public IReadOnlyDictionary<string, SshProxyConfig> SshProxies { get; init; } =
+        ImmutableDictionary<string, SshProxyConfig>.Empty;
+    public string? DefaultProxy { get; init; }
     public IReadOnlyDictionary<string, object?> Defaults { get; init; } =
         ImmutableDictionary<string, object?>.Empty;
     public InputSchema? EnvironmentSchema { get; init; }

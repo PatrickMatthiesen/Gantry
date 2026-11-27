@@ -48,6 +48,23 @@ environments/
 
 Use `gantry check --pipeline metrics-service --explain` to see the winning value for each key, its scope, the layer that supplied it, and the source file and line if available. For example, the `fqdn` key in `target:panel01` can come from the target layer at `environments/home/metrics/panel01.yaml:3`. The terminal and `--json` output redact secret references.
 
+## SSH proxies and PAM jump hosts
+
+The v0.3 configuration model defines named SSH proxies in `sshProxies`. Proxy definitions and defaults follow the four file layers.
+
+| Layer | Proxy settings |
+| --- | --- |
+| Solution | Define shared `sshProxies` and an optional `defaultProxy` in `gantry.solution.yaml`. |
+| Environment | Add proxy IDs or replace inherited definitions by ID in `env.yaml`. Set `defaultProxy` to override the solution default. |
+| Project | Add or replace proxy definitions in the project's `config.yaml`. Set `defaultProxy` for that project's targets. |
+| Target | Set `proxy` to select an inherited proxy by ID. Omit `proxy` to use the effective default, or set `proxy: none` to connect directly even when a default exists. |
+
+Gantry connects directly when a target has neither a proxy selection nor a default. A target can set `proxy` in its inventory entry or in the project's target file.
+
+- `kind: pamProxy` connects to a privileged access management gateway with a username that identifies the vault account and the target. Set `preset` to `cyberArkPsmp`, `beyondTrust`, `wallix`, or `safeguard`, or use `custom` with a `usernameTemplate`. A custom template can use `{vaultUser}`, `{targetUser}`, `{targetAddress}`, `{targetPort}`, `{domain}`, and `{service}`. If you omit `vaultUser`, Gantry uses `GANTRY_PAM_USER` or the local operating system user.
+- `kind: proxyJump` uses a standard SSH bastion to forward the connection to the target. Set `user` for the bastion login. The target keeps its own SSH login.
+- Set `fileTransfer: shell` when the gateway requires a single session for commands and file transfers. Gantry transfers files through the SSH shell session without opening a separate SFTP session.
+
 ## Three schema levels
 
 Gantry validates built-in fields, including a target's `id`, `address`, `os`, and `port`. User-defined schemas validate values after Gantry resolves the configuration layers.
