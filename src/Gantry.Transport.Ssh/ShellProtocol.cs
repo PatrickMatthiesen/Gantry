@@ -5,6 +5,8 @@ namespace Gantry.Transport.Ssh;
 
 internal static class ShellProtocol
 {
+    internal const int PowerShellPayloadChunkSize = 12 * 1024;
+
     internal const string WindowsInitialization =
         "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); " +
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
@@ -29,7 +31,7 @@ internal static class ShellProtocol
 
         return shell == ShellKind.Sh
             ? BuildSh(command.Script, environment, workingDirectory, nonce, input)
-            : BuildPowerShell(command.Script, environment, workingDirectory, nonce);
+            : BuildPowerShell(command.Script, environment, workingDirectory, nonce, input);
     }
 
     internal static string PayloadDelimiter(string nonce) => "__gantry_payload_" + nonce;
@@ -93,7 +95,8 @@ internal static class ShellProtocol
             """;
     }
 
-    private static string BuildPowerShell(string script, KeyValuePair<string, string>[] environment, string? directory, string nonce)
+    private static string BuildPowerShell(string script, KeyValuePair<string, string>[] environment, string? directory,
+        string nonce, bool input)
     {
         var setup = new StringBuilder();
         var cleanup = new StringBuilder();
@@ -119,6 +122,8 @@ internal static class ShellProtocol
         }
 
         var expression = PowerShellString(script);
+        if (input)
+            setup.Append($"$__gantryPayloadReady = ([char]30 + '{nonce}:input' + [char]31); ");
         return $"[Console]::Write(([char]30 + '{nonce}:out' + [char]31)); " +
             "$__gantryStatus = $null; $__gantryCwd = $null; $__gantryErr = $null; " +
             "$__gantryOldError = [Console]::Error; $__gantryDirectError = [IO.StringWriter]::new(); " +

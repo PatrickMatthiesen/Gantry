@@ -75,21 +75,40 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             using var interrupt = token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
             try
             {
-                if (input is { } bytes)
+                if (Shell == ShellKind.Sh && input is { } shPayload)
                 {
                     var delimiter = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal) + 1;
                     await WriteAsync(script[..delimiter], token).ConfigureAwait(false);
-                    await WriteEncodedAsync(bytes, token).ConfigureAwait(false);
+                    await WriteEncodedAsync(shPayload, chunkSize: 57, lineBreaks: true, token).ConfigureAwait(false);
                     await WriteAsync(script[delimiter..], token).ConfigureAwait(false);
                 }
                 else
                     await WriteAsync(script, token).ConfigureAwait(false);
+
                 await ReadUntilAsync($"\u001e{nonce}:out\u001f", capture: false, token).ConfigureAwait(false);
-                var stdout = await ReadUntilAsync($"\u001e{nonce}:err\u001f", capture: output is null, token, output).ConfigureAwait(false);
+                var errorFrameRead = false;
+                if (Shell == ShellKind.Pwsh && input is { } psPayload)
+                {
+                    // Wait until the file is open before sending payload bytes to PowerShell's stdin.
+                    await ReadUntilAsync($"\u001e{nonce}:", capture: false, token).ConfigureAwait(false);
+                    var marker = await ReadUntilAsync("\u001f", capture: true, token).ConfigureAwait(false);
+                    if (marker == "input")
+                        await WriteEncodedAsync(psPayload, ShellProtocol.PowerShellPayloadChunkSize, lineBreaks: false, token)
+                            .ConfigureAwait(false);
+                    else if (marker == "err")
+                        errorFrameRead = true;
+                    else
+                        throw new InvalidDataException("The SSH shell returned an invalid payload frame.");
+                }
+
+                var stdout = errorFrameRead ? "" :
+                    await ReadUntilAsync($"\u001e{nonce}:err\u001f", capture: output is null, token, output).ConfigureAwait(false);
                 var stderr = await ReadUntilAsync($"\u001e{nonce}:exit:", capture: true, token).ConfigureAwait(false);
                 var status = await ReadUntilAsync("\u001f", capture: true, token).ConfigureAwait(false);
                 if (!int.TryParse(status, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exitCode))
                     throw new InvalidDataException("The SSH shell returned an invalid exit status.");
+                if (errorFrameRead && exitCode == 0)
+                    throw new InvalidDataException("The SSH shell completed the command without reading its payload.");
 
                 token.ThrowIfCancellationRequested();
                 return new CommandResult(exitCode, stdout, stderr);
@@ -137,19 +156,23 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         }
     }
 
-    private async ValueTask WriteEncodedAsync(ReadOnlyMemory<byte> bytes, CancellationToken token)
+    private async ValueTask WriteEncodedAsync(ReadOnlyMemory<byte> bytes, int chunkSize, bool lineBreaks,
+        CancellationToken token)
     {
-        var encoded = new byte[77];
+        var encoded = new byte[Base64.GetMaxEncodedToUtf8Length(chunkSize) + (lineBreaks ? 1 : 0)];
         try
         {
             for (var offset = 0; offset < bytes.Length;)
             {
-                var count = Math.Min(57, bytes.Length - offset);
+                var count = Math.Min(chunkSize, bytes.Length - offset);
                 Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded, out _, out var written);
-                encoded[written] = (byte)'\n';
-                await _stream.WriteAsync(encoded.AsMemory(0, written + 1), token).ConfigureAwait(false);
+                if (lineBreaks)
+                    encoded[written++] = (byte)'\n';
+                await _stream.WriteAsync(encoded.AsMemory(0, written), token).ConfigureAwait(false);
                 offset += count;
             }
+
+            await _stream.FlushAsync(token).ConfigureAwait(false);
         }
         finally
         {

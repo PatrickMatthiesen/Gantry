@@ -6,7 +6,8 @@ namespace Gantry.Engine;
 public sealed partial class SolutionLoader
 {
     private static IReadOnlyDictionary<string, EnvironmentConfig> LoadProjects(
-        string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source)
+        string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
+        ProxySettings environmentProxies)
     {
         var projects = new Dictionary<string, EnvironmentConfig>(StringComparer.Ordinal);
         foreach (var folder in Directory.GetDirectories(directory).Order(StringComparer.Ordinal))
@@ -31,13 +32,15 @@ public sealed partial class SolutionLoader
 
             var inputs = new ConfigValues();
             inputs.Merge(environment.Inputs, environment.InputOrigins);
+            var proxies = new ProxySettings(environmentProxies);
             var targetOrigins = new Dictionary<string, ConfigOrigin>(source.Targets, StringComparer.Ordinal);
             if (hasConfig)
             {
                 Read(config, (file, root) =>
                 {
-                    Keys(root, file, "inputs", "targets");
+                    Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy");
                     inputs.Merge(root, "inputs", file, ConfigLayer.Project);
+                    proxies.Merge(root, file, ConfigLayer.Project);
                     var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
                     UniqueIds(entries, file, "target");
                     foreach (var entry in entries)
@@ -58,9 +61,11 @@ public sealed partial class SolutionLoader
             {
                 Inputs = inputs.Values,
                 InputOrigins = inputs.Origins,
-                Targets = targets.Values.ToArray()
+                Targets = proxies.Resolve(targets.Values),
+                SshProxies = proxies.Definitions,
+                DefaultProxy = proxies.DefaultProxy
             };
-            EnvironmentSources.Add(project, source with { Targets = targetOrigins });
+            EnvironmentSources.Add(project, source with { Targets = targetOrigins, Proxies = proxies.Sources });
             projects.Add(Path.GetFileName(folder), project);
 
             void LoadHost(string path)
@@ -141,7 +146,7 @@ public sealed partial class SolutionLoader
     private static void MergeTarget(Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins,
         YamlMappingNode map, string file, ConfigLayer layer, string? fileId = null)
     {
-        string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables"];
+        string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy"];
         var bareVariables = fileId is not null && !known.Any(key => Optional(map, key) is not null);
         if (!bareVariables)
             Keys(map, file, known);
@@ -176,16 +181,104 @@ public sealed partial class SolutionLoader
             variables.Merge(map, "variables", file, layer, recognizeSecrets: false);
 
         var groups = Optional(map, "groups") is { } groupNode ? Strings(groupNode, file) : [];
+        var proxy = OptionalString(map, "proxy", file);
         targets[id] = new TargetHost(id, address, os)
         {
             User = OptionalString(map, "user", file) ?? previous?.User,
             Port = port,
             Elevate = Boolean(map, "elevate", file, previous?.Elevate ?? false),
             Groups = previous is null ? groups : previous.Groups.Union(groups, StringComparer.Ordinal).ToArray(),
+            Proxy = proxy ?? previous?.Proxy,
+            ProxyOrigin = proxy is null ? previous?.ProxyOrigin : FieldOrigin(map, "proxy", file, layer),
             Variables = variables.Values,
             VariableOrigins = variables.Origins
         };
         targetOrigins.TryAdd(id, new ConfigOrigin(layer, file, Line(map.Start)));
+    }
+
+    internal static string? SelectedProxyId(TargetHost target, string? defaultProxy) =>
+        string.Equals(target.Proxy, "none", StringComparison.OrdinalIgnoreCase) ? null : target.Proxy ?? defaultProxy;
+
+    private static ConfigOrigin FieldOrigin(YamlMappingNode map, string key, string file, ConfigLayer layer) =>
+        new(layer, file, Line(map.Children.Keys.OfType<YamlScalarNode>().First(node => node.Value == key).Start));
+
+    private sealed class ProxySettings(ProxySettings? inherited = null)
+    {
+        public Dictionary<string, SshProxyConfig> Definitions { get; } =
+            inherited is null ? new(StringComparer.Ordinal) : new(inherited.Definitions, StringComparer.Ordinal);
+        public Dictionary<string, ProxySource> Sources { get; } =
+            inherited is null ? new(StringComparer.Ordinal) : new(inherited.Sources, StringComparer.Ordinal);
+        public string? DefaultProxy { get; private set; } = inherited?.DefaultProxy;
+        private ConfigOrigin? DefaultOrigin { get; set; } = inherited?.DefaultOrigin;
+
+        public void Merge(YamlMappingNode root, string file, ConfigLayer layer)
+        {
+            if (Optional(root, "sshProxies") is { } proxiesNode)
+            {
+                foreach (var (key, node) in Map(proxiesNode, file).Children)
+                {
+                    var id = NonEmpty(key, file);
+                    var map = Map(node, file);
+                    Definitions[id] = ParseProxy(id, map, file);
+                    Sources[id] = new ProxySource(new ConfigOrigin(layer, file, Line(key.Start)), Lines(map, file));
+                }
+            }
+
+            if (OptionalString(root, "defaultProxy", file) is { } proxy)
+            {
+                DefaultProxy = proxy;
+                DefaultOrigin = FieldOrigin(root, "defaultProxy", file, layer);
+            }
+        }
+
+        public TargetHost[] Resolve(IEnumerable<TargetHost> targets) => targets.Select(target => target with
+        {
+            ResolvedProxy = SelectedProxyId(target, DefaultProxy) is { } id ? Definitions.GetValueOrDefault(id) : null,
+            ProxyOrigin = target.Proxy is null ? DefaultOrigin : target.ProxyOrigin
+        }).ToArray();
+    }
+
+    private static SshProxyConfig ParseProxy(string id, YamlMappingNode map, string file)
+    {
+        Keys(map, file, "kind", "preset", "host", "port", "hostKeySha256", "vaultUser", "user", "domain",
+            "service", "identityKey", "usernameTemplate", "fileTransfer", "connectTimeoutSeconds");
+        return new SshProxyConfig(id, ParseEnum<SshProxyKind>(Required(map, "kind", file), file), Text("host") ?? "")
+        {
+            Port = Integer("port", 22),
+            HostKeySha256 = OptionalString(map, "hostKeySha256", file),
+            Preset = Optional(map, "preset") is { } preset
+                ? ParseEnum<PamProxyPreset>(preset, file) : PamProxyPreset.Custom,
+            VaultUser = OptionalString(map, "vaultUser", file),
+            User = OptionalString(map, "user", file),
+            Domain = OptionalString(map, "domain", file),
+            Service = OptionalString(map, "service", file),
+            IdentityKey = OptionalString(map, "identityKey", file),
+            UsernameTemplate = Text("usernameTemplate"),
+            FileTransfer = Optional(map, "fileTransfer") is { } transfer
+                ? ParseEnum<FileTransferMode>(transfer, file) : FileTransferMode.Auto,
+            ConnectTimeoutSeconds = Integer("connectTimeoutSeconds", 30)
+        };
+
+        string? Text(string key)
+        {
+            if (Optional(map, key) is not { } node)
+                return null;
+            return Value(node, file) switch
+            {
+                null => null,
+                string value => value,
+                _ => throw Invalid(file, Line(node.Start), $"'{key}' must be a string.")
+            };
+        }
+
+        int Integer(string key, int fallback)
+        {
+            if (Optional(map, key) is not { } node)
+                return fallback;
+            return Value(node, file) is long value and >= int.MinValue and <= int.MaxValue
+                ? (int)value
+                : throw Invalid(file, Line(node.Start), $"'{key}' must be an integer.");
+        }
     }
 
     private static TargetOs ParseOs(YamlNode node, string file) => Scalar(node, file).ToLowerInvariant() switch

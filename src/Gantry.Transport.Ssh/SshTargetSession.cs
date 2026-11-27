@@ -15,13 +15,16 @@ public sealed partial class SshTargetSession : ITargetSession
     private readonly Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> _openShell;
     private readonly SftpClient? _sftp;
     private readonly SshClient? _ownedSsh;
+    private readonly SshClient? _bastion;
+    private readonly ForwardedPortLocal? _forward;
     private readonly SemaphoreSlim _lifetime = new(1);
     private readonly Dictionary<string, SshTargetSession> _children = new(StringComparer.Ordinal);
     private int _disposed;
 
     internal SshTargetSession(TargetHost target, PersistentShellChannel shell,
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
-        SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null)
+        SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null,
+        SshClient? bastion = null, ForwardedPortLocal? forward = null)
     {
         Target = target;
         _shell = shell;
@@ -29,6 +32,8 @@ public sealed partial class SshTargetSession : ITargetSession
         _openShell = openShell;
         _sftp = sftp;
         _ownedSsh = ownedSsh;
+        _bastion = bastion;
+        _forward = forward;
     }
 
     public TargetHost Target { get; }
@@ -56,8 +61,11 @@ public sealed partial class SshTargetSession : ITargetSession
             return await _fileShell.ReadFileAsync(command, cancellationToken).ConfigureAwait(false);
         }
 
+        if (_sftp is null)
+            return await ReadWindowsShellAsync(path, cancellationToken).ConfigureAwait(false);
+
         var remotePath = SftpFilePath(path);
-        var sftp = GetSftp();
+        var sftp = _sftp;
         try
         {
             var entry = await FindEntryAsync(sftp, remotePath, cancellationToken).ConfigureAwait(false);
@@ -137,10 +145,13 @@ public sealed partial class SshTargetSession : ITargetSession
 
     public async ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         if (Target.Os == TargetOs.Linux)
             return await StatLinuxAsync(path, cancellationToken).ConfigureAwait(false);
+        if (_sftp is null)
+            return await StatWindowsShellAsync(path, cancellationToken).ConfigureAwait(false);
 
-        var sftp = GetSftp();
+        var sftp = _sftp;
         try
         {
             var remotePath = SftpPath(path);
@@ -177,14 +188,21 @@ public sealed partial class SshTargetSession : ITargetSession
 
     public async ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         if (Target.Os == TargetOs.Linux)
         {
             await RequireFileCommandAsync(new ShellCommand($"rm -f -- {LinuxPath(path)}"), cancellationToken).ConfigureAwait(false);
             return;
         }
+        if (_sftp is null)
+        {
+            await DeleteWindowsShellAsync(path, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
         try
         {
-            var entry = await FindEntryAsync(GetSftp(), SftpFilePath(path), cancellationToken).ConfigureAwait(false);
+            var entry = await FindEntryAsync(_sftp, SftpFilePath(path), cancellationToken).ConfigureAwait(false);
             if (entry?.IsDirectory == true)
                 throw new IOException("The path names a directory.");
             if (entry is not null)
@@ -286,16 +304,7 @@ public sealed partial class SshTargetSession : ITargetSession
             {
                 _children.Clear();
                 if (_ownedSsh is not null)
-                {
-                    try
-                    {
-                        _sftp?.Dispose();
-                    }
-                    finally
-                    {
-                        _ownedSsh.Dispose();
-                    }
-                }
+                    DisposeConnections(_sftp, _ownedSsh, _bastion, _forward);
             }
         }
         finally
@@ -304,13 +313,30 @@ public sealed partial class SshTargetSession : ITargetSession
         }
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-    private SftpClient GetSftp()
+    internal static void DisposeConnections(SftpClient? sftp, SshClient? ssh, SshClient? bastion,
+        ForwardedPortLocal? forward)
     {
-        ThrowIfDisposed();
-        return _sftp ?? throw new InvalidOperationException("The target has no SFTP connection.");
+        try
+        {
+            try { sftp?.Dispose(); }
+            finally { ssh?.Dispose(); }
+        }
+        finally
+        {
+            try
+            {
+                if (forward?.IsStarted == true)
+                    forward.Stop();
+            }
+            finally
+            {
+                try { bastion?.Dispose(); }
+                finally { forward?.Dispose(); }
+            }
+        }
     }
+
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     private string SftpFilePath(string path)
     {

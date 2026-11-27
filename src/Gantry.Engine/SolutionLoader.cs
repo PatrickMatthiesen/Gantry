@@ -20,9 +20,11 @@ public sealed partial class SolutionLoader
         return Read(path, (file, root) =>
         {
             Keys(root, file, "name", "environments", "pipelineProjects", "projects", "defaultEnvironment",
-                "defaults", "environmentSchema", "targetSchemas");
+                "defaults", "environmentSchema", "targetSchemas", "sshProxies", "defaultProxy");
             var defaults = new ConfigValues();
             defaults.Merge(root, "defaults", file, ConfigLayer.SolutionDefaults);
+            var proxies = new ProxySettings();
+            proxies.Merge(root, file, ConfigLayer.SolutionDefaults);
             var environmentSchema = Optional(root, "environmentSchema") is { } schema
                 ? Schema(Map(schema, file), file) : null;
             var targetSchemas = Entries(root, "targetSchemas", file).Select(node =>
@@ -56,8 +58,8 @@ public sealed partial class SolutionLoader
                     throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
                 }
             }).ToArray();
-            var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas))
-                .ToArray();
+            var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas,
+                proxies)).ToArray();
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var environment in loaded)
             {
@@ -68,6 +70,8 @@ public sealed partial class SolutionLoader
             var solution = new SolutionManifest(RequiredString(root, "name", file))
             {
                 DefaultEnvironment = OptionalString(root, "defaultEnvironment", file),
+                SshProxies = proxies.Definitions,
+                DefaultProxy = proxies.DefaultProxy,
                 Defaults = defaults.Values,
                 EnvironmentSchema = environmentSchema,
                 TargetSchemas = targetSchemas,
@@ -82,10 +86,10 @@ public sealed partial class SolutionLoader
     public IReadOnlyList<ProjectEntry> ProjectEntries(SolutionManifest solution) =>
         Projects.TryGetValue(solution, out var entries) ? entries : [];
 
-    public EnvironmentConfig LoadEnvironment(string path) => LoadEnvironment(path, new ConfigValues(), null, []);
+    public EnvironmentConfig LoadEnvironment(string path) => LoadEnvironment(path, new ConfigValues(), null, [], new());
 
     private static EnvironmentConfig LoadEnvironment(string path, ConfigValues defaults,
-        InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas)
+        InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas, ProxySettings solutionProxies)
     {
         var folder = Directory.Exists(path);
         var environmentFile = Path.GetFullPath(folder ? Path.Combine(path, "env.yaml") : path);
@@ -94,10 +98,12 @@ public sealed partial class SolutionLoader
         EnsureInsideEnvironment(environmentFile, realRoot);
         return Read(environmentFile, (file, root) =>
         {
-            Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected");
+            Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected", "sshProxies", "defaultProxy");
             var inputs = new ConfigValues();
             inputs.Merge(defaults);
             inputs.Merge(root, "inputs", file, ConfigLayer.Environment);
+            var proxies = new ProxySettings(solutionProxies);
+            proxies.Merge(root, file, ConfigLayer.Environment);
 
             var targetEntries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
             var providers = Entries(root, "secretProviders", file).Select(node => Map(node, file)).ToArray();
@@ -115,7 +121,9 @@ public sealed partial class SolutionLoader
                 SourceFile = file,
                 EnvironmentSchema = environmentSchema,
                 TargetSchemas = targetSchemas,
-                Targets = targets.Values.ToArray(),
+                Targets = proxies.Resolve(targets.Values),
+                SshProxies = proxies.Definitions,
+                DefaultProxy = proxies.DefaultProxy,
                 SecretProviders = providers.Select(node => Provider(node, file)).ToArray(),
                 Inputs = inputs.Values,
                 InputOrigins = inputs.Origins
@@ -128,9 +136,9 @@ public sealed partial class SolutionLoader
                             ? Map(settingsNode, file) : new YamlMappingNode();
                         return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start),
                             Lines(settings, file));
-                    }, StringComparer.Ordinal), targetOrigins);
+                    }, StringComparer.Ordinal), targetOrigins, proxies.Sources);
             if (folder || Path.GetFileName(file) == "env.yaml")
-                environment = environment with { ProjectConfigs = LoadProjects(directory, realRoot, environment, source) };
+                environment = environment with { ProjectConfigs = LoadProjects(directory, realRoot, environment, source, proxies) };
             EnvironmentSources.Add(environment, source);
             return environment;
         });
@@ -298,8 +306,11 @@ public sealed record ProjectEntry(string Declared, string FullPath, string Manif
 
 internal sealed record ProviderSource(int? Line, int? KindLine, IReadOnlyDictionary<string, int> SettingLines);
 
+internal sealed record ProxySource(ConfigOrigin Origin, IReadOnlyDictionary<string, int> FieldLines);
+
 internal sealed record EnvironmentSource(string File, int? RootLine, int? InputsLine,
-    IReadOnlyDictionary<string, ProviderSource> Providers, IReadOnlyDictionary<string, ConfigOrigin> Targets);
+    IReadOnlyDictionary<string, ProviderSource> Providers, IReadOnlyDictionary<string, ConfigOrigin> Targets,
+    IReadOnlyDictionary<string, ProxySource> Proxies);
 
 internal static class EnvironmentSources
 {

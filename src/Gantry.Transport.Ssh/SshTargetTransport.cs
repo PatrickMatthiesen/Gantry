@@ -38,41 +38,105 @@ public sealed class SshTargetTransport : ITargetTransport
         if (target.Os is not (TargetOs.Linux or TargetOs.Windows))
             throw new NotSupportedException("The SSH transport supports Linux and Windows targets.");
 
-        using var identity = _connectionInfo is null ? LoadDefaultIdentity() : null;
-        var connection = _connectionInfo is null ? CreateDefaultConnection(target, identity!) :
-            _connectionInfo(target) ?? throw new InvalidOperationException("The SSH connection factory returned no connection.");
-        var ssh = new SshClient(connection);
-        var sftp = target.Os == TargetOs.Linux ? null
-            : new SftpClient(connection) { OperationTimeout = StartupTimeout };
+        var plan = BuildConnectionPlan(target);
+        var pam = target.ResolvedProxy?.Kind == SshProxyKind.PamProxy;
+        var endpoint = plan.Target;
+        SshClient? bastion = null;
+        ForwardedPortLocal? forward = null;
+        SshClient? ssh = null;
+        SftpClient? sftp = null;
         try
         {
-            ssh.HostKeyReceived += (_, key) => key.CanTrust = _trustHostKey(target, key);
-            await ssh.ConnectAsync(cancellationToken).ConfigureAwait(false);
-            if (sftp is not null)
+            if (plan.Bastion is { } jump)
             {
-                sftp.HostKeyReceived += (_, key) => key.CanTrust = _trustHostKey(target, key);
+                using var jumpIdentity = LoadIdentity(jump.IdentityKey);
+                bastion = new SshClient(CreateConnection(jump, jumpIdentity));
+                bastion.HostKeyReceived += (_, key) => key.CanTrust = MatchesPin(jump.HostKeySha256, key);
+                await bastion.ConnectAsync(cancellationToken).ConfigureAwait(false);
+
+                forward = new ForwardedPortLocal("127.0.0.1", 0, endpoint.Host, (uint)endpoint.Port);
+                bastion.AddForwardedPort(forward);
+                forward.Start();
+                endpoint = endpoint with { Host = forward.BoundHost, Port = (int)forward.BoundPort };
+            }
+
+            using var identity = pam || _connectionInfo is null ? LoadIdentity(endpoint.IdentityKey) : null;
+            ConnectionInfo TargetConnection()
+            {
+                if (identity is not null)
+                    return CreateConnection(endpoint, identity);
+
+                var routedTarget = forward is null ? target : target with { Address = endpoint.Host, Port = endpoint.Port };
+                var connection = _connectionInfo!(routedTarget)
+                    ?? throw new InvalidOperationException("The SSH connection factory returned no connection.");
+                if (forward is not null && (connection.Host != endpoint.Host || connection.Port != endpoint.Port))
+                    throw new InvalidOperationException("The SSH connection factory must use the forwarded endpoint.");
+                return connection;
+            }
+
+            bool TrustTarget(HostKeyEventArgs key) => pam
+                ? MatchesPin(plan.Target.HostKeySha256, key)
+                : _trustHostKey(target, key);
+
+            var connection = TargetConnection();
+            var shellClient = new SshClient(connection);
+            ssh = shellClient;
+            ssh.HostKeyReceived += (_, key) => key.CanTrust = TrustTarget(key);
+            await ssh.ConnectAsync(cancellationToken).ConfigureAwait(false);
+            if (plan.FileTransfer == FileTransferMode.Sftp)
+            {
+                sftp = new SftpClient(connection) { OperationTimeout = StartupTimeout };
+                sftp.HostKeyReceived += (_, key) => key.CanTrust = TrustTarget(key);
                 await sftp.ConnectAsync(cancellationToken).ConfigureAwait(false);
             }
 
             var shell = target.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh;
             ValueTask<PersistentShellChannel> OpenShell(ShellKind kind, CancellationToken token) =>
-                StartShellAsync(ssh, target, kind, token);
+                StartShellAsync(shellClient, target, kind, token);
 
             var channel = await OpenShell(shell, cancellationToken).ConfigureAwait(false);
-            return new SshTargetSession(target, channel, OpenShell, sftp, ssh);
+            return new SshTargetSession(target, channel, OpenShell, sftp, ssh, bastion: bastion, forward: forward);
         }
         catch
         {
-            try
-            {
-                sftp?.Dispose();
-            }
-            finally
-            {
-                ssh.Dispose();
-            }
+            SshTargetSession.DisposeConnections(sftp, ssh, bastion, forward);
             throw;
         }
+    }
+
+    internal static SshConnectionPlan BuildConnectionPlan(TargetHost target)
+    {
+        var proxy = target.ResolvedProxy;
+        var user = target.User ?? Environment.UserName;
+        var endpoint = new SshEndpoint(target.Address, target.Port, user, TargetPin(target));
+        SshEndpoint? bastion = null;
+        if (proxy is not null)
+        {
+            var proxyEndpoint = new SshEndpoint(proxy.Host, proxy.Port, proxy.User ?? user, proxy.HostKeySha256,
+                proxy.ResolveIdentityKeyPath(), TimeSpan.FromSeconds(proxy.ConnectTimeoutSeconds));
+            switch (proxy.Kind)
+            {
+                case SshProxyKind.PamProxy:
+                    endpoint = proxyEndpoint with
+                    {
+                        User = PamUsernameFormatter.Format(proxy, user, target.Address, target.Port)
+                    };
+                    break;
+                case SshProxyKind.ProxyJump:
+                    bastion = proxyEndpoint;
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(target), proxy.Kind, "Unknown SSH proxy kind.");
+            }
+        }
+
+        var fileTransfer = target.Os == TargetOs.Linux ? FileTransferMode.Shell : proxy?.FileTransfer switch
+        {
+            FileTransferMode.Shell => FileTransferMode.Shell,
+            FileTransferMode.Sftp => FileTransferMode.Sftp,
+            _ => proxy?.Kind == SshProxyKind.PamProxy ? FileTransferMode.Shell : FileTransferMode.Sftp
+        };
+        return new SshConnectionPlan(endpoint, bastion, fileTransfer);
     }
 
     private async ValueTask<PersistentShellChannel> StartShellAsync(
@@ -156,15 +220,18 @@ public sealed class SshTargetTransport : ITargetTransport
         return $"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo -S -p '' -- {command}\n";
     }
 
-    private static ConnectionInfo CreateDefaultConnection(TargetHost target, PrivateKeyFile identity)
+    private static ConnectionInfo CreateConnection(SshEndpoint endpoint, PrivateKeyFile identity)
     {
-        var user = target.User ?? Environment.UserName;
-        return new ConnectionInfo(target.Address, target.Port, user, new PrivateKeyAuthenticationMethod(user, identity));
+        var connection = new ConnectionInfo(endpoint.Host, endpoint.Port, endpoint.User,
+            new PrivateKeyAuthenticationMethod(endpoint.User, identity));
+        if (endpoint.Timeout is { } timeout)
+            connection.Timeout = timeout;
+        return connection;
     }
 
-    private static PrivateKeyFile LoadDefaultIdentity()
+    private static PrivateKeyFile LoadIdentity(string? keyPath)
     {
-        var keyPath = Environment.GetEnvironmentVariable("GANTRY_SSH_PRIVATE_KEY");
+        keyPath ??= Environment.GetEnvironmentVariable("GANTRY_SSH_PRIVATE_KEY");
         if (string.IsNullOrWhiteSpace(keyPath))
         {
             var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
@@ -178,13 +245,22 @@ public sealed class SshTargetTransport : ITargetTransport
         return new PrivateKeyFile(keyPath);
     }
 
-    private static bool TrustPinnedKey(TargetHost target, HostKeyEventArgs key)
-    {
-        var pin = target.Variables.TryGetValue("sshHostKeySha256", out var value)
+    private static string? TargetPin(TargetHost target) =>
+        target.Variables.TryGetValue("sshHostKeySha256", out var value)
             ? value as string
             : Environment.GetEnvironmentVariable("GANTRY_SSH_HOST_KEY_SHA256");
+
+    private static bool TrustPinnedKey(TargetHost target, HostKeyEventArgs key) => MatchesPin(TargetPin(target), key);
+
+    private static bool MatchesPin(string? pin, HostKeyEventArgs key)
+    {
         if (pin?.StartsWith("SHA256:", StringComparison.Ordinal) == true)
             pin = pin[7..];
         return string.Equals(pin?.TrimEnd('='), key.FingerPrintSHA256, StringComparison.Ordinal);
     }
 }
+
+internal sealed record SshEndpoint(string Host, int Port, string User, string? HostKeySha256,
+    string? IdentityKey = null, TimeSpan? Timeout = null);
+
+internal sealed record SshConnectionPlan(SshEndpoint Target, SshEndpoint? Bastion, FileTransferMode FileTransfer);

@@ -14,7 +14,7 @@ public sealed partial class SshTargetSession
         cancellationToken.ThrowIfCancellationRequested();
         var remote = SftpFilePath(destination);
         if (Target.Os == TargetOs.Windows)
-            remote = SftpFilePath(WindowsAbsolutePath(remote));
+            remote = SftpFilePath(await WindowsAbsolutePathAsync(remote, cancellationToken).ConfigureAwait(false));
         else
         {
             ValidateLinuxFilePath(remote);
@@ -29,7 +29,7 @@ public sealed partial class SshTargetSession
         }
 
         var stage = $"{remote[..(remote.LastIndexOf('/') + 1)]}.gantry-{token:N}/file";
-        return Target.Os == TargetOs.Windows ? WindowsAbsolutePath(stage) : ValidateLinuxFilePath(stage);
+        return Target.Os == TargetOs.Windows ? WindowsDrivePath(stage) : ValidateLinuxFilePath(stage);
     }
 
     public async ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content,
@@ -37,9 +37,9 @@ public sealed partial class SshTargetSession
     {
         ThrowIfDisposed();
         var path = SftpFilePath(stagedPath);
-        var directory = StagingDirectory(path);
         if (Target.Os == TargetOs.Linux)
         {
+            var directory = StagingDirectory(path);
             var result = await _fileShell.WriteFileAsync(new ShellCommand($$"""
                 (
                     umask 077
@@ -57,8 +57,20 @@ public sealed partial class SshTargetSession
             return;
         }
 
-        await RequireFileCommandAsync(WindowsStageDirectoryCommand(WindowsPath(directory)), cancellationToken).ConfigureAwait(false);
-        await using var handle = await GetSftp().OpenAsync(path, FileMode.CreateNew, FileAccess.Write, cancellationToken)
+        var absolutePath = await WindowsAbsolutePathAsync(path, cancellationToken).ConfigureAwait(false);
+        path = SftpFilePath(absolutePath);
+        var stagingDirectory = ShellProtocol.QuotePowerShell(WindowsDrivePath(StagingDirectory(path)));
+        if (_sftp is null)
+        {
+            var command = WindowsStageFileCommand(stagingDirectory, content.Length);
+            var result = await _fileShell.WriteFileAsync(command, content, cancellationToken).ConfigureAwait(false);
+            if (result.ExitCode != 0)
+                throw new IOException("Could not create the staged file.");
+            return;
+        }
+
+        await RequireFileCommandAsync(WindowsStageDirectoryCommand(stagingDirectory), cancellationToken).ConfigureAwait(false);
+        await using var handle = await _sftp.OpenAsync(path, FileMode.CreateNew, FileAccess.Write, cancellationToken)
             .ConfigureAwait(false);
         await handle.WriteAsync(content, cancellationToken).ConfigureAwait(false);
         await handle.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -67,26 +79,33 @@ public sealed partial class SshTargetSession
     public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath,
         FileRevision? expected, bool preserveStagedAccess = false, CancellationToken cancellationToken = default)
     {
+        ThrowIfDisposed();
         if (expected?.Sha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)))
             throw new ArgumentException("Expected a SHA-256 digest.", nameof(expected));
         var command = Target.Os == TargetOs.Linux
             ? LinuxPublishCommand(stagedPath, destinationPath, expected)
-            : WindowsPublishCommand(WindowsPath(stagedPath), WindowsPath(destinationPath), expected, preserveStagedAccess);
+            : WindowsPublishCommand(await WindowsPathAsync(stagedPath, cancellationToken).ConfigureAwait(false),
+                await WindowsPathAsync(destinationPath, cancellationToken).ConfigureAwait(false), expected, preserveStagedAccess);
         var result = await ExecuteFileAsync(command, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode == 0 && result.StandardOutput.Trim() is "published" or "changed")
             return result.StandardOutput.Trim() == "published";
         throw new IOException("Could not publish the staged file atomically.");
     }
 
-    public ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default) =>
-        RequireFileCommandAsync(DeleteStagedFileCommand(stagedPath), cancellationToken);
+    public async ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        if (Target.Os == TargetOs.Windows)
+            stagedPath = await WindowsAbsolutePathAsync(stagedPath, cancellationToken).ConfigureAwait(false);
+        await RequireFileCommandAsync(DeleteStagedFileCommand(stagedPath), cancellationToken).ConfigureAwait(false);
+    }
 
     private ShellCommand DeleteStagedFileCommand(string stagedPath)
     {
         var remote = SftpFilePath(stagedPath);
         var directory = StagingDirectory(remote);
-        var script = Target.Os == TargetOs.Linux
-            ? $$"""
+        if (Target.Os == TargetOs.Linux)
+            return new ShellCommand($$"""
                 (
                     dir={{LinuxPath(directory)}}
                     {{TrustedLinuxParent}}
@@ -94,12 +113,18 @@ public sealed partial class SshTargetSession
                     test ! -L "$dir" || exit 45
                     if [ -d "$dir" ]; then rm -f -- "$dir/file" && rmdir -- "$dir"; fi
                 )
-                """
-            : WindowsScript($"if ([IO.Directory]::Exists({WindowsPath(directory)})) {{ " +
-                $"$item = Get-Item -LiteralPath {WindowsPath(directory)} -Force; " +
-                "if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid staging directory.' }; " +
-                $"[IO.File]::Delete({WindowsPath(remote)}); [IO.Directory]::Delete({WindowsPath(directory)}, $false) }}");
-        return new ShellCommand(script);
+                """);
+
+        var path = ShellProtocol.QuotePowerShell(WindowsDrivePath(directory));
+        var file = ShellProtocol.QuotePowerShell(WindowsDrivePath(remote));
+        return new ShellCommand(WindowsScript($$"""
+            if ([IO.Directory]::Exists({{path}})) {
+                $item = Get-Item -LiteralPath {{path}} -Force
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid staging directory.' }
+                [IO.File]::Delete({{file}})
+                [IO.Directory]::Delete({{path}}, $false)
+            }
+            """));
     }
 
     private static string StagingDirectory(string path)
@@ -160,7 +185,10 @@ public sealed partial class SshTargetSession
         )
         """);
 
-    internal static ShellCommand WindowsStageDirectoryCommand(string path) => new(WindowsScript($$"""
+    internal static ShellCommand WindowsStageDirectoryCommand(string path) =>
+        new(WindowsScript(WindowsCreateStageDirectory(path)));
+
+    private static string WindowsCreateStageDirectory(string path) => $$"""
             $directory = [IO.Path]::GetFullPath({{path}})
             $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory))
             if ($drive.DriveFormat -ne 'NTFS') { throw 'The staging directory requires NTFS.' }
@@ -175,6 +203,35 @@ public sealed partial class SshTargetSession
             $current = [Security.Principal.WindowsIdentity]::GetCurrent()
             try { [Gantry.AtomicFile]::CreatePrivateDirectory($directory, $current.User.Value) }
             finally { $current.Dispose() }
+            """;
+
+    private static ShellCommand WindowsStageFileCommand(string directory, int length) => new(WindowsScript($$"""
+            {{WindowsCreateStageDirectory(directory)}}
+            $file = [IO.File]::Open([IO.Path]::Combine($directory, 'file'), 'CreateNew', 'Write', 'None')
+            try {
+                $remaining = {{length.ToString(CultureInfo.InvariantCulture)}}
+                $encoded = [char[]]::new({{ShellProtocol.PowerShellPayloadChunkSize / 3 * 4}})
+                $writeFailure = $null
+                [Console]::Write($__gantryPayloadReady)
+                [Console]::Out.Flush()
+                while ($remaining -gt 0) {
+                    $count = [Math]::Min($remaining, {{ShellProtocol.PowerShellPayloadChunkSize}})
+                    $width = 4 * [int][Math]::Ceiling($count / 3.0)
+                    try {
+                        if ([Console]::In.ReadBlock($encoded, 0, $width) -ne $width) { throw 'Incomplete file payload.' }
+                        # Consume the payload even after a write error so the next command starts on a clean frame.
+                        if ($null -eq $writeFailure) {
+                            try {
+                                $bytes = [Convert]::FromBase64CharArray($encoded, 0, $width)
+                                try { $file.Write($bytes, 0, $bytes.Length) }
+                                finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+                            } catch { $writeFailure = $_ }
+                        }
+                    } finally { [Array]::Clear($encoded, 0, $width) }
+                    $remaining -= $count
+                }
+                if ($null -ne $writeFailure) { throw $writeFailure }
+            } finally { $file.Dispose() }
             """));
 
     internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected,
@@ -316,6 +373,90 @@ public sealed partial class SshTargetSession
         }
         """;
 
+    private static string WindowsFileItem(string path) => $$"""
+        $path = {{path}}
+        $item = $null
+        try { $item = Get-Item -LiteralPath $path -Force }
+        catch [Management.Automation.ItemNotFoundException] {}
+        """;
+
+    private async ValueTask<ZeroingBuffer?> ReadWindowsShellAsync(string path, CancellationToken token)
+    {
+        var literal = await WindowsPathAsync(SftpFilePath(path), token).ConfigureAwait(false);
+        var command = new ShellCommand(WindowsScript($$"""
+            {{WindowsFileItem(literal)}}
+            if ($null -eq $item) { $global:LASTEXITCODE = 44; return }
+            if ($item -isnot [IO.FileInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'The target path must name a regular file.'
+            }
+            try { $file = [IO.File]::Open($path, 'Open', 'Read', 'Read') }
+            catch [IO.FileNotFoundException] { $global:LASTEXITCODE = 44; return }
+            catch [IO.DirectoryNotFoundException] { $global:LASTEXITCODE = 44; return }
+            try {
+                $bytes = [byte[]]::new({{ShellProtocol.PowerShellPayloadChunkSize}})
+                $encoded = [char[]]::new({{ShellProtocol.PowerShellPayloadChunkSize / 3 * 4}})
+                try {
+                    # Fill each chunk so only the last block has Base64 padding.
+                    do {
+                        $count = 0
+                        while ($count -lt $bytes.Length) {
+                            $read = $file.Read($bytes, $count, $bytes.Length - $count)
+                            if ($read -eq 0) { break }
+                            $count += $read
+                        }
+                        if ($count -gt 0) {
+                            $width = [Convert]::ToBase64CharArray($bytes, 0, $count, $encoded, 0)
+                            [Console]::Write($encoded, 0, $width)
+                        }
+                    } while ($count -eq $bytes.Length)
+                } finally {
+                    [Array]::Clear($bytes, 0, $bytes.Length)
+                    [Array]::Clear($encoded, 0, $encoded.Length)
+                }
+            } finally { $file.Dispose() }
+            """));
+        return await _fileShell.ReadFileAsync(command, token).ConfigureAwait(false);
+    }
+
+    private async ValueTask<RemoteFileStat?> StatWindowsShellAsync(string path, CancellationToken token)
+    {
+        var literal = await WindowsPathAsync(path, token).ConfigureAwait(false);
+        var result = await ExecuteFileAsync(new ShellCommand(WindowsScript($$"""
+            {{WindowsFileItem(literal)}}
+            if ($null -eq $item) { $global:LASTEXITCODE = 44; return }
+            $length = 0
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { $kind = 'SymbolicLink' }
+            elseif ($item.PSIsContainer) { $kind = 'Directory' }
+            elseif ($item -is [IO.FileInfo]) { $kind = 'File'; $length = $item.Length }
+            else { $kind = 'Other' }
+            [Console]::WriteLine($kind)
+            [Console]::WriteLine($length.ToString([CultureInfo]::InvariantCulture))
+            [Console]::WriteLine($item.LastWriteTimeUtc.Ticks.ToString([CultureInfo]::InvariantCulture))
+            """)), token).ConfigureAwait(false);
+        if (result.ExitCode == 44)
+            return null;
+        if (result.ExitCode != 0)
+            throw new IOException("Could not stat the target file.");
+        var lines = result.StandardOutput.TrimEnd().Split('\n');
+        if (lines.Length != 3 || !Enum.TryParse<RemoteFileKind>(lines[0].TrimEnd('\r'), out var kind) ||
+            !Enum.IsDefined(kind) || !long.TryParse(lines[1], CultureInfo.InvariantCulture, out var length) || length < 0 ||
+            !long.TryParse(lines[2], CultureInfo.InvariantCulture, out var ticks) || ticks < 0 || ticks > DateTime.MaxValue.Ticks)
+            throw new InvalidDataException("The SSH shell returned invalid file metadata.");
+
+        return new RemoteFileStat(kind, length, new DateTimeOffset(ticks, TimeSpan.Zero));
+    }
+
+    private async ValueTask DeleteWindowsShellAsync(string path, CancellationToken token)
+    {
+        var literal = await WindowsPathAsync(SftpFilePath(path), token).ConfigureAwait(false);
+        await RequireFileCommandAsync(new ShellCommand(WindowsScript($$"""
+            {{WindowsFileItem(literal)}}
+            if ($null -eq $item) { return }
+            if ($item.PSIsContainer) { throw 'The path names a directory.' }
+            [IO.File]::Delete($path)
+            """)), token).ConfigureAwait(false);
+    }
+
     private async ValueTask<RemoteFileStat?> StatLinuxAsync(string path, CancellationToken token)
     {
         var result = await ExecuteFileAsync(new ShellCommand($$"""
@@ -365,16 +506,36 @@ public sealed partial class SshTargetSession
         return path;
     }
 
-    private string WindowsAbsolutePath(string path)
+    private async ValueTask<string> WindowsAbsolutePathAsync(string path, CancellationToken token)
     {
         var remote = SftpPath(path);
-        var absolute = remote.StartsWith('/') ? remote : GetSftp().WorkingDirectory.TrimEnd('/') + "/" + remote;
-        if (absolute.Length < 4 || !char.IsAsciiLetter(absolute[1]) || absolute[2] != ':' || absolute[3] != '/')
-            throw new NotSupportedException("Windows file publication requires a drive-qualified path.");
-        return absolute[1..].Replace('/', '\\');
+        if (!remote.StartsWith('/'))
+        {
+            if (_sftp is not null)
+                remote = _sftp.WorkingDirectory.TrimEnd('/') + "/" + remote;
+            else
+            {
+                var literal = ShellProtocol.QuotePowerShell(remote.Replace('/', '\\'));
+                var result = await ExecuteFileAsync(new ShellCommand(WindowsScript(
+                    $"[Console]::Write($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath({literal}))")),
+                    token).ConfigureAwait(false);
+                if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.StandardOutput))
+                    throw new IOException("Could not resolve the Windows file path.");
+                remote = SftpPath(result.StandardOutput);
+            }
+        }
+        return WindowsDrivePath(remote);
     }
 
-    private string WindowsPath(string path) => ShellProtocol.QuotePowerShell(WindowsAbsolutePath(path));
+    private static string WindowsDrivePath(string path)
+    {
+        if (path.Length < 4 || path[0] != '/' || !char.IsAsciiLetter(path[1]) || path[2] != ':' || path[3] != '/')
+            throw new NotSupportedException("Windows file operations require a drive-qualified path.");
+        return path[1..].Replace('/', '\\');
+    }
+
+    private async ValueTask<string> WindowsPathAsync(string path, CancellationToken token) =>
+        ShellProtocol.QuotePowerShell(await WindowsAbsolutePathAsync(path, token).ConfigureAwait(false));
 
     private static string WindowsScript(string script) => $"& {{ $ErrorActionPreference = 'Stop';\n{script}\n}}";
 }

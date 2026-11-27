@@ -20,9 +20,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         var selection = new TargetSelection(request);
         var validation = new Validation(request.Environment, cancellationToken, providerValidator);
         validation.Check(request, selection);
+        var source = EnvironmentSources.Find(request.Environment);
         var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
-            .Concat(selection.Targets.SelectMany(target => Provenance(target.Variables, target.VariableOrigins,
-                $"target:{target.Id}", ConfigLayer.Target)));
+            .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)));
         return (new CheckResult(validation.Diagnostics.ToArray()) { Provenance = provenance.ToArray() },
             Stopwatch.GetElapsedTime(started));
     }
@@ -47,6 +47,23 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         IReadOnlyDictionary<string, ConfigOrigin> origins, string scope, ConfigLayer fallback) =>
         values.Select(entry => ResolvedValueInfo.FromValue(entry.Key, scope, entry.Value,
             origins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(fallback, null, null)));
+
+    private static IEnumerable<ResolvedValueInfo> TargetProvenance(TargetHost target,
+        EnvironmentConfig environment, EnvironmentSource? source)
+    {
+        var scope = $"target:{target.Id}";
+        foreach (var entry in Provenance(target.Variables, target.VariableOrigins, scope, ConfigLayer.Target))
+            yield return entry;
+
+        var proxyId = SolutionLoader.SelectedProxyId(target, environment.DefaultProxy);
+        var origin = target.ProxyOrigin ?? source?.Targets.GetValueOrDefault(target.Id);
+        // For an implicit direct connection, the inventory entry is the only file location.
+        if (origin is not null || target.Proxy is not null || proxyId is not null || target.ResolvedProxy is not null)
+        {
+            yield return new ResolvedValueInfo("proxy", scope, proxyId ?? target.ResolvedProxy?.Id ?? "none",
+                origin ?? new ConfigOrigin(ConfigLayer.Target, null, null));
+        }
+    }
 
     internal static bool ValidSecretSyntax(SecretRef reference) =>
         char.IsAsciiLetterOrDigit(reference.Provider[0]) &&
@@ -90,8 +107,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 CheckInputs(schema);
 
             CheckInputSecrets();
+            var checkedProxies = new HashSet<SshProxyConfig>();
             foreach (var target in selection.Targets)
             {
+                CheckProxy(target, checkedProxies);
                 foreach (var rule in environment.TargetSchemas)
                 {
                     if (string.IsNullOrEmpty(rule.Group) || target.Groups.Contains(rule.Group, StringComparer.Ordinal))
@@ -142,13 +161,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 var origin = key is null ? fallback : origins.GetValueOrDefault(key) ?? fallback;
                 var suggestion = diagnostic.Suggestion;
                 if (suggestNames && diagnostic.Code == "INPUT_UNKNOWN" && key is not null)
-                {
-                    var best = schema.Fields.Select(field => (field.Name, Distance: Distance(key, field.Name)))
-                        .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
-                        .FirstOrDefault();
-                    if (best.Name is not null && best.Distance <= Math.Clamp(key.Length / 3, 1, 3))
-                        suggestion = $"Did you mean '{best.Name}'?";
-                }
+                    suggestion = SpellingSuggestion(key, schema.Fields.Select(field => field.Name)) ?? suggestion;
 
                 Diagnostics.Add(diagnostic with
                 {
@@ -157,6 +170,45 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     Message = targetId is null ? diagnostic.Message : $"Target '{targetId}': {diagnostic.Message}",
                     Suggestion = suggestion
                 });
+            }
+        }
+
+        private void CheckProxy(TargetHost target, HashSet<SshProxyConfig> checkedProxies)
+        {
+            var id = SolutionLoader.SelectedProxyId(target, environment.DefaultProxy);
+            var proxy = id is null ? target.ResolvedProxy : environment.SshProxies.GetValueOrDefault(id);
+            if (id is not null && proxy is null)
+            {
+                var origin = target.ProxyOrigin ?? _source?.Targets.GetValueOrDefault(target.Id);
+                Diagnostics.Add(new Diagnostic("PROXY_UNKNOWN", DiagnosticSeverity.Error,
+                    $"Target '{target.Id}' selects unknown SSH proxy '{id}'.",
+                    origin?.FilePath ?? environment.SourceFile, origin?.Line ?? _source?.RootLine,
+                    SpellingSuggestion(id, environment.SshProxies.Keys)));
+            }
+
+            if (proxy is null || !checkedProxies.Add(proxy))
+                return;
+
+            var source = _source?.Proxies.GetValueOrDefault(proxy.Id);
+            if (string.IsNullOrWhiteSpace(proxy.Host))
+                Invalid("host", "'host' must be non-empty.");
+            if (proxy.Port is < 1 or > 65535)
+                Invalid("port", "'port' must be between 1 and 65535.");
+            if (proxy.ConnectTimeoutSeconds <= 0)
+                Invalid("connectTimeoutSeconds", "'connectTimeoutSeconds' must be positive.");
+            if (proxy.Kind == SshProxyKind.PamProxy && proxy.Preset == PamProxyPreset.Custom)
+            {
+                var errors = PamUsernameFormatter.ValidateTemplate(proxy.UsernameTemplate ?? "");
+                if (errors.Count > 0)
+                    Invalid("usernameTemplate", $"'usernameTemplate' is invalid. {string.Join(", ", errors)}");
+            }
+
+            void Invalid(string field, string message)
+            {
+                var origin = source?.Origin ?? target.ProxyOrigin;
+                var line = source is not null && source.FieldLines.TryGetValue(field, out var fieldLine)
+                    ? fieldLine : origin?.Line;
+                Error("PROXY_CONFIG_INVALID", $"SSH proxy '{proxy.Id}': {message}", line, origin?.FilePath);
             }
         }
 
@@ -345,6 +397,15 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         private void Error(string code, string message, int? line = null, string? file = null) =>
             Diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message,
                 file ?? environment.SourceFile, line ?? _source?.RootLine));
+    }
+
+    private static string? SpellingSuggestion(string value, IEnumerable<string> names)
+    {
+        var best = names.Select(name => (Name: name, Distance: Distance(value, name)))
+            .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
+            .FirstOrDefault();
+        return best.Name is not null && best.Distance <= Math.Clamp(value.Length / 3, 1, 3)
+            ? $"Did you mean '{best.Name}'?" : null;
     }
 
     private static int Distance(string left, string right)
