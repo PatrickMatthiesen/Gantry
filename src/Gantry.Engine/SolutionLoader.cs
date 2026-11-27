@@ -6,7 +6,7 @@ using YamlDotNet.RepresentationModel;
 
 namespace Gantry.Engine;
 
-public sealed class SolutionLoader
+public sealed partial class SolutionLoader
 {
     private static readonly ConditionalWeakTable<SolutionManifest, IReadOnlyList<ProjectEntry>> Projects = new();
 
@@ -19,7 +19,24 @@ public sealed class SolutionLoader
 
         return Read(path, (file, root) =>
         {
-            Keys(root, file, "name", "environments", "pipelineProjects", "projects");
+            Keys(root, file, "name", "environments", "pipelineProjects", "projects", "defaultEnvironment",
+                "defaults", "environmentSchema", "targetSchemas");
+            var defaults = new ConfigValues();
+            defaults.Merge(root, "defaults", file, ConfigLayer.SolutionDefaults);
+            var environmentSchema = Optional(root, "environmentSchema") is { } schema
+                ? Schema(Map(schema, file), file) : null;
+            var targetSchemas = Entries(root, "targetSchemas", file).Select(node =>
+            {
+                var map = Map(node, file);
+                var group = Optional(map, "group");
+                var name = group is null ? null : Value(group, file) switch
+                {
+                    string text => text,
+                    null => null,
+                    _ => throw Invalid(file, Line(group.Start), "The target schema group must be a string.")
+                };
+                return new TargetSchemaRule(name, Schema(map, file, target: true));
+            }).ToArray();
             var directory = Path.GetDirectoryName(file)!;
             var environments = Optional(root, "environments") is { } entries
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
@@ -39,7 +56,8 @@ public sealed class SolutionLoader
                     throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
                 }
             }).ToArray();
-            var loaded = environments.Select(LoadEnvironment).ToArray();
+            var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas))
+                .ToArray();
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var environment in loaded)
             {
@@ -49,6 +67,10 @@ public sealed class SolutionLoader
             }
             var solution = new SolutionManifest(RequiredString(root, "name", file))
             {
+                DefaultEnvironment = OptionalString(root, "defaultEnvironment", file),
+                Defaults = defaults.Values,
+                EnvironmentSchema = environmentSchema,
+                TargetSchemas = targetSchemas,
                 PipelineProjects = projects.Select(project => project.Declared).ToArray(),
                 Environments = loaded
             };
@@ -60,28 +82,55 @@ public sealed class SolutionLoader
     public IReadOnlyList<ProjectEntry> ProjectEntries(SolutionManifest solution) =>
         Projects.TryGetValue(solution, out var entries) ? entries : [];
 
-    public EnvironmentConfig LoadEnvironment(string path) => Read(path, (file, root) =>
+    public EnvironmentConfig LoadEnvironment(string path) => LoadEnvironment(path, new ConfigValues(), null, []);
+
+    private static EnvironmentConfig LoadEnvironment(string path, ConfigValues defaults,
+        InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas)
     {
-        Keys(root, file, "name", "inputs", "targets", "secretProviders");
-        var inputs = Optional(root, "inputs") is { } values ? Map(values, file) : new YamlMappingNode();
-        var targets = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
-        var providers = Entries(root, "secretProviders", file).Select(node => Map(node, file)).ToArray();
-        UniqueIds(targets, file, "target");
-        UniqueIds(providers, file, "secret provider");
-        var environment = new EnvironmentConfig(OptionalString(root, "name", file) ?? Path.GetFileNameWithoutExtension(file))
+        var folder = Directory.Exists(path);
+        return Read(folder ? Path.Combine(path, "env.yaml") : path, (file, root) =>
         {
-            Targets = targets.Select(node => Target(node, file)).ToArray(),
-            SecretProviders = providers.Select(node => Provider(node, file)).ToArray(),
-            Inputs = Dictionary(inputs, file, recognizeSecrets: true)
-        };
-        EnvironmentSources.Add(environment, new EnvironmentSource(file, Line(root.Start), Line(inputs.Start) ?? Line(root.Start),
-            Lines(inputs, file), providers.ToDictionary(node => RequiredString(node, "id", file), node =>
+            Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected");
+            var inputs = new ConfigValues();
+            inputs.Merge(defaults);
+            inputs.Merge(root, "inputs", file, ConfigLayer.Environment);
+
+            var targetEntries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
+            var providers = Entries(root, "secretProviders", file).Select(node => Map(node, file)).ToArray();
+            UniqueIds(targetEntries, file, "target");
+            UniqueIds(providers, file, "secret provider");
+            var targets = new Dictionary<string, TargetHost>(StringComparer.Ordinal);
+            var targetOrigins = new Dictionary<string, ConfigOrigin>(StringComparer.Ordinal);
+            foreach (var entry in targetEntries)
+                MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Target);
+
+            var directory = Path.GetDirectoryName(file)!;
+            var name = Path.GetFileNameWithoutExtension(file);
+            if (folder || Path.GetFileName(file) == "env.yaml")
+                LoadProjects(directory, inputs, targets, targetOrigins);
+            if (folder)
+                name = Path.GetFileName(directory);
+            var environment = new EnvironmentConfig(OptionalString(root, "name", file) ?? name)
             {
-                var settings = Optional(node, "settings") is { } settingsNode ? Map(settingsNode, file) : new YamlMappingNode();
-                return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start), Lines(settings, file));
-            }, StringComparer.Ordinal)));
-        return environment;
-    });
+                Protected = Boolean(root, "protected", file, fallback: false),
+                SourceFile = file,
+                Targets = targets.Values.ToArray(),
+                SecretProviders = providers.Select(node => Provider(node, file)).ToArray(),
+                Inputs = inputs.Values,
+                InputOrigins = inputs.Origins
+            };
+            EnvironmentSources.Add(environment, new EnvironmentSource(file, Line(root.Start),
+                Line(Optional(root, "inputs")?.Start ?? root.Start), providers.ToDictionary(
+                    node => RequiredString(node, "id", file), node =>
+                    {
+                        var settings = Optional(node, "settings") is { } settingsNode
+                            ? Map(settingsNode, file) : new YamlMappingNode();
+                        return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start),
+                            Lines(settings, file));
+                    }, StringComparer.Ordinal), targetOrigins, environmentSchema, targetSchemas));
+            return environment;
+        });
+    }
 
     private static Dictionary<string, int> Lines(YamlMappingNode map, string file) =>
         map.Children.ToDictionary(pair => Scalar(pair.Key, file), pair => Line(pair.Key.Start)!.Value, StringComparer.Ordinal);
@@ -110,11 +159,20 @@ public sealed class SolutionLoader
     private static IEnumerable<string> FindEnvironments(string directory)
     {
         var path = Path.Combine(directory, "environments");
-        return Directory.Exists(path)
-            ? Directory.EnumerateFiles(path).Where(file => Path.GetExtension(file) is ".yaml" or ".yml")
-                .Order(StringComparer.Ordinal)
-            : [];
+        if (Directory.Exists(path))
+        {
+            var entries = Directory.EnumerateFileSystemEntries(path).Where(entry =>
+                (File.Exists(entry) && IsYaml(entry)) || File.Exists(Path.Combine(entry, "env.yaml")))
+                .Order(StringComparer.Ordinal).ToArray();
+            if (entries.Length > 0)
+                return entries;
+        }
+
+        var rootEnvironment = Path.Combine(directory, "env.yaml");
+        return File.Exists(rootEnvironment) ? [rootEnvironment] : [];
     }
+
+    private static bool IsYaml(string file) => Path.GetExtension(file) is ".yaml" or ".yml";
 
     private static T Read<T>(string path, Func<string, YamlMappingNode, T> parse)
     {
@@ -137,36 +195,6 @@ public sealed class SolutionLoader
             throw new SolutionLoadException(new Diagnostic("YAML_UNREADABLE", DiagnosticSeverity.Error,
                 "Could not read the YAML file.", fullPath));
         }
-    }
-
-    private static TargetHost Target(YamlMappingNode map, string file)
-    {
-        Keys(map, file, "id", "address", "os", "port", "user", "elevate", "groups", "variables");
-        var osNode = Required(map, "os", file);
-        var os = Scalar(osNode, file).ToLowerInvariant() switch
-        {
-            "linux" => TargetOs.Linux,
-            "windows" => TargetOs.Windows,
-            _ => throw Invalid(file, Line(osNode.Start), "Target OS must be Linux or Windows.")
-        };
-        var port = Optional(map, "port") is { } portNode
-            ? Value(portNode, file) is long number and >= 1 and <= 65535
-                ? (int)number
-                : throw Invalid(file, Line(portNode.Start), "Port must be an integer between 1 and 65535.")
-            : 22;
-        var elevate = Optional(map, "elevate") is { } elevateNode
-            ? Value(elevateNode, file) is bool enabled
-                ? enabled
-                : throw Invalid(file, Line(elevateNode.Start), "Elevate must be a boolean.")
-            : false;
-        return new TargetHost(RequiredString(map, "id", file), RequiredString(map, "address", file), os)
-        {
-            User = OptionalString(map, "user", file),
-            Port = port,
-            Elevate = elevate,
-            Groups = Optional(map, "groups") is { } groups ? Strings(groups, file) : [],
-            Variables = OptionalDictionary(map, "variables", file)
-        };
     }
 
     private static SecretProviderConfig Provider(YamlMappingNode map, string file)
@@ -267,7 +295,8 @@ public sealed record ProjectEntry(string Declared, string FullPath, string Manif
 internal sealed record ProviderSource(int? Line, int? KindLine, IReadOnlyDictionary<string, int> SettingLines);
 
 internal sealed record EnvironmentSource(string File, int? RootLine, int? InputsLine,
-    IReadOnlyDictionary<string, int> InputLines, IReadOnlyDictionary<string, ProviderSource> Providers);
+    IReadOnlyDictionary<string, ProviderSource> Providers, IReadOnlyDictionary<string, ConfigOrigin> Targets,
+    InputSchema? EnvironmentSchema, IReadOnlyList<TargetSchemaRule> TargetSchemas);
 
 internal static class EnvironmentSources
 {

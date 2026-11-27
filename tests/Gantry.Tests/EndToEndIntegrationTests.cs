@@ -23,7 +23,9 @@ public sealed class EndToEndIntegrationTests
         Assert.Empty(Assert.Single(check).GetProperty("diagnostics").EnumerateArray());
 
         var list = Assert.Single(await Run("list", options));
-        Assert.Equal("home", Assert.Single(list.GetProperty("environments").EnumerateArray()).GetString());
+        var environments = list.GetProperty("environments").EnumerateArray().Select(e => e.GetString()).ToArray();
+        Assert.Contains("home", environments);
+        Assert.Contains("lab", environments);
         Assert.Contains(list.GetProperty("pipelines").EnumerateArray(),
             entry => entry.GetString() == MetricsServicePipeline.Name);
 

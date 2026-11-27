@@ -18,6 +18,8 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
 
     private readonly object _sync = new();
 
+    internal ResolvedEnvironment? EnvironmentResolution { get; set; }
+
     public void Report(ExecutionEvent value) => Write(new
     {
         SchemaVersion,
@@ -33,8 +35,10 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         value.Disposition
     });
 
-    public void Render(CheckResult result, TimeSpan elapsed) =>
-        Summary("check", result.Succeeded, result.Diagnostics, elapsed);
+    public void Render(CheckResult result, TimeSpan elapsed) => Render(result, elapsed, explain: false);
+
+    public void Render(CheckResult result, TimeSpan elapsed, bool explain) =>
+        Summary("check", result.Succeeded, result.Diagnostics, elapsed, provenance: explain ? result.Provenance : null);
 
     public void Render(PlanResult result, TimeSpan elapsed) =>
         Summary("plan", result.Succeeded, result.Diagnostics, elapsed, result.Steps);
@@ -63,8 +67,21 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
     internal void RenderFailure(string phase, Diagnostic diagnostic, TimeSpan elapsed) =>
         Summary(phase, false, [diagnostic], elapsed);
 
-    private void Summary(string phase, bool succeeded, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed, object? steps = null) =>
-        Write(new { SchemaVersion, type = "summary", phase, succeeded, durationMs = elapsed.TotalMilliseconds, diagnostics, steps });
+    private void Summary(string phase, bool succeeded, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed,
+        object? steps = null, IReadOnlyList<ResolvedValueInfo>? provenance = null) =>
+        Write(new
+        {
+            SchemaVersion,
+            type = "summary",
+            phase,
+            succeeded,
+            environment = EnvironmentResolution?.Environment.Name,
+            environmentResolution = EnvironmentResolution?.Reason,
+            durationMs = elapsed.TotalMilliseconds,
+            diagnostics,
+            steps,
+            provenance
+        });
 
     private void Write<T>(T value)
     {

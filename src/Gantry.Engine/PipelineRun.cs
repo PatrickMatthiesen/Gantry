@@ -18,6 +18,7 @@ internal sealed partial class PipelineRun(
     CancellationToken cancellationToken) : IDisposable
 {
     private readonly ConcurrentDictionary<string, HostContext> _connected = new(StringComparer.Ordinal);
+    private readonly TargetSelection _selection = new(request);
     private readonly SecretDriftDetector _drift = new();
     private readonly SecretRedactor _redactor = new();
     private readonly ConcurrentQueue<(SecretLease Lease, IDisposable Registration)> _activeSecrets = new();
@@ -31,7 +32,7 @@ internal sealed partial class PipelineRun(
     {
         var started = Stopwatch.GetTimestamp();
         string[] path = [request.Pipeline.Name];
-        var inventory = request.Environment.Targets;
+        var inventory = _selection.Targets;
         var selected = new HashSet<string>(StringComparer.Ordinal);
         CollectTargets(request.Pipeline.Body, inventory, selected);
         Report(ExecutionEventKind.RunStarted, path);
@@ -78,7 +79,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var targets = scope.Targets.Resolve(request.Environment.Targets);
+                    var targets = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
                     selected.UnionWith(targets.Select(target => target.Id));
                     CollectTargets(scope.Body, targets, selected);
                     if (scope.OnFailure is FailurePolicy.Rescue rescue)
@@ -142,7 +143,7 @@ internal sealed partial class PipelineRun(
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
         HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
-        var selected = scope.Targets.Resolve(request.Environment.Targets);
+        var selected = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
         var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
@@ -311,7 +312,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var selected = scope.Targets.Resolve(request.Environment.Targets);
+                    var selected = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
                     DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
                         selected.Select(target => target.Id), selectedHosts), path, reason);

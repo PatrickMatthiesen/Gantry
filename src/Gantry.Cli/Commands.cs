@@ -14,8 +14,8 @@ namespace Gantry.Cli;
 
 internal class SolutionOptions : CommandSettings
 {
-    [CommandOption("--solution <PATH>", isRequired: true)]
-    public string Solution { get; init; } = "";
+    [CommandOption("--solution <PATH>")]
+    public string? Solution { get; init; }
 
     [CommandOption("--json")]
     public bool Json { get; init; }
@@ -26,11 +26,23 @@ internal class SolutionOptions : CommandSettings
 
 internal class PipelineOptions : SolutionOptions
 {
-    [CommandOption("--env <NAME>", isRequired: true)]
-    public string Environment { get; init; } = "";
+    [CommandOption("--env <NAME>")]
+    public string? Environment { get; init; }
 
-    [CommandOption("--pipeline <NAME>", isRequired: true)]
-    public string Pipeline { get; init; } = "";
+    [CommandArgument(0, "[PIPELINE]")]
+    public string? PipelineArgument { get; init; }
+
+    [CommandOption("--pipeline <NAME>")]
+    public string? Pipeline { get; init; }
+
+    [CommandOption("--target <GLOB>")]
+    public string? Target { get; init; }
+}
+
+internal sealed class CheckOptions : PipelineOptions
+{
+    [CommandOption("--explain")]
+    public bool Explain { get; init; }
 }
 
 internal sealed class PlanOptions : PipelineOptions
@@ -39,9 +51,15 @@ internal sealed class PlanOptions : PipelineOptions
     public bool SkipSecrets { get; init; }
 }
 
-internal sealed class CheckCommand : AsyncCommand<PipelineOptions>
+internal sealed class ApplyOptions : PipelineOptions
 {
-    public override Task<int> ExecuteAsync(CommandContext context, PipelineOptions settings, CancellationToken cancellationToken) =>
+    [CommandOption("--yes")]
+    public bool Yes { get; init; }
+}
+
+internal sealed class CheckCommand : AsyncCommand<CheckOptions>
+{
+    public override Task<int> ExecuteAsync(CommandContext context, CheckOptions settings, CancellationToken cancellationToken) =>
         ((CommandRuntime)context.Data!).RunAsync(ExecutionPhase.Check, settings, cancellationToken);
 }
 
@@ -51,9 +69,9 @@ internal sealed class PlanCommand : AsyncCommand<PlanOptions>
         ((CommandRuntime)context.Data!).RunAsync(ExecutionPhase.Plan, settings, cancellationToken);
 }
 
-internal sealed class ApplyCommand : AsyncCommand<PipelineOptions>
+internal sealed class ApplyCommand : AsyncCommand<ApplyOptions>
 {
-    public override Task<int> ExecuteAsync(CommandContext context, PipelineOptions settings, CancellationToken cancellationToken) =>
+    public override Task<int> ExecuteAsync(CommandContext context, ApplyOptions settings, CancellationToken cancellationToken) =>
         ((CommandRuntime)context.Data!).RunAsync(ExecutionPhase.Apply, settings, cancellationToken);
 }
 
@@ -83,7 +101,7 @@ internal sealed class CommandRuntime(
         var terminal = new SpectreRenderer(console);
         try
         {
-            var solution = _loader.Load(settings.Solution);
+            var solution = _loader.Load(CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory()));
             var registry = PipelineFactories(solution);
             if (settings.Json)
                 json.Render(solution, registry.Keys.ToArray());
@@ -108,16 +126,27 @@ internal sealed class CommandRuntime(
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
         var progress = new ExecutionProgress(settings.Json ? json : terminal);
+        string? solutionDirectory = null;
 
         try
         {
-            var solution = _loader.Load(settings.Solution);
-            var environment = solution.Environments.FirstOrDefault(environment => environment.Name == settings.Environment)
-                ?? throw Unknown("ENVIRONMENT_UNKNOWN", "environment", settings.Environment,
-                    solution.Environments.Select(environment => environment.Name), settings.Solution);
+            var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
+            solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
+            var solution = _loader.Load(solutionPath);
+            var resolution = CliContextResolver.ResolveEnvironment(solution, solutionPath, settings.Environment,
+                Environment.GetEnvironmentVariable("GANTRY_ENV"), settings.Target);
+            var environment = resolution.Environment;
+            if (settings.Json)
+                json.EnvironmentResolution = resolution;
+            else
+                terminal.RenderEnvironment(resolution);
+
+            CliContextResolver.RequireApplyConfirmation(phase, resolution, settings.Environment is not null,
+                settings is ApplyOptions { Yes: true });
+            var pipelineName = CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline);
             var registry = PipelineFactories(solution);
-            if (!registry.TryGetValue(settings.Pipeline, out var build))
-                throw Unknown("PIPELINE_UNKNOWN", "pipeline", settings.Pipeline, registry.Keys, settings.Solution);
+            if (!registry.TryGetValue(pipelineName, out var build))
+                throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
 
             var validated = PipelineChecker.ValidateInputs(environment, HomelabInputs.Schema);
             if (!validated.IsValid)
@@ -134,11 +163,11 @@ internal sealed class CommandRuntime(
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
             IGantryEngine engine;
             if (settings.Demo && phase != ExecutionPhase.Check)
-                (pipeline, engine) = demoFactory.CreateDemo(settings.Solution, environment, pipeline, skipSecrets);
+                (pipeline, engine) = demoFactory.CreateDemo(solutionPath, environment, pipeline, skipSecrets);
             else
                 engine = factory.Create(environment, skipSecrets);
 
-            var request = new EngineRequest(pipeline, environment);
+            var request = new EngineRequest(pipeline, environment) { TargetFilter = settings.Target };
             switch (phase)
             {
                 case ExecutionPhase.Check:
@@ -175,10 +204,11 @@ internal sealed class CommandRuntime(
 
         int Render(CheckResult result)
         {
+            var explain = settings is CheckOptions { Explain: true };
             if (settings.Json)
-                json.Render(result, stopwatch.Elapsed);
+                json.Render(result, stopwatch.Elapsed, explain);
             else
-                terminal.Render(result, stopwatch.Elapsed);
+                terminal.Render(result, stopwatch.Elapsed, explain, solutionDirectory);
             return result.Succeeded ? 0 : 1;
         }
 
@@ -240,39 +270,6 @@ internal sealed class CommandRuntime(
         {
             return false;
         }
-    }
-
-    private static CliDiagnosticException Unknown(
-        string code, string kind, string name, IEnumerable<string> candidates, string path)
-    {
-        var closest = candidates.Select(candidate => (Name: candidate, Distance: EditDistance(name, candidate)))
-            .Where(candidate => candidate.Distance <= 3)
-            .OrderBy(candidate => candidate.Distance)
-            .ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
-            .FirstOrDefault().Name;
-        return new CliDiagnosticException(new Diagnostic(code, DiagnosticSeverity.Error,
-            $"The solution does not contain the requested {kind}.", path,
-            Suggestion: closest is null ? null : $"Did you mean '{closest}'?"));
-    }
-
-    private static int EditDistance(string requested, string candidate)
-    {
-        if (Math.Abs(requested.Length - candidate.Length) > 3)
-            return 4;
-
-        var distances = Enumerable.Range(0, candidate.Length + 1).ToArray();
-        for (var i = 0; i < requested.Length; i++)
-        {
-            var diagonal = distances[0]++;
-            for (var j = 0; j < candidate.Length; j++)
-            {
-                var previous = distances[j + 1];
-                distances[j + 1] = Math.Min(Math.Min(distances[j], previous) + 1,
-                    diagonal + (char.ToUpperInvariant(requested[i]) == char.ToUpperInvariant(candidate[j]) ? 0 : 1));
-                diagonal = previous;
-            }
-        }
-        return distances[^1];
     }
 
     private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer) : IProgress<ExecutionEvent>

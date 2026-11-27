@@ -17,9 +17,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         EngineRequest request, CancellationToken cancellationToken = default)
     {
         var started = Stopwatch.GetTimestamp();
+        var selection = new TargetSelection(request);
         var validation = new Validation(request.Environment, cancellationToken, providerValidator);
-        validation.Check(request.Pipeline);
-        return (new CheckResult(validation.Diagnostics.ToArray()), Stopwatch.GetElapsedTime(started));
+        validation.Check(request, selection);
+        var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
+            .Concat(selection.Targets.SelectMany(target => Provenance(target.Variables, target.VariableOrigins,
+                $"target:{target.Id}", ConfigLayer.Target)));
+        return (new CheckResult(validation.Diagnostics.ToArray()) { Provenance = provenance.ToArray() },
+            Stopwatch.GetElapsedTime(started));
     }
 
     public static InputValidationResult ValidateInputs(EnvironmentConfig environment, InputSchema schema)
@@ -33,10 +38,15 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
     public static Diagnostic InvalidInput(EnvironmentConfig environment, string input, string message)
     {
         var source = EnvironmentSources.Find(environment);
-        int? line = source?.InputLines.GetValueOrDefault(input);
-        return new Diagnostic("INPUT_VALUE", DiagnosticSeverity.Error, message, source?.File,
-            line is > 0 ? line : source?.InputsLine);
+        var origin = environment.InputOrigins.GetValueOrDefault(input);
+        return new Diagnostic("INPUT_VALUE", DiagnosticSeverity.Error, message,
+            origin?.FilePath ?? environment.SourceFile, origin?.Line ?? source?.InputsLine);
     }
+
+    private static IEnumerable<ResolvedValueInfo> Provenance(IReadOnlyDictionary<string, object?> values,
+        IReadOnlyDictionary<string, ConfigOrigin> origins, string scope, ConfigLayer fallback) =>
+        values.Select(entry => ResolvedValueInfo.FromValue(entry.Key, scope, entry.Value,
+            origins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(fallback, null, null)));
 
     internal static bool ValidSecretSyntax(SecretRef reference) =>
         char.IsAsciiLetterOrDigit(reference.Provider[0]) &&
@@ -53,9 +63,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
         public List<Diagnostic> Diagnostics { get; } = [];
 
-        public void Check(Pipeline pipeline)
+        public void Check(EngineRequest request, TargetSelection selection)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var pipeline = request.Pipeline;
+            if (selection.Filtered && selection.Targets.Count == 0)
+                Error("TARGET_FILTER_EMPTY", $"Target filter '{request.TargetFilter}' matches no targets in environment '{environment.Name}'.");
             foreach (var group in environment.Targets.GroupBy(target => target.Id, StringComparer.Ordinal))
             {
                 if (group.Skip(1).Any())
@@ -71,40 +84,81 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
             foreach (var provider in environment.SecretProviders)
                 CheckProvider(provider);
+            if (_source?.EnvironmentSchema is { } environmentSchema)
+                CheckSchema(environmentSchema, environment.Inputs, environment.InputOrigins, InputLocation);
             if (pipeline.Inputs is { } schema)
                 CheckInputs(schema);
 
             CheckInputSecrets();
-            Block(pipeline.Body, environment.Targets, [], pipeline.Name);
+            foreach (var target in selection.Targets)
+            {
+                if (_source is null)
+                    continue;
+                foreach (var rule in _source.TargetSchemas)
+                {
+                    if (string.IsNullOrEmpty(rule.Group) || target.Groups.Contains(rule.Group, StringComparer.Ordinal))
+                    {
+                        CheckSchema(rule.Schema, target.Variables, target.VariableOrigins,
+                            _source.Targets.GetValueOrDefault(target.Id) ?? InputLocation, target.Id);
+                    }
+                }
+            }
+            Block(pipeline.Body, selection.Targets, [], pipeline.Name, selection);
         }
+
+        private ConfigOrigin InputLocation => new(ConfigLayer.Environment, environment.SourceFile, _source?.InputsLine);
 
         public void CheckInputSecrets()
         {
             foreach (var (key, value) in environment.Inputs)
             {
                 if (value is SecretRef reference)
-                {
-                    var line = _source?.InputLines.GetValueOrDefault(key);
-                    CheckSecret(reference, $"Input '{key}'", line is > 0 ? line : _source?.InputsLine);
-                }
+                    CheckSecret(reference, $"Input '{key}'", environment.InputOrigins.GetValueOrDefault(key) ?? InputLocation);
             }
         }
 
         public void CheckInputs(InputSchema schema)
         {
-            Diagnostics.AddRange(schema.Validate(environment.Inputs, _source?.File, _source?.InputLines)
-                .Diagnostics.Select(diagnostic => diagnostic with { Line = diagnostic.Line ?? _source?.InputsLine }));
-            var known = schema.Fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
-            var unknown = environment.Inputs.Keys.Where(key => !known.Contains(key)).Order(StringComparer.Ordinal);
-            var index = Diagnostics.FindIndex(diagnostic => diagnostic.Code == "INPUT_UNKNOWN");
-            foreach (var key in unknown)
+            var fields = schema.Fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
+            var shared = _source?.EnvironmentSchema?.Fields.Select(field => field.Name)
+                .ToHashSet(StringComparer.Ordinal);
+            var inputs = shared is null || schema.AllowUnknownKeys
+                ? environment.Inputs
+                : environment.Inputs.Where(entry => fields.Contains(entry.Key) || !shared.Contains(entry.Key))
+                    .ToDictionary(StringComparer.Ordinal);
+            CheckSchema(schema, inputs, environment.InputOrigins, InputLocation, suggestNames: true);
+        }
+
+        private void CheckSchema(InputSchema schema, IReadOnlyDictionary<string, object?> values,
+            IReadOnlyDictionary<string, ConfigOrigin> origins, ConfigOrigin fallback, string? targetId = null,
+            bool suggestNames = false)
+        {
+            // InputSchema returns one line per field and accepts one file. Use field indices to map
+            // each diagnostic back to the winning file and line, even across configuration layers.
+            var keys = values.Keys.ToArray();
+            var indices = keys.Select((key, index) => (key, index))
+                .ToDictionary(entry => entry.key, entry => entry.index + 1, StringComparer.Ordinal);
+            foreach (var diagnostic in schema.Validate(values, lines: indices).Diagnostics)
             {
-                var best = known.Select(name => (Name: name, Distance: Distance(key, name)))
-                    .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
-                    .FirstOrDefault();
-                if (best.Name is not null && best.Distance <= Math.Clamp(key.Length / 3, 1, 3))
-                    Diagnostics[index] = Diagnostics[index] with { Suggestion = $"Did you mean '{best.Name}'?" };
-                index++;
+                var key = diagnostic.Line is { } index ? keys[index - 1] : null;
+                var origin = key is null ? fallback : origins.GetValueOrDefault(key) ?? fallback;
+                var suggestion = diagnostic.Suggestion;
+                if (suggestNames && diagnostic.Code == "INPUT_UNKNOWN" && key is not null)
+                {
+                    var best = schema.Fields.Select(field => (field.Name, Distance: Distance(key, field.Name)))
+                        .OrderBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Name, StringComparer.Ordinal)
+                        .FirstOrDefault();
+                    if (best.Name is not null && best.Distance <= Math.Clamp(key.Length / 3, 1, 3))
+                        suggestion = $"Did you mean '{best.Name}'?";
+                }
+
+                Diagnostics.Add(diagnostic with
+                {
+                    FilePath = origin.FilePath,
+                    Line = origin.Line,
+                    Message = targetId is null ? diagnostic.Message : $"Target '{targetId}': {diagnostic.Message}",
+                    Suggestion = suggestion
+                });
             }
         }
 
@@ -119,7 +173,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
-            HashSet<ValueRef> defined, string scope)
+            HashSet<ValueRef> defined, string scope, TargetSelection selection)
         {
             foreach (var node in nodes)
             {
@@ -131,9 +185,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         IReadOnlyList<TargetHost> selected;
                         try
                         {
-                            selected = nested.Targets.Resolve(environment.Targets);
-                            if (selected.Count == 0)
+                            var candidates = nested.Targets.Resolve(environment.Targets);
+                            if (candidates.Count == 0)
                                 Error("SELECTOR_EMPTY", $"{path} selects no targets.");
+                            selected = selection.Intersect(candidates);
                         }
                         catch (InvalidOperationException)
                         {
@@ -144,8 +199,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
                         var inherited = selected.All(target => targets.Any(parent => parent.Id == target.Id))
                             ? defined : [];
-                        Block(nested.Body, selected, new HashSet<ValueRef>(inherited), path);
-                        Rescue(nested.OnFailure, selected, inherited, path);
+                        Block(nested.Body, selected, new HashSet<ValueRef>(inherited), path, selection);
+                        Rescue(nested.OnFailure, selected, inherited, path, selection);
                         break;
                     case SessionNode session:
                         if (session.Shell is { } shell)
@@ -157,14 +212,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             }
                         }
                         var sessionValues = new HashSet<ValueRef>(defined);
-                        Block(session.Init, targets, sessionValues, $"{path} / Init");
-                        Block(session.Body, targets, sessionValues, path);
-                        Rescue(session.OnFailure, targets, defined, path);
+                        Block(session.Init, targets, sessionValues, $"{path} / Init", selection);
+                        Block(session.Body, targets, sessionValues, path, selection);
+                        Rescue(session.OnFailure, targets, defined, path, selection);
                         break;
                     case WhenNode conditional:
                         Operand(conditional.Condition);
-                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then");
-                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise");
+                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection);
+                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection);
                         break;
                     case AssertNode assertion:
                         Operand(assertion.Condition);
@@ -274,22 +329,24 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             }
         }
 
-        private void Rescue(FailurePolicy failure, IReadOnlyList<TargetHost> targets, HashSet<ValueRef> defined, string scope)
+        private void Rescue(FailurePolicy failure, IReadOnlyList<TargetHost> targets, HashSet<ValueRef> defined,
+            string scope, TargetSelection selection)
         {
             if (failure is FailurePolicy.Rescue rescue)
-                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue");
+                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection);
         }
 
-        private void CheckSecret(SecretRef? reference, string context, int? line)
+        private void CheckSecret(SecretRef? reference, string context, ConfigOrigin? origin)
         {
             if (reference is null || !ValidSecretSyntax(reference))
-                Error("SECRET_REFERENCE", $"{context} has an invalid secret reference.", line);
+                Error("SECRET_REFERENCE", $"{context} has an invalid secret reference.", origin?.Line, origin?.FilePath);
             else if (!_providers.Contains(reference.Provider))
-                Error("SECRET_PROVIDER", $"{context} refers to an unconfigured secret provider.", line);
+                Error("SECRET_PROVIDER", $"{context} refers to an unconfigured secret provider.", origin?.Line, origin?.FilePath);
         }
 
-        private void Error(string code, string message, int? line = null) =>
-            Diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message, _source?.File, line ?? _source?.RootLine));
+        private void Error(string code, string message, int? line = null, string? file = null) =>
+            Diagnostics.Add(new Diagnostic(code, DiagnosticSeverity.Error, message,
+                file ?? environment.SourceFile, line ?? _source?.RootLine));
     }
 
     private static int Distance(string left, string right)

@@ -4,7 +4,7 @@
 
 Gantry is a controller-only configuration and automation engine for Linux and Windows. Pipelines use a C# builder. The SSH transport uses persistent shells and Windows SFTP without installing Gantry on targets.
 
-See [Gantry concepts](docs/concepts.md) for terminology and the planned v0.2 configuration and CLI behavior.
+See [Gantry concepts](docs/concepts.md) for terminology, the 4-layer configuration hierarchy, schema validation, and CLI environment resolution.
 
 ## Quick start
 
@@ -15,19 +15,20 @@ dotnet build
 dotnet test
 ```
 
-Run the homelab metrics pipeline with in-memory Linux and Windows targets. Each CLI process starts with fresh demo targets.
+Run the homelab pipelines with in-memory Linux and Windows targets. When run inside `samples/homelab`, Gantry auto-discovers `gantry.solution.yaml` and uses `defaultEnvironment: home`:
 
 ```sh
-solution=samples/homelab/gantry.solution.yaml
-dotnet run --project src/Gantry.Cli -- list --solution "$solution"
-dotnet run --project src/Gantry.Cli -- check --solution "$solution" --env home --pipeline metrics-service
-dotnet run --project src/Gantry.Cli -- plan --solution "$solution" --env home --pipeline metrics-service --demo
-dotnet run --project src/Gantry.Cli -- apply --solution "$solution" --env home --pipeline metrics-service --demo
+cd samples/homelab
+dotnet run --project ../../src/Gantry.Cli -- list
+dotnet run --project ../../src/Gantry.Cli -- check metrics-service --explain
+dotnet run --project ../../src/Gantry.Cli -- plan metrics-service --demo
+dotnet run --project ../../src/Gantry.Cli -- plan adguard-rewrites --target "*.lab.arpa" --demo
+dotnet run --project ../../src/Gantry.Cli -- apply metrics-service --env home --demo
 ```
 
-`check` validates the pipeline locally. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
+`check` validates the pipeline, custom environment/target schemas, and provenance locally. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` (or `--yes`). Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
-The homelab manifest registers its pipeline project relative to `gantry.solution.yaml`. Set the reference pipeline inputs under `inputs` in [home.yaml](samples/homelab/environments/home.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
+The homelab manifest registers its pipeline project relative to `gantry.solution.yaml` and uses a 4-layer folder environment under [environments/home/env.yaml](samples/homelab/environments/home/env.yaml) with per-project overrides (`adguard/`, `pelican/`, `metrics/`) plus a second `lab` environment under [environments/lab/env.yaml](samples/homelab/environments/lab/env.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
 
 ## Project interfaces
 

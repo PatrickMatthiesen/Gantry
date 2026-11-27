@@ -1,0 +1,22 @@
+inputs:
+  metricsSecret:
+    provider: homelab-vault
+    key: metrics-agent-config
+  # Pin release overrides with metricsLinuxUrl, metricsLinuxSha256, metricsWindowsUrl and metricsWindowsSha256.
+  # Configure SharePoint with sharePointAdminUrl, sharePointClientId, sharePointTenantId,
+  # sharePointThumbprint and the sharePointSites URL list.
+targets:
+  - id: dns01
+    address: dns01.home.arpa
+    os: linux
+    user: gantry
+    elevate: true
+    groups: [metrics]
+    variables:
+      ip: 192.168.1.10
+      fqdn: dns01.home.arpa
+  - id: admin01
+    address: admin01.home.arpa
+    os: windows
+    user: gantry
+    groups: [metrics, sharepoint]

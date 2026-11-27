@@ -4,5 +4,26 @@ name: homelab
 pipelineProjects:
   # AdGuard rewrites, Pelican update, metrics service, and SharePoint session.
   - ../../src/Gantry.Cli/Gantry.Cli.csproj
+defaultEnvironment: home
+defaults:
+  adGuardRemovals: []
+  pelicanMinimumWingsVersion: 1.0.0
+environmentSchema:
+  fields:
+    - name: dnsDomain
+      type: string
+      required: true
+      nonEmpty: true
+targetSchemas:
+  - fields:
+      - name: ip
+        type: string
+        required: true
+        format: ipAddress
+      - name: fqdn
+        type: string
+        required: true
+        format: fqdn
 environments:
-  - environments/home.yaml
+  - environments/home
+  - environments/lab

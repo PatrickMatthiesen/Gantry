@@ -8,8 +8,32 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
 {
     private readonly object _sync = new();
 
-    public void Render(CheckResult result, TimeSpan elapsed)
+    internal void RenderEnvironment(ResolvedEnvironment resolution)
     {
+        var protection = resolution.Environment.Protected ? ", protected" : "";
+        console.MarkupLine($"[bold]env:[/] {Escape(resolution.Environment.Name)} ({Escape(resolution.Reason)}{protection})");
+    }
+
+    public void Render(CheckResult result, TimeSpan elapsed) => Render(result, elapsed, explain: false);
+
+    internal void Render(CheckResult result, TimeSpan elapsed, bool explain, string? solutionDirectory = null)
+    {
+        if (explain && result.Provenance.Count > 0)
+        {
+            var table = new Table().SimpleBorder().AddColumns("Scope", "Key", "Value", "Layer", "Source");
+            foreach (var entry in result.Provenance)
+            {
+                var source = entry.Origin.FilePath ?? "";
+                if (solutionDirectory is not null && Path.IsPathFullyQualified(source))
+                    source = Path.GetRelativePath(solutionDirectory, source);
+                if (source.Length != 0 && entry.Origin.Line is { } line)
+                    source += $":{line}";
+                table.AddRow(Escape(entry.Scope), Escape(entry.Key), Escape(entry.DisplayValue),
+                    Escape(entry.Origin.Layer.ToString()), Escape(source));
+            }
+            console.Write(table);
+        }
+
         Diagnostics(result.Diagnostics);
         Summary("Check", result.Succeeded, $"{result.Diagnostics.Count} diagnostic(s)", elapsed);
     }
