@@ -13,6 +13,7 @@ public sealed partial class SshTargetSession : ITargetSession
     private readonly PersistentShellChannel _shell;
     private readonly PersistentShellChannel _fileShell;
     private readonly Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> _openShell;
+    private readonly Func<CancellationToken, ValueTask<ITargetSession>>? _reopenSession;
     private readonly SftpClient? _sftp;
     private readonly SshClient? _ownedSsh;
     private readonly SshClient? _bastion;
@@ -24,13 +25,15 @@ public sealed partial class SshTargetSession : ITargetSession
     internal SshTargetSession(TargetHost target, PersistentShellChannel shell,
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
         SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null,
-        SshClient? bastion = null, ForwardedPortLocal? forward = null)
+        SshClient? bastion = null, ForwardedPortLocal? forward = null,
+        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null)
     {
         Target = target;
         _shell = shell;
         _fileShell = fileShell ?? shell;
         _openShell = openShell;
         _sftp = sftp;
+        _reopenSession = reopenSession;
         _ownedSsh = ownedSsh;
         _bastion = bastion;
         _forward = forward;
@@ -131,9 +134,17 @@ public sealed partial class SshTargetSession : ITargetSession
 
                 if (_fileShell.IsClosed)
                 {
-                    await using var fresh = await _openShell(_fileShell.Shell, cleanup.Token).ConfigureAwait(false);
-                    await fresh.ExecuteAsync(DeleteStagedFileCommand(staged), cancellationToken: cleanup.Token)
-                        .ConfigureAwait(false);
+                    try
+                    {
+                        await using var fresh = await _openShell(_fileShell.Shell, cleanup.Token).ConfigureAwait(false);
+                        await fresh.ExecuteAsync(DeleteStagedFileCommand(staged), cancellationToken: cleanup.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception) when (_reopenSession is not null && !cleanup.IsCancellationRequested)
+                    {
+                        await using var replacement = await _reopenSession(cleanup.Token).ConfigureAwait(false);
+                        await replacement.DeleteStagedFileAsync(staged, cleanup.Token).ConfigureAwait(false);
+                    }
                 }
             }
             catch (Exception)
@@ -277,7 +288,7 @@ public sealed partial class SshTargetSession : ITargetSession
                 throw new InvalidOperationException("A child SSH session with that name is already open.");
 
             var channel = await _openShell(shell ?? _shell.Shell, cancellationToken).ConfigureAwait(false);
-            var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell);
+            var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell, reopenSession: _reopenSession);
             _children[name] = child;
             return child;
         }

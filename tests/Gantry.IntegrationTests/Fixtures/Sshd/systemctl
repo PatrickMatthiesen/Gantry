@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+dir=/run/gantry-test
+for unit; do :; done
+if [ "$unit" != gantry-fixture.service ]; then
+    printf 'LoadState=not-found\n'
+    exit 1
+fi
+case "$1" in
+    show)
+        printf 'LoadState=loaded\n'
+        if [ -f "$dir/running" ]; then
+            printf 'ActiveState=active\n'
+        else
+            printf 'ActiveState=inactive\n'
+        fi
+        ;;
+    start|restart)
+        touch "$dir/running"
+        printf '%s\n' "$1" >> "$dir/service-actions"
+        ;;
+    stop)
+        rm -f "$dir/running"
+        printf 'stop\n' >> "$dir/service-actions"
+        while [ -f "$dir/pause-stop" ]; do sleep 0.1; done
+        ;;
+    *) exit 2 ;;
+esac

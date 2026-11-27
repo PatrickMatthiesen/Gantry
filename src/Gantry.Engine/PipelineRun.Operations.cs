@@ -5,6 +5,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Transport.Ssh;
+using Renci.SshNet.Common;
 
 namespace Gantry.Engine;
 
@@ -372,7 +373,20 @@ internal sealed partial class PipelineRun
             !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
 
-        var state = await ReadService(host, service).ConfigureAwait(false);
+        ServiceState state;
+        try
+        {
+            state = await ReadService(host, service).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!Planning && action == ServiceAction.RestoreIfStoppedByRun &&
+            exception is IOException or SshConnectionException or ObjectDisposedException)
+        {
+            await using var replacement = await OpenRecoverySession(host, cancellationToken).ConfigureAwait(false);
+            if (!await RestoreService(replacement, service, cancellationToken).ConfigureAwait(false))
+                throw;
+            host.ForgetStop(service.Name);
+            return SetChange(host, output, true);
+        }
         if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         if (action == ServiceAction.RestoreIfStoppedByRun)
@@ -439,20 +453,12 @@ internal sealed partial class PipelineRun
 
         try
         {
-            await using var session = await transport.OpenSessionAsync(host.ControlSession.Target, token).ConfigureAwait(false);
-            if (session.Target.Elevate && !await session.CheckElevationAsync(token).ConfigureAwait(false))
-                return false;
+            await using var session = await OpenRecoverySession(host, token).ConfigureAwait(false);
             foreach (var service in host.UncertainStops.Values.ToArray())
             {
                 try
                 {
-                    // Starting an already running service is safe. On systemd this also reconciles a queued stop job.
-                    var start = await session.ExecuteAsync(TargetCommands.ChangeService(service, ServiceAction.Start), token)
-                        .ConfigureAwait(false);
-                    if (start.ExitCode != 0)
-                        continue;
-                    var status = await session.ExecuteAsync(TargetCommands.ReadService(service), token).ConfigureAwait(false);
-                    if (status.ExitCode == 0 && LinuxOsCommands.ParseServiceState(status.StandardOutput) == ServiceState.Running)
+                    if (await RestoreService(session, service, token).ConfigureAwait(false))
                         host.ForgetStop(service.Name);
                 }
                 catch (Exception) when (!token.IsCancellationRequested)
@@ -466,6 +472,33 @@ internal sealed partial class PipelineRun
         {
             return false;
         }
+    }
+
+    private async Task<ITargetSession> OpenRecoverySession(HostContext host, CancellationToken token)
+    {
+        var session = await transport.OpenSessionAsync(host.ControlSession.Target, token).ConfigureAwait(false);
+        try
+        {
+            if (session.Target.Elevate && !await session.CheckElevationAsync(token).ConfigureAwait(false))
+                throw new StepException("ELEVATION_REQUIRED", "The recovery session could not verify elevation.");
+            return session;
+        }
+        catch
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private static async Task<bool> RestoreService(ITargetSession session, ServiceSpec service, CancellationToken token)
+    {
+        // Starting a running service is safe and reconciles any queued stop job.
+        var start = await session.ExecuteAsync(TargetCommands.ChangeService(service, ServiceAction.Start), token)
+            .ConfigureAwait(false);
+        if (start.ExitCode != 0)
+            return false;
+        var status = await session.ExecuteAsync(TargetCommands.ReadService(service), token).ConfigureAwait(false);
+        return status.ExitCode == 0 && LinuxOsCommands.ParseServiceState(status.StandardOutput) == ServiceState.Running;
     }
 
     private static void ValidateServiceState(ServiceState state)

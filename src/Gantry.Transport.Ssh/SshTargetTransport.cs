@@ -95,7 +95,8 @@ public sealed class SshTargetTransport : ITargetTransport
                 StartShellAsync(shellClient, target, kind, token);
 
             var channel = await OpenShell(shell, cancellationToken).ConfigureAwait(false);
-            return new SshTargetSession(target, channel, OpenShell, sftp, ssh, bastion: bastion, forward: forward);
+            return new SshTargetSession(target, channel, OpenShell, sftp, ssh, bastion: bastion, forward: forward,
+                reopenSession: token => OpenSessionAsync(target, token));
         }
         catch
         {
@@ -179,37 +180,47 @@ public sealed class SshTargetTransport : ITargetTransport
     private async ValueTask StartInterpreterAsync(
         TargetHost target, ShellKind kind, PersistentShellChannel channel, CancellationToken cancellationToken)
     {
+        // Wait until the default shell has consumed the launch command before sending more stdin.
+        var ready = Guid.NewGuid().ToString("N");
         if (target.Os == TargetOs.Windows)
         {
             // Start from either cmd.exe or a PowerShell default shell. A missing pwsh falls back to Windows PowerShell.
-            const string start = """
-                powershell.exe -NoLogo -NoProfile -NonInteractive -Command "if (Get-Command pwsh.exe -ErrorAction SilentlyContinue) { pwsh.exe -NoLogo -NoProfile -NonInteractive -Command - } else { powershell.exe -NoLogo -NoProfile -NonInteractive -Command - }"
+            var start = $$"""
+                powershell.exe -NoLogo -NoProfile -NonInteractive -Command "[Console]::Write([char]30 + '{{ready}}' + [char]31); if (Get-Command pwsh.exe -ErrorAction SilentlyContinue) { pwsh.exe -NoLogo -NoProfile -NonInteractive -Command - } else { powershell.exe -NoLogo -NoProfile -NonInteractive -Command - }"
 
                 """;
             await channel.WriteAsync(start, cancellationToken).ConfigureAwait(false);
-            return;
         }
-
-        var interpreter = kind == ShellKind.Sh ? "sh" : "pwsh -NoLogo -NoProfile -NonInteractive -Command -";
-        if (!target.Elevate)
+        else
         {
-            await channel.WriteAsync($"exec {interpreter}\n", cancellationToken).ConfigureAwait(false);
-            return;
+            var interpreter = kind == ShellKind.Sh ? "sh" : "pwsh -NoLogo -NoProfile -NonInteractive -Command -";
+            var command = $"sh -c {ShellProtocol.QuoteSh($"{StartupMarker(ready)}; exec {interpreter}")}";
+            var password = target.Elevate ? _sudoPassword?.Invoke(target) : null;
+            if (!target.Elevate)
+            {
+                await channel.WriteAsync($"exec {command}\n", cancellationToken).ConfigureAwait(false);
+            }
+            else if (password is null)
+            {
+                await channel.WriteAsync($"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo -n -- {command}\n",
+                    cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                var input = Guid.NewGuid().ToString("N");
+                var marker = "gantry-" + Guid.NewGuid().ToString("N");
+                await channel.WriteAsync($"{StartupMarker(input)}; {PasswordSudoCommand(command, marker)}",
+                    cancellationToken).ConfigureAwait(false);
+                await channel.WaitForStartupAsync(input, cancellationToken).ConfigureAwait(false);
+                await channel.WritePasswordAsync(password, cancellationToken).ConfigureAwait(false);
+                await channel.WriteAsync(marker + "\n", cancellationToken).ConfigureAwait(false);
+            }
         }
 
-        var password = _sudoPassword?.Invoke(target);
-        if (password is null)
-        {
-            await channel.WriteAsync($"if [ \"$(id -u)\" = 0 ]; then exec {interpreter}; fi; exec sudo -n -- {interpreter}\n",
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        var marker = "gantry-" + Guid.NewGuid().ToString("N");
-        await channel.WriteAsync(PasswordSudoCommand(interpreter, marker), cancellationToken).ConfigureAwait(false);
-        await channel.WritePasswordAsync(password, cancellationToken).ConfigureAwait(false);
-        await channel.WriteAsync(marker + "\n", cancellationToken).ConfigureAwait(false);
+        await channel.WaitForStartupAsync(ready, cancellationToken).ConfigureAwait(false);
     }
+
+    private static string StartupMarker(string marker) => $"printf '\\036%s\\037' '{marker}'";
 
     internal static string PasswordSudoCommand(string interpreter, string marker)
     {

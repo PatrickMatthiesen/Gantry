@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+dir=/run/gantry-test
+if [ -f "$dir/pause-publish" ] && [ "$1" = -fT ]; then
+    # Record the stage path while the real publish command is still awaiting its reply.
+    printf '%s\n' "$3" > "$dir/publish-entered"
+    while [ -f "$dir/pause-publish" ]; do sleep 0.1; done
+    exit 77
+fi
+exec /usr/bin/mv "$@"

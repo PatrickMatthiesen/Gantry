@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+for user in gantry gantrypw 'vaultuser@gantry@target'; do
+    install -d -m 0700 -o "$user" "/home/$user/.ssh"
+    install -m 0600 -o "$user" /fixture-key.pub "/home/$user/.ssh/authorized_keys"
+done
+printf '%s:%s\n' gantrypw "$GANTRY_TEST_SUDO_PASSWORD" | chpasswd
+ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+# A separate config avoids the Debian SFTP subsystem.
+cat > /run/gantry-sshd.conf <<'CONFIG'
+HostKey /etc/ssh/ssh_host_ed25519_key
+UsePAM yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowTcpForwarding local
+LogLevel VERBOSE
+CONFIG
+if [ -n "${GANTRY_ALLOWED_USER:-}" ]; then
+    printf 'AllowUsers %s\n' "$GANTRY_ALLOWED_USER" >> /run/gantry-sshd.conf
+fi
+exec /usr/sbin/sshd -D -e -f /run/gantry-sshd.conf

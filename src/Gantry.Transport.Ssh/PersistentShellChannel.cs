@@ -1,9 +1,12 @@
 using System.Buffers.Text;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
 using Gantry.Core.Ir;
 using Gantry.Core.Abstractions;
+using Renci.SshNet;
+using Renci.SshNet.Common;
 
 namespace Gantry.Transport.Ssh;
 
@@ -20,6 +23,7 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     private int _offset;
     private int _length;
     private int _closed;
+    private Exception? _transportError;
 
     public PersistentShellChannel(Stream stream, ShellKind shell)
     {
@@ -31,6 +35,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
 
         _stream = stream;
         Shell = shell;
+        if (stream is ShellStream sshStream)
+            sshStream.ErrorOccurred += OnShellError;
     }
 
     public ShellKind Shell { get; }
@@ -117,6 +123,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             {
                 Close();
                 token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref _transportError) is { } error)
+                    ExceptionDispatchInfo.Throw(error);
                 throw;
             }
         }
@@ -130,6 +138,9 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             _commands.Release();
         }
     }
+
+    internal async ValueTask WaitForStartupAsync(string marker, CancellationToken cancellationToken) =>
+        await ReadUntilAsync($"\u001e{marker}\u001f", capture: false, cancellationToken).ConfigureAwait(false);
 
     internal async ValueTask WriteAsync(string input, CancellationToken cancellationToken)
     {
@@ -222,7 +233,11 @@ public sealed class PersistentShellChannel : IAsyncDisposable
                 {
                     var read = await _stream.ReadAsync(_wire, cancellationToken).ConfigureAwait(false);
                     if (read == 0)
+                    {
+                        if (Volatile.Read(ref _transportError) is { } error)
+                            ExceptionDispatchInfo.Throw(error);
                         throw new EndOfStreamException("The SSH shell closed before it completed the command.");
+                    }
                     _length = _decoder.GetChars(_wire.AsSpan(0, read), _buffer, flush: false);
                     _offset = 0;
                     if (_length == 0)
@@ -260,10 +275,30 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         }
     }
 
+    private void OnShellError(object? sender, ExceptionEventArgs args)
+    {
+        if (Interlocked.CompareExchange(ref _transportError, args.Exception, null) is not null)
+            return;
+
+        // SSH.NET reports connection errors on its receive thread without closing the shell reader.
+        ThreadPool.UnsafeQueueUserWorkItem(static channel => channel.Close(), this, preferLocal: false);
+    }
+
     private void Close()
     {
-        if (Interlocked.Exchange(ref _closed, 1) == 0)
+        if (Interlocked.Exchange(ref _closed, 1) != 0)
+            return;
+        if (_stream is ShellStream sshStream)
+            sshStream.ErrorOccurred -= OnShellError;
+
+        try
+        {
             _stream.Dispose();
+        }
+        catch (Exception) when (Volatile.Read(ref _transportError) is not null)
+        {
+            // Preserve the error already reported by the SSH connection.
+        }
     }
 
     public async ValueTask DisposeAsync()

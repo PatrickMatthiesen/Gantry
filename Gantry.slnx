@@ -4,5 +4,6 @@
   <Project Path="src/Gantry.Secrets/Gantry.Secrets.csproj" />
   <Project Path="src/Gantry.Engine/Gantry.Engine.csproj" />
   <Project Path="src/Gantry.Cli/Gantry.Cli.csproj" />
+  <Project Path="tests/Gantry.IntegrationTests/Gantry.IntegrationTests.csproj" />
   <Project Path="tests/Gantry.Tests/Gantry.Tests.csproj" />
 </Solution>
