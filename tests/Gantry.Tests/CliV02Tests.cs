@@ -3,6 +3,7 @@ using Gantry.Cli;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Engine;
 using Spectre.Console;
 using Xunit;
 
@@ -33,7 +34,7 @@ public sealed class CliV02Tests
 
     [Theory]
     [InlineData("gantry.solution.yaml")]
-    [InlineData("gantry.solution.toml")]
+    [InlineData("gantry.solution.yml")]
     public void SolutionDiscoveryWalksParentDirectories(string fileName)
     {
         var directory = Directory.CreateTempSubdirectory("gantry-discovery-");
@@ -41,8 +42,11 @@ public sealed class CliV02Tests
         {
             var nested = directory.CreateSubdirectory("work/nested");
             var manifest = Path.Combine(directory.FullName, fileName);
-            File.WriteAllText(manifest, "");
-            Assert.Equal(manifest, CliContextResolver.ResolveSolution(null, nested.FullName));
+            File.WriteAllText(manifest, "name: discovered");
+            File.WriteAllText(Path.Combine(nested.FullName, "gantry.solution.toml"), "name = \"ignored\"");
+            var discovered = CliContextResolver.ResolveSolution(null, nested.FullName);
+            Assert.Equal(manifest, discovered);
+            Assert.Equal("discovered", new SolutionLoader().Load(discovered).Name);
             Assert.Equal(Path.Combine(nested.FullName, "custom.yaml"),
                 CliContextResolver.ResolveSolution("custom.yaml", nested.FullName));
         }
@@ -131,8 +135,10 @@ public sealed class CliV02Tests
     [InlineData("apply", null, "--inferred", false, "inferred from '*.home.arpa'")]
     [InlineData("apply", "home", null, false, "GANTRY_ENV")]
     [InlineData("apply", "lab", "--env", true, "explicit")]
-    [InlineData("apply", null, "--yes", true, "default")]
-    public async Task ProtectedEnvironmentRequiresAnExplicitApplyConfirmation(string command, string? variable,
+    [InlineData("apply", null, "--yes", false, "default")]
+    [InlineData("apply", "home", "--yes", false, "GANTRY_ENV")]
+    [InlineData("apply", "lab", "--env --yes", true, "explicit")]
+    public async Task ProtectedEnvironmentRequiresAnExplicitEnvironmentForApply(string command, string? variable,
         string? confirmation, bool succeeds, string reason)
     {
         using var sample = new FlatSolution();
@@ -141,6 +147,7 @@ public sealed class CliV02Tests
         {
             "--env" => ["--env", "home"],
             "--yes" => ["--yes"],
+            "--env --yes" => ["--env", "home", "--yes"],
             "--inferred" => ["--target", "*.home.arpa"],
             _ => []
         };
@@ -155,7 +162,7 @@ public sealed class CliV02Tests
         {
             Assert.Null(factory.Request);
             Assert.Contains("ENVIRONMENT_PROTECTED", result.Terminal);
-            Assert.Contains("--env home or --yes", result.Terminal);
+            Assert.Contains("Pass --env home to apply.", result.Terminal);
         }
     }
 
@@ -203,6 +210,58 @@ public sealed class CliV02Tests
         Assert.False(regular.RootElement.TryGetProperty("provenance", out _));
     }
 
+    [Theory]
+    [InlineData("adguard-rewrites", "adguard", "adguard01", "metrics01")]
+    [InlineData("metrics-service", "metrics", "metrics01", "adguard01")]
+    public async Task CheckExplainShowsOnlyTheSelectedProjectOverrides(string pipeline, string project,
+        string target, string unrelatedTarget)
+    {
+        using var sample = new FlatSolution();
+        sample.Write("home/adguard/config.yaml", """
+            inputs:
+              metricsLinuxUrl: https://adguard.example/download
+            targets:
+              - { id: adguard01, address: adguard01.home.arpa, os: linux, groups: [adguard], variables: { project: adguard } }
+            """);
+        sample.Write("home/metrics/config.yaml", """
+            inputs:
+              metricsLinuxUrl: https://metrics.example/download
+              metricsSecret: { provider: env, key: METRICS_SECRET }
+            targets:
+              - { id: metrics01, address: metrics01.home.arpa, os: linux, groups: [metrics], variables: { project: metrics } }
+            """);
+
+        var result = await sample.RunAsync(null, ["check", pipeline, "--explain", "--json"]);
+        Assert.Equal(0, result.ExitCode);
+        using var document = JsonDocument.Parse(result.Json);
+        var entries = document.RootElement.GetProperty("provenance").EnumerateArray().ToArray();
+        var input = Assert.Single(entries, entry => entry.GetProperty("key").GetString() == "metricsLinuxUrl");
+        Assert.Equal($"https://{project}.example/download", input.GetProperty("displayValue").GetString());
+        Assert.Contains(entries, entry => entry.GetProperty("scope").GetString() == $"target:{target}");
+        Assert.DoesNotContain(entries, entry => entry.GetProperty("scope").GetString() == $"target:{unrelatedTarget}");
+    }
+
+    [Fact]
+    public async Task TargetInferenceFindsProjectOnlyTargetsAcrossEnvironmentOverlays()
+    {
+        using var sample = new FlatSolution();
+        sample.Write("home/metrics/config.yaml", """
+            targets:
+              - { id: metrics01, address: metrics01.home.arpa, os: linux, groups: [metrics] }
+            """);
+
+        var factory = new RecordingFactory();
+        var result = await sample.RunAsync(factory, ["check", "metrics-service", "--target", "metrics01"]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.StartsWith("env: home (inferred from 'metrics01', protected)", result.Terminal);
+        Assert.Contains(Assert.IsType<EngineRequest>(factory.Request).Environment.Targets, target => target.Id == "metrics01");
+
+        result = await sample.RunAsync(factory, ["check", "adguard-rewrites", "--target", "metrics01"]);
+        Assert.Equal(0, result.ExitCode);
+        Assert.StartsWith("env: home (inferred from 'metrics01', protected)", result.Terminal);
+        Assert.DoesNotContain(Assert.IsType<EngineRequest>(factory.Request).Environment.Targets, target => target.Id == "metrics01");
+    }
+
     private sealed class FlatSolution : IDisposable
     {
         private readonly DirectoryInfo _directory = Directory.CreateTempSubdirectory("gantry-cli-v02-");
@@ -215,12 +274,13 @@ public sealed class CliV02Tests
                 name: test
                 projects: [Pipelines.csproj]
                 defaultEnvironment: home
-                environments: [home.yaml, lab.yaml]
+                environments: [home, lab.yaml]
                 """);
             File.WriteAllText(Path.Combine(_directory.FullName, "Pipelines.csproj"),
                 "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
-            File.WriteAllText(Path.Combine(_directory.FullName, "home.yaml"), """
+            Write("home/env.yaml", """
                 protected: true
+                secretProviders: [{ id: env, kind: env }]
                 targets: [{id: dns01, address: dns01.home.arpa, os: linux}]
                 """);
             File.WriteAllText(Path.Combine(_directory.FullName, "lab.yaml"), """
@@ -228,7 +288,14 @@ public sealed class CliV02Tests
                 """);
         }
 
-        public async Task<(int ExitCode, string Terminal, string Json)> RunAsync(RecordingFactory factory,
+        public void Write(string relativePath, string content)
+        {
+            var path = Path.Combine(_directory.FullName, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, content);
+        }
+
+        public async Task<(int ExitCode, string Terminal, string Json)> RunAsync(IGantryServiceFactory? factory,
             string[] args, string? variable = null, bool discover = false)
         {
             using var terminal = new StringWriter();

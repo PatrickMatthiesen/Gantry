@@ -61,6 +61,12 @@ public sealed record SecretProviderConfig(string Id, string Kind)
 public sealed record EnvironmentConfig(string Name)
 {
     public bool Protected { get; init; }
+    public InputSchema? EnvironmentSchema { get; init; }
+    public IReadOnlyList<TargetSchemaRule> TargetSchemas { get; init; } = [];
+
+    /// <summary>Effective configurations for projects with overrides, keyed by project folder name.</summary>
+    public IReadOnlyDictionary<string, EnvironmentConfig> ProjectConfigs { get; init; } =
+        ImmutableDictionary<string, EnvironmentConfig>.Empty;
     public string? SourceFile { get; init; }
     public IReadOnlyList<TargetHost> Targets { get; init; } = [];
     public IReadOnlyList<SecretProviderConfig> SecretProviders { get; init; } = [];
@@ -70,10 +76,10 @@ public sealed record EnvironmentConfig(string Name)
         ImmutableDictionary<string, ConfigOrigin>.Empty;
 }
 
-/// <summary>The format-independent model for gantry.solution.toml or a YAML manifest.</summary>
+/// <summary>The model for a Gantry solution manifest.</summary>
 public sealed record SolutionManifest(string Name)
 {
-    public const string DefaultFileName = "gantry.solution.toml";
+    public const string DefaultFileName = "gantry.solution.yaml";
 
     public string? DefaultEnvironment { get; init; }
     public IReadOnlyDictionary<string, object?> Defaults { get; init; } =

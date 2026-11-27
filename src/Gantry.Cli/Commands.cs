@@ -84,13 +84,16 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
 internal sealed class CommandRuntime(
     IGantryServiceFactory factory, GantryServiceFactory demoFactory, IAnsiConsole console, TextWriter output)
 {
-    private static readonly IReadOnlyDictionary<string, Func<PipelineInputs, Pipeline>> BuiltIns = new Dictionary<string, Func<PipelineInputs, Pipeline>>(StringComparer.Ordinal)
-    {
-        [AdGuardRewritesPipeline.Name] = AdGuardRewritesPipeline.BuildFromInputs,
-        [MetricsServicePipeline.Name] = MetricsServicePipeline.BuildFromInputs,
-        [PelicanUpdatePipeline.Name] = PelicanUpdatePipeline.BuildFromInputs,
-        [SharePointSessionPipeline.Name] = SharePointSessionPipeline.BuildFromInputs
-    };
+    private sealed record PipelineRegistration(string Project, Func<PipelineInputs, Pipeline> Build);
+
+    private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
+        new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal)
+        {
+            [AdGuardRewritesPipeline.Name] = new("adguard", AdGuardRewritesPipeline.BuildFromInputs),
+            [MetricsServicePipeline.Name] = new("metrics", MetricsServicePipeline.BuildFromInputs),
+            [PelicanUpdatePipeline.Name] = new("pelican", PelicanUpdatePipeline.BuildFromInputs),
+            [SharePointSessionPipeline.Name] = new("sharepoint", SharePointSessionPipeline.BuildFromInputs)
+        };
 
     private readonly SolutionLoader _loader = new();
 
@@ -141,20 +144,20 @@ internal sealed class CommandRuntime(
             else
                 terminal.RenderEnvironment(resolution);
 
-            CliContextResolver.RequireApplyConfirmation(phase, resolution, settings.Environment is not null,
-                settings is ApplyOptions { Yes: true });
+            CliContextResolver.RequireExplicitApplyEnvironment(phase, resolution, settings.Environment is not null);
             var pipelineName = CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline);
             var registry = PipelineFactories(solution);
-            if (!registry.TryGetValue(pipelineName, out var build))
+            if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
 
+            environment = environment.ProjectConfigs.GetValueOrDefault(registration.Project) ?? environment;
             var validated = PipelineChecker.ValidateInputs(environment, HomelabInputs.Schema);
             if (!validated.IsValid)
                 return RenderDiagnostics(validated.Diagnostics);
             Pipeline pipeline;
             try
             {
-                pipeline = build(new PipelineInputs(environment.Inputs)) with { Inputs = HomelabInputs.Schema };
+                pipeline = registration.Build(new PipelineInputs(environment.Inputs)) with { Inputs = HomelabInputs.Schema };
             }
             catch (PipelineInputException exception)
             {
@@ -238,9 +241,9 @@ internal sealed class CommandRuntime(
     private static readonly Diagnostic DemoNotice =
         new("DEMO", DiagnosticSeverity.Info, "Demo mode uses in-memory targets.");
 
-    private IReadOnlyDictionary<string, Func<PipelineInputs, Pipeline>> PipelineFactories(SolutionManifest solution)
+    private IReadOnlyDictionary<string, PipelineRegistration> PipelineFactories(SolutionManifest solution)
     {
-        var result = new Dictionary<string, Func<PipelineInputs, Pipeline>>(StringComparer.Ordinal);
+        var result = new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal);
         foreach (var project in _loader.ProjectEntries(solution))
         {
             if (!File.Exists(project.FullPath))
@@ -249,8 +252,8 @@ internal sealed class CommandRuntime(
                 !DeclaresHomelabRegistry(project.FullPath))
                 throw ProjectError("PROJECT_UNSUPPORTED", $"Pipeline project '{project.Declared}' has no supported Gantry registry.");
 
-            foreach (var (name, factory) in BuiltIns)
-                result.TryAdd(name, factory);
+            foreach (var (name, registration) in BuiltIns)
+                result.TryAdd(name, registration);
 
             CliDiagnosticException ProjectError(string code, string message) =>
                 new(new Diagnostic(code, DiagnosticSeverity.Error, message, project.Manifest, project.Line));

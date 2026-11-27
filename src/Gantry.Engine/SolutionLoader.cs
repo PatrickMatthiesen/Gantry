@@ -10,7 +10,7 @@ public sealed partial class SolutionLoader
 {
     private static readonly ConditionalWeakTable<SolutionManifest, IReadOnlyList<ProjectEntry>> Projects = new();
 
-    public const string DefaultFileName = "gantry.solution.yaml";
+    public const string DefaultFileName = SolutionManifest.DefaultFileName;
 
     public SolutionManifest Load(string path)
     {
@@ -88,7 +88,11 @@ public sealed partial class SolutionLoader
         InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas)
     {
         var folder = Directory.Exists(path);
-        return Read(folder ? Path.Combine(path, "env.yaml") : path, (file, root) =>
+        var environmentFile = Path.GetFullPath(folder ? Path.Combine(path, "env.yaml") : path);
+        var directory = Path.GetDirectoryName(environmentFile)!;
+        var realRoot = ResolveRealPath(directory);
+        EnsureInsideEnvironment(environmentFile, realRoot);
+        return Read(environmentFile, (file, root) =>
         {
             Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected");
             var inputs = new ConfigValues();
@@ -104,22 +108,19 @@ public sealed partial class SolutionLoader
             foreach (var entry in targetEntries)
                 MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Target);
 
-            var directory = Path.GetDirectoryName(file)!;
-            var name = Path.GetFileNameWithoutExtension(file);
-            if (folder || Path.GetFileName(file) == "env.yaml")
-                LoadProjects(directory, inputs, targets, targetOrigins);
-            if (folder)
-                name = Path.GetFileName(directory);
+            var name = folder ? Path.GetFileName(directory) : Path.GetFileNameWithoutExtension(file);
             var environment = new EnvironmentConfig(OptionalString(root, "name", file) ?? name)
             {
                 Protected = Boolean(root, "protected", file, fallback: false),
                 SourceFile = file,
+                EnvironmentSchema = environmentSchema,
+                TargetSchemas = targetSchemas,
                 Targets = targets.Values.ToArray(),
                 SecretProviders = providers.Select(node => Provider(node, file)).ToArray(),
                 Inputs = inputs.Values,
                 InputOrigins = inputs.Origins
             };
-            EnvironmentSources.Add(environment, new EnvironmentSource(file, Line(root.Start),
+            var source = new EnvironmentSource(file, Line(root.Start),
                 Line(Optional(root, "inputs")?.Start ?? root.Start), providers.ToDictionary(
                     node => RequiredString(node, "id", file), node =>
                     {
@@ -127,7 +128,10 @@ public sealed partial class SolutionLoader
                             ? Map(settingsNode, file) : new YamlMappingNode();
                         return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start),
                             Lines(settings, file));
-                    }, StringComparer.Ordinal), targetOrigins, environmentSchema, targetSchemas));
+                    }, StringComparer.Ordinal), targetOrigins);
+            if (folder || Path.GetFileName(file) == "env.yaml")
+                environment = environment with { ProjectConfigs = LoadProjects(directory, realRoot, environment, source) };
+            EnvironmentSources.Add(environment, source);
             return environment;
         });
     }
@@ -295,8 +299,7 @@ public sealed record ProjectEntry(string Declared, string FullPath, string Manif
 internal sealed record ProviderSource(int? Line, int? KindLine, IReadOnlyDictionary<string, int> SettingLines);
 
 internal sealed record EnvironmentSource(string File, int? RootLine, int? InputsLine,
-    IReadOnlyDictionary<string, ProviderSource> Providers, IReadOnlyDictionary<string, ConfigOrigin> Targets,
-    InputSchema? EnvironmentSchema, IReadOnlyList<TargetSchemaRule> TargetSchemas);
+    IReadOnlyDictionary<string, ProviderSource> Providers, IReadOnlyDictionary<string, ConfigOrigin> Targets);
 
 internal static class EnvironmentSources
 {

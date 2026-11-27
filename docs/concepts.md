@@ -8,7 +8,7 @@ The glossary describes Gantry's model. The configuration, schema, and CLI sectio
 | --- | --- | --- |
 | Solution | The manifest and the projects and environments it registers. | A repository with playbooks and inventories. |
 | Environment | A named inventory of targets, shared inputs, and secret providers. | An inventory with its variables. |
-| Project | A C# project that defines one or more pipelines. Its name identifies its configuration folder within an environment. | A collection or playbook project. |
+| Project | A C# project that defines one or more pipelines. Each pipeline uses its registered project configuration folder within an environment. | A collection or playbook project. |
 | Pipeline | A named sequence of operations and control steps defined with the C# builder. | A playbook. |
 | Module | A reusable unit of automation that a pipeline calls. | A module for an operation, or a role for a group of tasks. |
 | Target | A host with an ID, connection address, OS, groups, and variables. | An inventory host with host variables. |
@@ -60,7 +60,7 @@ Environment and target schemas can allow extra keys owned by a project or pipeli
 
 ## CLI defaults and guardrails
 
-- With no `--solution`, Gantry looks for `gantry.solution.yaml` in the current directory and its parents.
-- Use `--env <name>` to select an environment explicitly. If both `--env` and `--target` are omitted, Gantry uses `defaultEnvironment` from the solution or selects the only environment.
-- `--target <glob>` matches target IDs and addresses without case sensitivity. Quote patterns such as `'wings*'` and `'*.home.arpa'` to keep the shell from expanding them. The filter narrows the inventory for pipeline selectors. If you omit `--env`, Gantry can infer the environment when the glob matches targets in exactly one environment. If it matches across multiple environments, specify `--env`. A filter with no matches fails.
-- Set `protected: true` on an environment to require `--env <name>` for `apply`, even when a default or target filter can select it. You can still run `check` and `plan` with implicit selection.
+- With no `--solution`, Gantry looks for `gantry.solution.yaml` or `gantry.solution.yml` in the current directory and its parents.
+- Gantry selects the environment in this order. An explicit `--env <name>` takes precedence over `GANTRY_ENV`. If neither is set, Gantry infers the environment when `--target` is present. Without those settings, Gantry uses `defaultEnvironment` or selects the only environment.
+- `--target <glob>` matches target IDs and addresses without case sensitivity. Quote patterns such as `'wings*'` and `'*.home.arpa'` to keep the shell from expanding them. Environment inference checks the shared inventory and every project overlay. If the filter matches multiple environments, specify `--env`. A filter with no matches fails. The selected pipeline evaluates its selectors against its own filtered inventory. An exactly-one selector requires one match in that inventory.
+- Set `protected: true` on an environment to require an explicit `--env <name>` for `apply`, even with `--yes`. You can still run `check` and `plan` with implicit selection.

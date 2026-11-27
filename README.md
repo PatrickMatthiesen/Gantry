@@ -26,9 +26,9 @@ dotnet run --project ../../src/Gantry.Cli -- plan adguard-rewrites --target "*.l
 dotnet run --project ../../src/Gantry.Cli -- apply metrics-service --env home --demo
 ```
 
-`check` validates the pipeline, custom environment/target schemas, and provenance locally. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` (or `--yes`). Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
+`check` validates the pipeline, custom environment/target schemas, and provenance locally. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
-The homelab manifest registers its pipeline project relative to `gantry.solution.yaml` and uses a 4-layer folder environment under [environments/home/env.yaml](samples/homelab/environments/home/env.yaml) with per-project overrides (`adguard/`, `pelican/`, `metrics/`) plus a second `lab` environment under [environments/lab/env.yaml](samples/homelab/environments/lab/env.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
+The homelab manifest registers its pipeline project relative to `gantry.solution.yaml` and uses a 4-layer folder environment under [environments/home/env.yaml](samples/homelab/environments/home/env.yaml) with per-project overrides (`adguard/`, `pelican/`, `metrics/`, `sharepoint/`) plus a second `lab` environment under [environments/lab/env.yaml](samples/homelab/environments/lab/env.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
 
 ## Project interfaces
 

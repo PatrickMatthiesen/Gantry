@@ -20,13 +20,13 @@ internal static class CliContextResolver
             if (File.Exists(yaml))
                 return yaml;
 
-            var toml = Path.Combine(directory.FullName, SolutionManifest.DefaultFileName);
-            if (File.Exists(toml))
-                return toml;
+            var yml = Path.ChangeExtension(yaml, ".yml");
+            if (File.Exists(yml))
+                return yml;
         }
 
         throw Error("SOLUTION_NOT_FOUND",
-            "No gantry.solution.yaml or gantry.solution.toml was found in the current directory or its parents.",
+            "No gantry.solution.yaml or gantry.solution.yml was found in the current directory or its parents.",
             suggestion: "Pass --solution <path>.");
     }
 
@@ -64,7 +64,7 @@ internal static class CliContextResolver
         if (targetFilter is not null)
         {
             var matches = environments.Where(environment =>
-                environment.Targets.Any(target => TargetGlobMatcher.Matches(target, targetFilter))).ToArray();
+                Matches(environment) || environment.ProjectConfigs.Values.Any(Matches)).ToArray();
             if (matches.Length == 1)
                 return new ResolvedEnvironment(matches[0], $"inferred from '{targetFilter}'");
             if (matches.Length > 1)
@@ -73,6 +73,9 @@ internal static class CliContextResolver
                     solutionPath);
 
             throw Error("TARGET_NO_MATCH", $"Target filter '{targetFilter}' matches no targets in any environment.", solutionPath);
+
+            bool Matches(EnvironmentConfig config) =>
+                config.Targets.Any(target => TargetGlobMatcher.Matches(target, targetFilter));
         }
 
         if (solution.DefaultEnvironment is { } defaultEnvironment)
@@ -95,15 +98,15 @@ internal static class CliContextResolver
             : string.Join(", ", candidates.Select(candidate => candidate.Name).Order(StringComparer.Ordinal));
     }
 
-    public static void RequireApplyConfirmation(ExecutionPhase phase, ResolvedEnvironment resolution,
-        bool hasExplicitEnvironment, bool confirmed)
+    public static void RequireExplicitApplyEnvironment(ExecutionPhase phase, ResolvedEnvironment resolution,
+        bool hasExplicitEnvironment)
     {
-        if (phase == ExecutionPhase.Apply && resolution.Environment.Protected && !hasExplicitEnvironment && !confirmed)
+        if (phase == ExecutionPhase.Apply && resolution.Environment.Protected && !hasExplicitEnvironment)
         {
             var environment = resolution.Environment;
             throw Error("ENVIRONMENT_PROTECTED",
                 $"Environment '{environment.Name}' is protected.", environment.SourceFile,
-                $"Pass --env {environment.Name} or --yes to apply.");
+                $"Pass --env {environment.Name} to apply.");
         }
     }
 

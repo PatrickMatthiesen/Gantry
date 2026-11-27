@@ -79,7 +79,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var targets = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
+                    var targets = _selection.Resolve(scope.Targets);
                     selected.UnionWith(targets.Select(target => target.Id));
                     CollectTargets(scope.Body, targets, selected);
                     if (scope.OnFailure is FailurePolicy.Rescue rescue)
@@ -143,7 +143,7 @@ internal sealed partial class PipelineRun(
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
         HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
-        var selected = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
+        var selected = _selection.Resolve(scope.Targets);
         var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
@@ -312,7 +312,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var selected = _selection.Intersect(scope.Targets.Resolve(request.Environment.Targets));
+                    var selected = _selection.Resolve(scope.Targets);
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
                     DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
                         selected.Select(target => target.Id), selectedHosts), path, reason);

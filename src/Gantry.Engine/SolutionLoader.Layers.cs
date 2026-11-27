@@ -5,53 +5,137 @@ namespace Gantry.Engine;
 
 public sealed partial class SolutionLoader
 {
-    private static void LoadProjects(string directory, ConfigValues inputs,
-        Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins)
+    private static IReadOnlyDictionary<string, EnvironmentConfig> LoadProjects(
+        string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source)
     {
-        var folders = Directory.GetDirectories(directory)
-            .Where(folder => !File.Exists(Path.Combine(folder, "env.yaml")))
-            .Order(StringComparer.Ordinal).ToArray();
-        foreach (var folder in folders)
+        var projects = new Dictionary<string, EnvironmentConfig>(StringComparer.Ordinal);
+        foreach (var folder in Directory.GetDirectories(directory).Order(StringComparer.Ordinal))
         {
-            var config = Path.Combine(folder, "config.yaml");
-            if (!File.Exists(config))
+            EnsureInsideEnvironment(folder, realRoot);
+            if (File.Exists(Path.Combine(folder, "env.yaml")))
                 continue;
 
-            Read(config, (file, root) =>
-            {
-                Keys(root, file, "inputs", "targets");
-                inputs.Merge(root, "inputs", file, ConfigLayer.Project);
-                var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
-                UniqueIds(entries, file, "target");
-                foreach (var entry in entries)
-                    MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Project);
-                return true;
-            });
-        }
-
-        foreach (var folder in folders)
-        {
-            var direct = Directory.EnumerateFiles(folder)
-                .Where(file => IsYaml(file) && Path.GetFileName(file) != "config.yaml");
+            var config = Path.Combine(folder, "config.yaml");
+            EnsureInsideEnvironment(config, realRoot);
+            var hasConfig = File.Exists(config);
             var hosts = Path.Combine(folder, "hosts");
-            if (!File.Exists(Path.Combine(folder, "config.yaml")) && !Directory.Exists(hosts))
-                direct = direct.Where(file => targets.ContainsKey(Path.GetFileNameWithoutExtension(file)));
+            EnsureInsideEnvironment(hosts, realRoot);
+            var hasHosts = Directory.Exists(hosts);
+            var targets = environment.Targets.ToDictionary(target => target.Id, StringComparer.Ordinal);
+            var directFiles = Directory.EnumerateFiles(folder)
+                .Where(file => IsYaml(file) && Path.GetFileName(file) != "config.yaml")
+                .Where(file => hasConfig || hasHosts || targets.ContainsKey(Path.GetFileNameWithoutExtension(file)))
+                .Order(StringComparer.Ordinal).ToArray();
+            if (!hasConfig && !hasHosts && directFiles.Length == 0)
+                continue;
 
-            foreach (var file in direct.Order(StringComparer.Ordinal))
+            var inputs = new ConfigValues();
+            inputs.Merge(environment.Inputs, environment.InputOrigins);
+            var targetOrigins = new Dictionary<string, ConfigOrigin>(source.Targets, StringComparer.Ordinal);
+            if (hasConfig)
+            {
+                Read(config, (file, root) =>
+                {
+                    Keys(root, file, "inputs", "targets");
+                    inputs.Merge(root, "inputs", file, ConfigLayer.Project);
+                    var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
+                    UniqueIds(entries, file, "target");
+                    foreach (var entry in entries)
+                        MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Project);
+                    return true;
+                });
+            }
+
+            foreach (var file in directFiles)
                 LoadHost(file);
-            if (Directory.Exists(hosts))
+            if (hasHosts)
             {
                 foreach (var file in Directory.EnumerateFiles(hosts).Where(IsYaml).Order(StringComparer.Ordinal))
                     LoadHost(file);
             }
+
+            var project = environment with
+            {
+                Inputs = inputs.Values,
+                InputOrigins = inputs.Origins,
+                Targets = targets.Values.ToArray()
+            };
+            EnvironmentSources.Add(project, source with { Targets = targetOrigins });
+            projects.Add(Path.GetFileName(folder), project);
+
+            void LoadHost(string path)
+            {
+                EnsureInsideEnvironment(path, realRoot);
+                Read(path, (file, root) =>
+                {
+                    MergeTarget(targets, targetOrigins, root, file, ConfigLayer.Target,
+                        Path.GetFileNameWithoutExtension(file));
+                    return true;
+                });
+            }
+        }
+        return projects;
+    }
+
+    private static void EnsureInsideEnvironment(string path, string realRoot)
+    {
+        var relative = Path.GetRelativePath(realRoot, ResolveRealPath(path));
+        if (Path.IsPathRooted(relative) || relative == ".." ||
+            relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new SolutionLoadException(new Diagnostic("ENVIRONMENT_PATH_ESCAPE", DiagnosticSeverity.Error,
+                "The symbolic link resolves outside the environment root.", path));
+        }
+    }
+
+    private static string ResolveRealPath(string path)
+    {
+        var links = 0;
+        try
+        {
+            var root = Path.GetPathRoot(path)!;
+            return Resolve(root, path[root.Length..]);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new SolutionLoadException(new Diagnostic("YAML_UNREADABLE", DiagnosticSeverity.Error,
+                "Could not resolve the environment path.", path));
         }
 
-        void LoadHost(string path) => Read(path, (file, root) =>
+        // Resolve each directory component before moving on, including components in link targets.
+        string Resolve(string current, string remainder)
         {
-            MergeTarget(targets, targetOrigins, root, file, ConfigLayer.Target,
-                Path.GetFileNameWithoutExtension(file));
-            return true;
-        });
+            foreach (var component in remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+                StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (component == ".")
+                    continue;
+                if (component == "..")
+                {
+                    current = Path.GetDirectoryName(current) ?? current;
+                    continue;
+                }
+
+                var candidate = Path.Combine(current, component);
+                FileSystemInfo entry = Directory.Exists(candidate) ? new DirectoryInfo(candidate) : new FileInfo(candidate);
+                if (entry.LinkTarget is { } target)
+                {
+                    if (++links > 64)
+                        throw new IOException("Too many symbolic links.");
+                    if (Path.IsPathRooted(target))
+                    {
+                        current = Path.GetPathRoot(target)!;
+                        target = target[current.Length..];
+                    }
+                    current = Resolve(current, target);
+                }
+                else
+                {
+                    current = candidate;
+                }
+            }
+            return current;
+        }
     }
 
     private static void MergeTarget(Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins,

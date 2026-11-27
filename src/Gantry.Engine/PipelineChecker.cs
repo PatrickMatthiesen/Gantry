@@ -84,7 +84,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
             foreach (var provider in environment.SecretProviders)
                 CheckProvider(provider);
-            if (_source?.EnvironmentSchema is { } environmentSchema)
+            if (environment.EnvironmentSchema is { } environmentSchema)
                 CheckSchema(environmentSchema, environment.Inputs, environment.InputOrigins, InputLocation);
             if (pipeline.Inputs is { } schema)
                 CheckInputs(schema);
@@ -92,14 +92,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             CheckInputSecrets();
             foreach (var target in selection.Targets)
             {
-                if (_source is null)
-                    continue;
-                foreach (var rule in _source.TargetSchemas)
+                foreach (var rule in environment.TargetSchemas)
                 {
                     if (string.IsNullOrEmpty(rule.Group) || target.Groups.Contains(rule.Group, StringComparer.Ordinal))
                     {
                         CheckSchema(rule.Schema, target.Variables, target.VariableOrigins,
-                            _source.Targets.GetValueOrDefault(target.Id) ?? InputLocation, target.Id);
+                            _source?.Targets.GetValueOrDefault(target.Id) ?? InputLocation, target.Id);
                     }
                 }
             }
@@ -120,7 +118,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         public void CheckInputs(InputSchema schema)
         {
             var fields = schema.Fields.Select(field => field.Name).ToHashSet(StringComparer.Ordinal);
-            var shared = _source?.EnvironmentSchema?.Fields.Select(field => field.Name)
+            var shared = environment.EnvironmentSchema?.Fields.Select(field => field.Name)
                 .ToHashSet(StringComparer.Ordinal);
             var inputs = shared is null || schema.AllowUnknownKeys
                 ? environment.Inputs
@@ -185,10 +183,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         IReadOnlyList<TargetHost> selected;
                         try
                         {
-                            var candidates = nested.Targets.Resolve(environment.Targets);
-                            if (candidates.Count == 0)
+                            selected = selection.Resolve(nested.Targets);
+                            if (selected.Count == 0 &&
+                                (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
                                 Error("SELECTOR_EMPTY", $"{path} selects no targets.");
-                            selected = selection.Intersect(candidates);
                         }
                         catch (InvalidOperationException)
                         {

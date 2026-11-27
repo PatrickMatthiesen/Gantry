@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -13,7 +14,7 @@ namespace Gantry.Tests;
 public sealed class EngineV02Tests
 {
     [Fact]
-    public void FolderEnvironmentMergesInputsAndTargetsInLayerOrder()
+    public void FolderEnvironmentMergesEachProjectWithTheSharedLayers()
     {
         using var files = new ConfigurationFiles();
         var solutionFile = files.Write(SolutionLoader.DefaultFileName, """
@@ -58,6 +59,8 @@ public sealed class EngineV02Tests
               tier: nested-host
             """);
         var webFile = files.Write("environments/home/web/config.yaml", """
+            inputs:
+              tier: web
             targets:
               - id: panel
                 address: panel.example.com
@@ -78,26 +81,35 @@ public sealed class EngineV02Tests
         Assert.True(environment.Protected);
         Assert.Equal(environmentFile, environment.SourceFile);
         Assert.Equal("solution", solution.Defaults["tier"]);
-        Assert.Equal("project", environment.Inputs["tier"]);
-        Assert.Equal(new ConfigOrigin(ConfigLayer.Project, metricsFile, 2), environment.InputOrigins["tier"]);
+        Assert.Equal("environment", environment.Inputs["tier"]);
+        Assert.Equal("inventory", Assert.Single(environment.Targets).Variables["tier"]);
+        var metrics = environment.ProjectConfigs["metrics"];
+        var web = environment.ProjectConfigs["web"];
+        Assert.Equal("project", metrics.Inputs["tier"]);
+        Assert.Equal(new ConfigOrigin(ConfigLayer.Project, metricsFile, 2), metrics.InputOrigins["tier"]);
+        Assert.Equal("web", web.Inputs["tier"]);
         Assert.Equal("environment", environment.Inputs["shared"]);
         Assert.Equal(new ConfigOrigin(ConfigLayer.Environment, environmentFile, 4), environment.InputOrigins["shared"]);
         Assert.Equal(true, environment.Inputs["defaultOnly"]);
         Assert.Equal(new ConfigOrigin(ConfigLayer.SolutionDefaults, solutionFile, 5), environment.InputOrigins["defaultOnly"]);
 
-        var panel = Assert.Single(environment.Targets, target => target.Id == "panel");
-        Assert.Equal(new[] { "inventory", "metrics", "web", "database" }, panel.Groups);
+        var panel = Assert.Single(metrics.Targets);
+        Assert.Equal(new[] { "inventory", "metrics", "database" }, panel.Groups);
         Assert.Equal("nested-host", panel.Variables["tier"]);
         Assert.Equal(new ConfigOrigin(ConfigLayer.Target, nestedHostFile, 3), panel.VariableOrigins["tier"]);
-        Assert.Equal("web", panel.Variables["merged"]);
-        Assert.Equal(new ConfigOrigin(ConfigLayer.Project, webFile, 8), panel.VariableOrigins["merged"]);
+        Assert.Equal("metrics", panel.Variables["merged"]);
+        Assert.Equal(new ConfigOrigin(ConfigLayer.Project, metricsFile, 8), panel.VariableOrigins["merged"]);
         Assert.Equal(true, panel.Variables["inlineOnly"]);
         Assert.Equal(new ConfigOrigin(ConfigLayer.Target, environmentFile, 12), panel.VariableOrigins["inlineOnly"]);
-        Assert.Empty(Assert.Single(environment.Targets, target => target.Id == "other").Variables);
+        var webPanel = Assert.Single(web.Targets, target => target.Id == "panel");
+        Assert.Equal(new[] { "inventory", "web" }, webPanel.Groups);
+        Assert.Equal("web", webPanel.Variables["merged"]);
+        Assert.Equal(new ConfigOrigin(ConfigLayer.Project, webFile, 10), webPanel.VariableOrigins["merged"]);
+        Assert.Empty(Assert.Single(web.Targets, target => target.Id == "other").Variables);
 
         File.Delete(nestedHostFile);
         var directOverride = Assert.Single(new SolutionLoader().LoadEnvironment(Path.GetDirectoryName(environmentFile)!)
-            .Targets, target => target.Id == "panel");
+            .ProjectConfigs["metrics"].Targets, target => target.Id == "panel");
         Assert.Equal("direct-host", directOverride.Variables["tier"]);
         Assert.Equal(new ConfigOrigin(ConfigLayer.Target, hostFile, 2), directOverride.VariableOrigins["tier"]);
     }
@@ -105,12 +117,11 @@ public sealed class EngineV02Tests
     [Theory]
     [InlineData("address", "wrong.example.com")]
     [InlineData("os", "windows")]
-    public void ConflictingTargetDetailsIdentifyTheLaterProject(string field, string value)
+    public void ProjectTargetCannotChangeTheSharedTargetAddressOrOs(string field, string value)
     {
         using var files = new ConfigurationFiles();
         files.Write(SolutionLoader.DefaultFileName, "name: test");
-        files.Write("environments/home/env.yaml", "name: home");
-        files.Write("environments/home/a/config.yaml", """
+        files.Write("environments/home/env.yaml", """
             targets:
               - id: panel
                 address: panel.example.com
@@ -129,6 +140,58 @@ public sealed class EngineV02Tests
         Assert.Equal(3, error.Diagnostic.Line);
         Assert.Contains($"conflicting {field}", error.Diagnostic.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("panel", error.Diagnostic.Message);
+    }
+
+    [Theory]
+    [InlineData("metrics", true)]
+    [InlineData("metrics/hosts", true)]
+    [InlineData("metrics/config.yaml", false)]
+    [InlineData("metrics/hosts/panel.yaml", false)]
+    [InlineData("env.yaml", false)]
+    public void EnvironmentRejectsSymlinksThatResolveOutsideItsRoot(string relative, bool directoryLink)
+    {
+        using var files = new ConfigurationFiles();
+        using var outside = new ConfigurationFiles();
+        var environment = files.Write("home/env.yaml", "name: home");
+        var link = Path.Combine(files.Root, "home", relative);
+        var payload = outside.Write("config.yaml", "inputs: {outside: true}");
+        if (relative == "env.yaml")
+            File.Delete(environment);
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        if (directoryLink)
+            Directory.CreateSymbolicLink(link, outside.Root);
+        else
+            File.CreateSymbolicLink(link, payload);
+
+        var error = Assert.Throws<SolutionLoadException>(() => new SolutionLoader().LoadEnvironment(Path.Combine(files.Root, "home")));
+
+        Assert.Equal("ENVIRONMENT_PATH_ESCAPE", error.Diagnostic.Code);
+        Assert.Equal(link, error.Diagnostic.FilePath);
+        Assert.Contains("outside the environment root", error.Diagnostic.Message);
+    }
+
+    [Fact]
+    public void EnvironmentResolvesRelativeSymlinkTargetsThroughLinkedDirectories()
+    {
+        using var files = new ConfigurationFiles();
+        using var outside = new ConfigurationFiles();
+        files.Write("home/env.yaml", "name: home");
+        files.Write("home/.config.yaml", "inputs: {local: true}");
+        outside.Write(".config.yaml", "inputs: {outside: true}");
+        outside.Write("nested/file", "");
+        var project = Directory.CreateDirectory(Path.Combine(files.Root, "home", "metrics")).FullName;
+        var config = Path.Combine(project, "config.yaml");
+        File.CreateSymbolicLink(config, "../.config.yaml");
+        var loader = new SolutionLoader();
+        var home = Path.Combine(files.Root, "home");
+        Assert.Equal(true, loader.LoadEnvironment(home).ProjectConfigs["metrics"].Inputs["local"]);
+
+        File.Delete(config);
+        Directory.CreateSymbolicLink(Path.Combine(project, "alias"), Path.Combine(outside.Root, "nested"));
+        File.CreateSymbolicLink(config, "alias/../.config.yaml");
+        var error = Assert.Throws<SolutionLoadException>(() => loader.LoadEnvironment(home));
+        Assert.Equal("ENVIRONMENT_PATH_ESCAPE", error.Diagnostic.Code);
+        Assert.Equal(config, error.Diagnostic.FilePath);
     }
 
     [Fact]
@@ -176,8 +239,8 @@ public sealed class EngineV02Tests
             """);
 
         var solution = new SolutionLoader().Load(files.Root);
-        var environment = Assert.Single(solution.Environments);
-        Assert.True(solution.EnvironmentSchema!.AllowUnknownKeys);
+        var environment = Assert.Single(solution.Environments).ProjectConfigs["metrics"];
+        Assert.True(environment.EnvironmentSchema!.AllowUnknownKeys);
         var result = await Engine().CheckAsync(new EngineRequest(EmptyPipeline, environment));
         Assert.False(result.Succeeded);
         AssertDiagnostic("INPUT_REQUIRED", "dnsDomain", root, 3);
@@ -186,6 +249,11 @@ public sealed class EngineV02Tests
         AssertDiagnostic("INPUT_FORMAT", "Target 'panel': Input 'region'", host, 3);
         AssertDiagnostic("INPUT_REQUIRED", "Target 'worker': Input 'ip'", root, 10);
         Assert.Equal(5, result.Diagnostics.Count);
+
+        var copy = environment with { Name = "copied" };
+        var copied = await Engine().CheckAsync(new EngineRequest(EmptyPipeline, copy));
+        Assert.Equal(result.Diagnostics.Select(diagnostic => (diagnostic.Code, diagnostic.Message)),
+            copied.Diagnostics.Select(diagnostic => (diagnostic.Code, diagnostic.Message)));
 
         var filtered = await Engine().CheckAsync(new EngineRequest(EmptyPipeline, environment) { TargetFilter = "panel" });
         Assert.Equal(4, filtered.Diagnostics.Count);
@@ -331,6 +399,52 @@ public sealed class EngineV02Tests
             Groups = groups,
             Variables = new Dictionary<string, object?> { ["fqdn"] = address }
         };
+    }
+
+    [Fact]
+    public async Task TargetFilterDisambiguatesSharePointHostForCheckPlanAndApply()
+    {
+        var transport = new InMemoryTargetTransport();
+        var a = transport.AddHost(new TargetHost("a", "a.example.com", TargetOs.Windows) { Groups = ["sharepoint"] });
+        var b = transport.AddHost(new TargetHost("b", "b.example.com", TargetOs.Windows) { Groups = ["sharepoint"] });
+        var environment = new EnvironmentConfig("home") { Targets = [a.Target, b.Target] };
+        var engine = Engine(transport);
+        var request = new EngineRequest(SharePointSessionPipeline.Build(), environment);
+
+        Assert.Equal("SELECTOR_CARDINALITY", Assert.Single((await engine.CheckAsync(request)).Diagnostics).Code);
+        var filtered = request with { TargetFilter = "a" };
+        Assert.True((await engine.CheckAsync(filtered)).Succeeded);
+        var plan = await engine.PlanAsync(filtered);
+        Assert.True(plan.Succeeded);
+        Assert.NotEmpty(plan.Steps);
+        Assert.All(plan.Steps, step => Assert.Equal("a", step.TargetId));
+        var apply = await engine.ApplyAsync(filtered);
+        Assert.True(apply.Succeeded);
+        Assert.NotEmpty(apply.Steps);
+        Assert.All(apply.Steps, step => Assert.Equal("a", step.TargetId));
+        Assert.Empty(b.Sessions);
+    }
+
+    [Fact]
+    public async Task TargetFilterCannotSkipPelicanPanelPreflight()
+    {
+        var transport = new InMemoryTargetTransport();
+        var panel = transport.AddHost(new TargetHost("panel01", "panel.example.com", TargetOs.Linux) { Groups = ["panel"] });
+        var wings = transport.AddHost(new TargetHost("wings01", "wings.example.com", TargetOs.Linux) { Groups = ["wings"] });
+        var environment = new EnvironmentConfig("home") { Targets = [panel.Target, wings.Target] };
+        var engine = Engine(transport);
+        var request = new EngineRequest(PelicanUpdatePipeline.Build(), environment);
+
+        Assert.True((await engine.CheckAsync(request)).Succeeded);
+        var filtered = request with { TargetFilter = "wings*" };
+        Assert.Contains((await engine.CheckAsync(filtered)).Diagnostics, IsPreflightFailure);
+        Assert.Contains((await engine.PlanAsync(filtered)).Diagnostics, IsPreflightFailure);
+        Assert.Contains((await engine.ApplyAsync(filtered)).Diagnostics, IsPreflightFailure);
+        Assert.Empty(panel.Sessions);
+        Assert.Empty(wings.Sessions);
+
+        static bool IsPreflightFailure(Diagnostic diagnostic) => diagnostic.Code == "SELECTOR_CARDINALITY" &&
+            diagnostic.Message.Contains("Preflight Pelican update", StringComparison.Ordinal);
     }
 
     private static Pipeline EmptyPipeline { get; } = new("check", []);
