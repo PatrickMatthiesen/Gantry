@@ -492,9 +492,12 @@ public sealed class CliTests
                 "--pipeline", MetricsServicePipeline.Name, "--json"], console: ConsoleFor(terminal), jsonOutput: output);
 
             Assert.Equal(1, exit);
-            Assert.Contains(environment, output.ToString());
-            Assert.Contains(expected, output.ToString());
-            Assert.Contains($"\"line\":{line}", output.ToString());
+            using var document = JsonDocument.Parse(output.ToString());
+            var diagnostics = document.RootElement.GetProperty("diagnostics").EnumerateArray().ToArray();
+            Assert.Contains(diagnostics, diagnostic =>
+                diagnostic.GetProperty("filePath").GetString() == Path.GetFullPath(environment) &&
+                diagnostic.GetProperty("message").GetString()!.Contains(expected, StringComparison.Ordinal) &&
+                diagnostic.GetProperty("line").GetInt32() == line);
         }
         finally
         {

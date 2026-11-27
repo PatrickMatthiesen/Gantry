@@ -153,7 +153,7 @@ public sealed class EngineV02Tests
         using var files = new ConfigurationFiles();
         using var outside = new ConfigurationFiles();
         var environment = files.Write("home/env.yaml", "name: home");
-        var link = Path.Combine(files.Root, "home", relative);
+        var link = Path.GetFullPath(Path.Combine(files.Root, "home", relative));
         var payload = outside.Write("config.yaml", "inputs: {outside: true}");
         if (relative == "env.yaml")
             File.Delete(environment);
@@ -181,14 +181,14 @@ public sealed class EngineV02Tests
         outside.Write("nested/file", "");
         var project = Directory.CreateDirectory(Path.Combine(files.Root, "home", "metrics")).FullName;
         var config = Path.Combine(project, "config.yaml");
-        File.CreateSymbolicLink(config, "../.config.yaml");
+        File.CreateSymbolicLink(config, Path.Combine("..", ".config.yaml"));
         var loader = new SolutionLoader();
         var home = Path.Combine(files.Root, "home");
         Assert.Equal(true, loader.LoadEnvironment(home).ProjectConfigs["metrics"].Inputs["local"]);
 
         File.Delete(config);
         Directory.CreateSymbolicLink(Path.Combine(project, "alias"), Path.Combine(outside.Root, "nested"));
-        File.CreateSymbolicLink(config, "alias/../.config.yaml");
+        File.CreateSymbolicLink(config, Path.Combine("alias", "..", ".config.yaml"));
         var error = Assert.Throws<SolutionLoadException>(() => loader.LoadEnvironment(home));
         Assert.Equal("ENVIRONMENT_PATH_ESCAPE", error.Diagnostic.Code);
         Assert.Equal(config, error.Diagnostic.FilePath);
@@ -458,7 +458,7 @@ public sealed class EngineV02Tests
 
         public string Write(string name, string text)
         {
-            var path = Path.Combine(Root, name);
+            var path = Path.GetFullPath(Path.Combine(Root, name));
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             File.WriteAllText(path, text);
             return path;
