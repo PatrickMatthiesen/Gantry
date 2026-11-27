@@ -59,6 +59,8 @@ public sealed class EndToEndIntegrationTests
             var console = AnsiConsole.Create(new AnsiConsoleSettings
             {
                 Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
                 Out = new AnsiConsoleOutput(terminal),
                 Interactive = InteractionSupport.No
             });

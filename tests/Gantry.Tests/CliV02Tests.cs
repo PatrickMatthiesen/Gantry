@@ -304,6 +304,7 @@ public sealed class CliV02Tests
             {
                 Ansi = AnsiSupport.No,
                 ColorSystem = ColorSystemSupport.NoColors,
+                Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
                 Interactive = InteractionSupport.No,
                 Out = new AnsiConsoleOutput(terminal)
             });
