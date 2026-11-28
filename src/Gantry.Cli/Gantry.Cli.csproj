@@ -10,4 +10,7 @@
   <ItemGroup>
     <ProjectReference Include="../Gantry.Host/Gantry.Host.csproj" />
   </ItemGroup>
+  <ItemGroup Condition="'$(GantryStandaloneRelease)' == 'true' And '$(PublishSingleFile)' == 'true'">
+    <AssemblyMetadata Include="GantryStandaloneRelease" Value="true" />
+  </ItemGroup>
 </Project>

@@ -75,6 +75,7 @@ jobs:
             output="artifacts/publish/$rid"
             dotnet publish src/Gantry.Cli -c Release -r "$rid" --self-contained true \
               -p:Version="$VERSION" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+              -p:GantryStandaloneRelease=true \
               -o "$output"
             cp LICENSE "$output/"
             archive="gantry-$VERSION-$rid"

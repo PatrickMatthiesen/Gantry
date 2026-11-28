@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using Gantry.Engine;
+using Spectre.Console.Cli;
 
 namespace Gantry.Cli;
 
@@ -16,6 +17,9 @@ internal static class ProjectLauncher
     public static Task<int> RunAsync(string[] args) =>
         Program.WithConsoleCancellationAsync(async token =>
         {
+            if (args is ["--apply-staged-update", ..])
+                return await WindowsUpdate.RunHelperAsync(args[1..], token);
+
             if (Environment.GetEnvironmentVariable(DelegatedVariable) != "1" &&
                 args is ["check" or "list" or "plan" or "apply", ..] &&
                 TryGetSolutionOption(args, out var solution))
@@ -24,7 +28,12 @@ internal static class ProjectLauncher
                 if (await TryLaunchAsync(solution, args, token) is { } exitCode)
                     return exitCode;
             }
-            return await Program.RunAsync(args, cancellationToken: token);
+            return await Program.RunWithConfigurationAsync(args, config =>
+            {
+                if (UpdateCommand.InstalledVersion is { } version)
+                    config.SetApplicationVersion(version);
+                config.AddCommand<UpdateCommand>("update").WithDescription("Update to the latest stable Gantry release.");
+            }, cancellationToken: token);
         });
 
     private static bool TryGetSolutionOption(string[] args, out string? solution)
