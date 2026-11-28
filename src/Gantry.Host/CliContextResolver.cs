@@ -9,7 +9,12 @@ internal sealed record ResolvedEnvironment(EnvironmentConfig Environment, string
 
 internal static class CliContextResolver
 {
-    public static string ResolveSolution(string? solution, string workingDirectory)
+    public static string ResolveSolution(string? solution, string workingDirectory) =>
+        FindSolution(solution, workingDirectory) ?? throw Error("SOLUTION_NOT_FOUND",
+            "No gantry.solution.yaml or gantry.solution.yml was found in the current directory or its parents.",
+            suggestion: "Pass --solution <path>.");
+
+    public static string? FindSolution(string? solution, string workingDirectory)
     {
         if (solution is not null)
             return Path.GetFullPath(solution, workingDirectory);
@@ -25,9 +30,7 @@ internal static class CliContextResolver
                 return yml;
         }
 
-        throw Error("SOLUTION_NOT_FOUND",
-            "No gantry.solution.yaml or gantry.solution.yml was found in the current directory or its parents.",
-            suggestion: "Pass --solution <path>.");
+        return null;
     }
 
     public static string ResolvePipeline(string? positional, string? option, bool useHomelabAliases = true)

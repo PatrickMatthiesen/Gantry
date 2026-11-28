@@ -1,1 +1,3 @@
-return await Gantry.Cli.Program.Main(args);
+using Gantry.Cli;
+
+return await ProjectLauncher.RunAsync(args);

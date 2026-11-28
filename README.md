@@ -49,14 +49,18 @@ static Pipeline Build(IReadOnlyDictionary<string, object?> inputs) =>
             scope.ExecWrite(new ShellCommand($"echo {new PipelineInputs(inputs).Get("count", 1L)}"))));
 ```
 
-Keep a `gantry.solution.yaml` with your environments and targets. The host uses the registered names for `list`, `check`, `plan`, and `apply`. It discovers the manifest in the current directory or its parents. Use `--solution` to pass an explicit path. The `project` argument selects overrides under the matching environment subfolder. To register a pipeline that takes no inputs, pass a parameterless factory.
+Keep a `gantry.solution.yaml` with your environments and targets. Declare your console project with `projects: [MyPipelines.csproj]`. The project path is relative to the manifest. The `gantry` tool discovers the manifest in the current directory or its parents. Use `--solution` to pass an explicit path.
+
+Install the CLI with `dotnet tool install --global Gantry.Cli`. Gantry builds and launches your project with the original CLI arguments. It reuses an up-to-date build after YAML-only edits.
 
 ```sh
-dotnet run -- list
-dotnet run -- check example --explain
-dotnet run -- plan example --demo
-dotnet run -- apply example --env dev --demo
+gantry list
+gantry check example --explain
+gantry plan example --demo
+gantry apply example --env dev --demo
 ```
+
+The `project` argument to `AddPipeline` selects overrides under the matching environment subfolder. To register a pipeline that takes no inputs, pass a parameterless factory.
 
 Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID. Demo mode simulates targets in memory and does not call configured secret providers.
 

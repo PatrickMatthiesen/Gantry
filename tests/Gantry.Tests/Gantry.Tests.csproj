@@ -4,6 +4,7 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../src/Gantry.Cli/Gantry.Cli.csproj" />
     <ProjectReference Include="../../src/Gantry.Core/Gantry.Core.csproj" />
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />

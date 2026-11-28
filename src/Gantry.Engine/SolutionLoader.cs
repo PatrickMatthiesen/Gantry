@@ -43,21 +43,7 @@ public sealed partial class SolutionLoader
             var environments = Optional(root, "environments") is { } entries
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
                 : FindEnvironments(directory);
-            var projectNodes = Optional(root, "projects") ?? Optional(root, "pipelineProjects");
-            if (Optional(root, "projects") is not null && Optional(root, "pipelineProjects") is not null)
-                throw Invalid(file, Line(projectNodes!.Start), "Use one project list.");
-            var projects = projectNodes is null ? [] : Sequence(projectNodes, file).Select(node =>
-            {
-                var declared = NonEmpty(node, file);
-                try
-                {
-                    return new ProjectEntry(declared, Path.GetFullPath(declared, directory), file, Line(node.Start));
-                }
-                catch (ArgumentException)
-                {
-                    throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
-                }
-            }).ToArray();
+            var projects = ReadProjects(file, root);
             var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas,
                 proxies)).ToArray();
             var names = new HashSet<string>(StringComparer.Ordinal);
@@ -85,6 +71,31 @@ public sealed partial class SolutionLoader
 
     public IReadOnlyList<ProjectEntry> ProjectEntries(SolutionManifest solution) =>
         Projects.TryGetValue(solution, out var entries) ? entries : [];
+
+    public IReadOnlyList<ProjectEntry> LoadProjectEntries(string path) =>
+        Read(Directory.Exists(path) ? Path.Combine(path, DefaultFileName) : path, ReadProjects);
+
+    private static IReadOnlyList<ProjectEntry> ReadProjects(string file, YamlMappingNode root)
+    {
+        var projects = Optional(root, "projects");
+        var legacyProjects = Optional(root, "pipelineProjects");
+        if (projects is not null && legacyProjects is not null)
+            throw Invalid(file, Line(projects.Start), "Use one project list.");
+        var nodes = projects ?? legacyProjects;
+        var directory = Path.GetDirectoryName(file)!;
+        return nodes is null ? [] : Sequence(nodes, file).Select(node =>
+        {
+            var declared = NonEmpty(node, file);
+            try
+            {
+                return new ProjectEntry(declared, Path.GetFullPath(declared, directory), file, Line(node.Start));
+            }
+            catch (ArgumentException)
+            {
+                throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
+            }
+        }).ToArray();
+    }
 
     public EnvironmentConfig LoadEnvironment(string path) => LoadEnvironment(path, new ConfigValues(), null, [], new());
 

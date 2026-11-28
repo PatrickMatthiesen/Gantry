@@ -277,7 +277,7 @@ internal sealed class CommandRuntime(
         return result;
     }
 
-    private static bool DeclaresHomelabRegistry(string projectPath)
+    internal static bool DeclaresHomelabRegistry(string projectPath)
     {
         try
         {
