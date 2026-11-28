@@ -150,10 +150,18 @@ internal sealed class UpdateCommand : AsyncCommand
             return null;
 
         var home = Environment.GetEnvironmentVariable("HOME");
-        var installed = OperatingSystem.IsWindows() ? WindowsUpdate.GetInstalledPath() :
-            home is not null && Path.IsPathFullyQualified(home)
-                ? Path.GetFullPath(Path.Combine(home, ".gantry", "bin", "gantry"))
-                : null;
+        string? installed;
+        try
+        {
+            installed = OperatingSystem.IsWindows() ? WindowsUpdate.GetInstalledPath() :
+                home is not null && Path.IsPathFullyQualified(home)
+                    ? Path.GetFullPath(Path.Combine(home, ".gantry", "bin", "gantry"))
+                    : null;
+        }
+        catch (Exception exception) when (exception is DirectoryNotFoundException or FileNotFoundException)
+        {
+            return null;
+        }
         if (installed is null)
             return null;
         if (!IsRegularExecutable(installed))

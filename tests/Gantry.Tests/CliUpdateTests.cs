@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Gantry.Cli;
 using Spectre.Console;
 using Xunit;
@@ -132,7 +133,8 @@ public sealed class CliUpdateTests : IDisposable
     {
         var result = await RunLauncherAsync("update", "--help");
         Assert.True(result.ExitStatus.ExitCode == 0, result.StandardError);
-        Assert.Contains("gantry update", result.StandardOutput);
+        var help = Regex.Replace(result.StandardOutput, @"\x1b\[[0-9;]*m", "");
+        Assert.Contains("gantry update", help);
 
         using var writer = new StringWriter();
         var console = AnsiConsole.Create(new AnsiConsoleSettings
@@ -169,7 +171,7 @@ public sealed class CliUpdateTests : IDisposable
         var result = await RunLauncherAsync("--apply-staged-update", "invalid-helper.exe", StagedPath);
 
         Assert.NotEqual(0, result.ExitStatus.ExitCode);
-        Assert.Contains("Gantry could not apply the scheduled Windows update.", result.StandardError);
+        Assert.Contains("Invalid Windows update helper arguments.", result.StandardError);
         Assert.Equal(StagedPath, Assert.Single(_directory.EnumerateFileSystemInfos()).FullName);
         Assert.Equal(Executable, await File.ReadAllBytesAsync(StagedPath));
     }

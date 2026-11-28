@@ -149,11 +149,8 @@ internal static class WindowsUpdate
         var committed = false;
         try
         {
-            var destination = GetInstalledPath();
-            var directory = Path.GetDirectoryName(destination)!;
             if (helperArgs is not [var helperName, var stageName, var pid, var start, var original, var staged, var release]
                 || !HasUpdateName(helperName, HelperPrefix, ".exe")
-                || !SamePath(CanonicalProcessPath(Environment.ProcessPath), Path.Combine(directory, helperName))
                 || !HasUpdateName(stageName, StagePrefix, ".staged")
                 || !int.TryParse(pid, NumberStyles.None, CultureInfo.InvariantCulture, out var parentId)
                 || parentId <= 0 || parentId == Environment.ProcessId
@@ -163,6 +160,11 @@ internal static class WindowsUpdate
             {
                 throw new IOException("Invalid Windows update helper arguments.");
             }
+
+            var destination = GetInstalledPath();
+            var directory = Path.GetDirectoryName(destination)!;
+            if (!SamePath(CanonicalProcessPath(Environment.ProcessPath), Path.Combine(directory, helperName)))
+                throw new IOException("The Windows update helper must run from the Gantry installation directory.");
 
             var originalHash = Convert.FromHexString(original);
             var stagedHash = Convert.FromHexString(staged);
