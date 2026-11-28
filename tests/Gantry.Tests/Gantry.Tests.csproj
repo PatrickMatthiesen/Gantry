@@ -8,7 +8,7 @@
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../../src/Gantry.Engine/Gantry.Engine.csproj" />
-    <ProjectReference Include="../../src/Gantry.Cli/Gantry.Cli.csproj" />
+    <ProjectReference Include="../../src/Gantry.Host/Gantry.Host.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />

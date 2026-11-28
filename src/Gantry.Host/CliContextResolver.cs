@@ -30,10 +30,10 @@ internal static class CliContextResolver
             suggestion: "Pass --solution <path>.");
     }
 
-    public static string ResolvePipeline(string? positional, string? option)
+    public static string ResolvePipeline(string? positional, string? option, bool useHomelabAliases = true)
     {
-        var argument = CanonicalName(positional);
-        var named = CanonicalName(option);
+        var argument = useHomelabAliases ? CanonicalName(positional) : positional;
+        var named = useHomelabAliases ? CanonicalName(option) : option;
         if (argument is not null && named is not null && argument != named)
             throw Error("PIPELINE_CONFLICT", "The pipeline argument and --pipeline select different pipelines.");
 

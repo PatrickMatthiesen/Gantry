@@ -1,17 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AssemblyName>gantry</AssemblyName>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>gantry</ToolCommandName>
     <GantryPipelineRegistry>homelab</GantryPipelineRegistry>
+    <Description>The Gantry command-line tool for validating, planning, and applying pipelines.</Description>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
-  </ItemGroup>
-  <ItemGroup>
-    <ProjectReference Include="../Gantry.Engine/Gantry.Engine.csproj" />
-    <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
-    <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
-    <PackageReference Include="Spectre.Console" />
-    <PackageReference Include="Spectre.Console.Cli" />
-    <PackageReference Include="YamlDotNet" />
+    <ProjectReference Include="../Gantry.Host/Gantry.Host.csproj" />
   </ItemGroup>
 </Project>

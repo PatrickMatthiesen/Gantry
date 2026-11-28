@@ -1,4 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>SSH transport for Gantry automation on Linux and Windows targets.</Description>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
   </ItemGroup>

@@ -1,12 +1,12 @@
 using System.Diagnostics;
 using System.Xml;
 using System.Xml.Linq;
-using Gantry.Core.Dsl;
-using Gantry.Engine;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Engine;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -81,18 +81,24 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
         Task.FromResult(((CommandRuntime)context.Data!).List(settings));
 }
 
-internal sealed class CommandRuntime(
-    IGantryServiceFactory factory, GantryServiceFactory demoFactory, IAnsiConsole console, TextWriter output)
-{
-    private sealed record PipelineRegistration(string Project, Func<PipelineInputs, Pipeline> Build);
+internal sealed record PipelineRegistration(
+    string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
 
+internal sealed class CommandRuntime(
+    IGantryServiceFactory factory, GantryServiceFactory demoFactory, IAnsiConsole console, TextWriter output,
+    IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null)
+{
     private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
         new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal)
         {
-            [AdGuardRewritesPipeline.Name] = new("adguard", AdGuardRewritesPipeline.BuildFromInputs),
-            [MetricsServicePipeline.Name] = new("metrics", MetricsServicePipeline.BuildFromInputs),
-            [PelicanUpdatePipeline.Name] = new("pelican", PelicanUpdatePipeline.BuildFromInputs),
-            [SharePointSessionPipeline.Name] = new("sharepoint", SharePointSessionPipeline.BuildFromInputs)
+            [AdGuardRewritesPipeline.Name] = new("adguard",
+                inputs => AdGuardRewritesPipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
+            [MetricsServicePipeline.Name] = new("metrics",
+                inputs => MetricsServicePipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
+            [PelicanUpdatePipeline.Name] = new("pelican",
+                inputs => PelicanUpdatePipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
+            [SharePointSessionPipeline.Name] = new("sharepoint",
+                inputs => SharePointSessionPipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema)
         };
 
     private readonly SolutionLoader _loader = new();
@@ -145,19 +151,26 @@ internal sealed class CommandRuntime(
                 terminal.RenderEnvironment(resolution);
 
             CliContextResolver.RequireExplicitApplyEnvironment(phase, resolution, settings.Environment is not null);
-            var pipelineName = CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline);
+            var pipelineName = CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline,
+                useHomelabAliases: pipelines is null);
             var registry = PipelineFactories(solution);
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
 
-            environment = environment.ProjectConfigs.GetValueOrDefault(registration.Project) ?? environment;
-            var validated = PipelineChecker.ValidateInputs(environment, HomelabInputs.Schema);
-            if (!validated.IsValid)
-                return RenderDiagnostics(validated.Diagnostics);
+            if (registration.Project is { } project)
+                environment = environment.ProjectConfigs.GetValueOrDefault(project) ?? environment;
+            if (registration.Schema is { } schema)
+            {
+                var validated = PipelineChecker.ValidateInputs(environment, schema);
+                if (!validated.IsValid)
+                    return RenderDiagnostics(validated.Diagnostics);
+            }
             Pipeline pipeline;
             try
             {
-                pipeline = registration.Build(new PipelineInputs(environment.Inputs)) with { Inputs = HomelabInputs.Schema };
+                pipeline = registration.Build(environment.Inputs);
+                if (registration.Schema is { } registeredSchema)
+                    pipeline = pipeline with { Inputs = registeredSchema };
             }
             catch (PipelineInputException exception)
             {
@@ -243,6 +256,9 @@ internal sealed class CommandRuntime(
 
     private IReadOnlyDictionary<string, PipelineRegistration> PipelineFactories(SolutionManifest solution)
     {
+        if (pipelines is not null)
+            return pipelines;
+
         var result = new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal);
         foreach (var project in _loader.ProjectEntries(solution))
         {

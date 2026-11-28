@@ -1,1 +1,5 @@
-<Project Sdk="Microsoft.NET.Sdk" />
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Gantry's configuration model, pipeline DSL, and execution interfaces.</Description>
+  </PropertyGroup>
+</Project>

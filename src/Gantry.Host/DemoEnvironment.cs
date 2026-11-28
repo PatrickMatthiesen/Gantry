@@ -22,14 +22,19 @@ internal sealed class DemoEnvironment
         [TargetOs.Windows] = []
     };
     private readonly (string Id, TargetOs Os)[] _inventory;
+    private readonly bool _homelab;
 
-    public DemoEnvironment(EnvironmentConfig environment)
+    public DemoEnvironment(EnvironmentConfig environment, bool homelab)
     {
         _inventory = Inventory(environment);
+        _homelab = homelab;
         foreach (var target in environment.Targets)
         {
             var host = _transport.AddHost(target);
             _hosts[target.Os].Add(host);
+            if (!_homelab)
+                continue;
+
             if (target.Os == TargetOs.Linux)
             {
                 host.Files["/opt/AdGuardHome/AdGuardHome.yaml"] = "filtering: {rewrites: []}\n"u8.ToArray();
@@ -46,8 +51,12 @@ internal sealed class DemoEnvironment
 
     public bool MatchesInventory(EnvironmentConfig environment) => _inventory.SequenceEqual(Inventory(environment));
 
-    public GantryEngine CreateEngine(EnvironmentConfig environment, bool skipSecrets)
+    public GantryEngine CreateEngine(EnvironmentConfig environment, bool skipSecrets,
+        Func<SecretProviderConfig, SecretProviderValidationError?> validateProvider)
     {
+        if (!_homelab)
+            return new GantryEngine(_transport, new CompositeSecretResolver([]), skipSecrets, validateProvider);
+
         var inputs = new PipelineInputs(environment.Inputs);
         var secret = inputs.Get("metricsSecret", MetricsServicePipeline.DefaultSecret);
         var wingsVersion = inputs.Get("pelicanWingsVersion", "1.0.0");
@@ -61,7 +70,7 @@ internal sealed class DemoEnvironment
             config.Id == secret.Provider
                 ? new Dictionary<string, string> { [secret.Key] = """{"token":"gantry-demo-metrics-token"}""" }
                 : new Dictionary<string, string>()));
-        return new GantryEngine(_transport, new CompositeSecretResolver(providers), skipSecrets, GantryServiceFactory.ValidateSecretProvider);
+        return new GantryEngine(_transport, new CompositeSecretResolver(providers), skipSecrets, validateProvider);
     }
 
     public Pipeline PipelineFor(Pipeline pipeline) => pipeline with { Body = [.. pipeline.Body.Select(Prepare)] };

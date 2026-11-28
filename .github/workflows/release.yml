@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version. Leave blank to use the selected tag.
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Resolve release version
+        id: release
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version="${REQUESTED_VERSION#v}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+            if [[ -n "$version" && "$version" != "$tag_version" ]]; then
+              echo "::error::The requested version must match the selected tag."
+              exit 1
+            fi
+            version="$tag_version"
+          fi
+
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Select a version tag or enter a version such as 0.1.0-preview.1."
+            exit 1
+          fi
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "::error::Release tags must start with v."
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$tag" &&
+             [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::Tag $tag already points to a different commit."
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: dotnet test tests/Gantry.Tests
+
+      - name: Pack NuGet packages
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: dotnet pack -c Release -p:Version="$VERSION" -o artifacts/packages
+
+      - name: Build release archives
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          mkdir -p artifacts/release
+          for rid in linux-x64 win-x64 osx-arm64; do
+            output="artifacts/publish/$rid"
+            dotnet publish src/Gantry.Cli -c Release -r "$rid" --self-contained true \
+              -p:Version="$VERSION" -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+              -o "$output"
+            cp LICENSE "$output/"
+            archive="gantry-$VERSION-$rid"
+            if [[ "$rid" == win-* ]]; then
+              (cd "$output" && python3 -m zipfile -c "../../release/$archive.zip" gantry.exe LICENSE)
+            else
+              tar -czf "artifacts/release/$archive.tar.gz" -C "$output" gantry LICENSE
+            fi
+          done
+          cd artifacts/release
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+
+      - name: Publish to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          config="$(mktemp "$RUNNER_TEMP/gantry-nuget.XXXXXX")"
+          trap 'rm -f "$config"' EXIT
+          printf '%s\n' '<configuration />' > "$config"
+          dotnet nuget add source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" \
+            --name github --username "$GITHUB_ACTOR" --password "$GITHUB_TOKEN" \
+            --store-password-in-clear-text --configfile "$config"
+          dotnet nuget push 'artifacts/packages/*.nupkg' --skip-duplicate --no-symbols \
+            --source github --api-key "$GITHUB_TOKEN" --configfile "$config"
+
+      - name: Publish to NuGet.org
+        if: ${{ env.NUGET_API_KEY != '' }}
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push 'artifacts/packages/*.nupkg' --skip-duplicate \
+            --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          assets=(artifacts/release/* artifacts/packages/*.nupkg)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            release_flags=(--target "$(git rev-parse HEAD)" --generate-notes)
+            if [[ "$VERSION" == *-* ]]; then
+              release_flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${assets[@]}" "${release_flags[@]}"
+          fi

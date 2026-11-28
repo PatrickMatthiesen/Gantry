@@ -30,6 +30,36 @@ dotnet run --project ../../src/Gantry.Cli -- apply metrics-service --env home --
 
 The homelab manifest registers its pipeline project relative to `gantry.solution.yaml` and uses a 4-layer folder environment under [environments/home/env.yaml](samples/homelab/environments/home/env.yaml) with per-project overrides (`adguard/`, `pelican/`, `metrics/`, `sharepoint/`) plus a second `lab` environment under [environments/lab/env.yaml](samples/homelab/environments/lab/env.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
 
+## Using Gantry in your own repo with `Gantry.Host`
+
+Add the `Gantry.Host` NuGet package to a .NET 11 console project. Register your pipelines in `Program.cs`:
+
+```csharp
+using Gantry.Core.Dsl;
+using Gantry.Core.Ir;
+using Gantry.Host;
+
+return await GantryHost.CreateBuilder(args)
+    .AddPipeline("example", Build, project: "example")
+    .RunAsync();
+
+static Pipeline Build(IReadOnlyDictionary<string, object?> inputs) =>
+    PipelineBuilder.Build("example", pipeline =>
+        pipeline.Scope(new AllTargets(), scope =>
+            scope.ExecWrite(new ShellCommand($"echo {new PipelineInputs(inputs).Get("count", 1L)}"))));
+```
+
+Keep a `gantry.solution.yaml` with your environments and targets. The host uses the registered names for `list`, `check`, `plan`, and `apply`. It discovers the manifest in the current directory or its parents. Use `--solution` to pass an explicit path. The `project` argument selects overrides under the matching environment subfolder. To register a pipeline that takes no inputs, pass a parameterless factory.
+
+```sh
+dotnet run -- list
+dotnet run -- check example --explain
+dotnet run -- plan example --demo
+dotnet run -- apply example --env dev --demo
+```
+
+Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID. Demo mode simulates targets in memory and does not call configured secret providers.
+
 ## Project interfaces
 
 | Project | Core interfaces |
@@ -37,7 +67,7 @@ The homelab manifest registers its pipeline project relative to `gantry.solution
 | Gantry.Transport.Ssh | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
 | Gantry.Secrets | [ISecretProvider, ISecretResolver, and SecretLease](src/Gantry.Core/Abstractions/Secrets.cs) |
 | Gantry.Engine | [IGantryEngine and result types](src/Gantry.Core/Abstractions/Engine.cs), [IR](src/Gantry.Core/Ir), [IValueReader](src/Gantry.Core/Ir/ValueRef.cs) |
-| Gantry.Cli | [IGantryEngine and ExecutionEvent](src/Gantry.Core/Abstractions/Engine.cs), [configuration model](src/Gantry.Core/Model/Configuration.cs) |
+| Gantry.Host | [GantryHost and GantryHostBuilder](src/Gantry.Host/GantryHost.cs) |
 
 - The engine resolves selectors against the environment inventory. It waits for a scope's cohort before starting the next sibling. The inventory order determines batch and serial order.
 - Output handles use reference identity. The engine resolves a handle in the current target and execution scope. An output that depends on an apply-only operation is deferred during planning. Don't infer a runtime value from the handle's name.
