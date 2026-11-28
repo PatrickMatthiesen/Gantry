@@ -6,8 +6,6 @@ targets:
   - id: dns01
     address: dns01.home.arpa
     os: linux
-    user: gantry
-    elevate: true
     groups: [adguard]
     variables:
       ip: 192.168.1.10

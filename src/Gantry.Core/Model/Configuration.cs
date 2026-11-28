@@ -8,7 +8,8 @@ public enum ConfigLayer
     Environment,
     Project,
     Target,
-    Cli
+    Cli,
+    ProjectEnv
 }
 
 /// <summary>Identifies the source of a winning value. File line numbers are one-based.</summary>
@@ -87,6 +88,7 @@ public sealed record SolutionManifest(string Name)
 {
     public const string DefaultFileName = "gantry.solution.yaml";
 
+    public string? Host { get; init; }
     public string? DefaultEnvironment { get; init; }
     public IReadOnlyDictionary<string, SshProxyConfig> SshProxies { get; init; } =
         ImmutableDictionary<string, SshProxyConfig>.Empty;

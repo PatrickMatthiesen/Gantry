@@ -1,5 +1,7 @@
 name: home
 protected: true
+defaultUser: gantry
+defaultElevate: true
 inputs:
   dnsDomain: home.arpa
 secretProviders:

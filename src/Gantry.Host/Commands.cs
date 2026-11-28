@@ -39,6 +39,8 @@ internal class PipelineOptions : SolutionOptions
     public string? Target { get; init; }
 }
 
+internal sealed class ShowOptions : PipelineOptions;
+
 internal sealed class CheckOptions : PipelineOptions
 {
     [CommandOption("--explain")]
@@ -60,6 +62,12 @@ internal sealed class ApplyOptions : PipelineOptions
 internal sealed class CheckCommand : AsyncCommand<CheckOptions>
 {
     public override Task<int> ExecuteAsync(CommandContext context, CheckOptions settings, CancellationToken cancellationToken) =>
+        ((CommandRuntime)context.Data!).RunAsync(ExecutionPhase.Check, settings, cancellationToken);
+}
+
+internal sealed class ShowCommand : AsyncCommand<ShowOptions>
+{
+    public override Task<int> ExecuteAsync(CommandContext context, ShowOptions settings, CancellationToken cancellationToken) =>
         ((CommandRuntime)context.Data!).RunAsync(ExecutionPhase.Check, settings, cancellationToken);
 }
 
@@ -135,6 +143,7 @@ internal sealed class CommandRuntime(
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
         var progress = new ExecutionProgress(settings.Json ? json : terminal);
+        var show = settings is ShowOptions;
         string? solutionDirectory = null;
 
         try
@@ -151,9 +160,15 @@ internal sealed class CommandRuntime(
                 terminal.RenderEnvironment(resolution);
 
             CliContextResolver.RequireExplicitApplyEnvironment(phase, resolution, settings.Environment is not null);
-            var pipelineName = CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline,
-                useHomelabAliases: pipelines is null);
+            var pipelineName = show && settings.PipelineArgument is null && settings.Pipeline is null
+                ? null
+                : ResolvePipeline();
             var registry = PipelineFactories(solution);
+            pipelineName ??= registry.Count == 1 ? registry.Keys.Single() : ResolvePipeline();
+
+            string ResolvePipeline() => CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline,
+                useHomelabAliases: pipelines is null);
+
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
 
@@ -176,14 +191,33 @@ internal sealed class CommandRuntime(
             {
                 return RenderFailure(PipelineChecker.InvalidInput(environment, exception.Input, exception.Message));
             }
+            var request = new EngineRequest(pipeline, environment) { TargetFilter = settings.Target };
+            if (show)
+            {
+                var check = demoFactory.Check(request, cancellationToken);
+                if (!check.Succeeded)
+                    return RenderDiagnostics(check.Diagnostics);
+
+                var inspection = PipelineInspector.Inspect(request, cancellationToken);
+                if (settings.Json)
+                    json.Render(inspection, check.Diagnostics, stopwatch.Elapsed);
+                else
+                    terminal.Render(inspection, check.Diagnostics);
+                return 0;
+            }
+
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
             IGantryEngine engine;
             if (settings.Demo && phase != ExecutionPhase.Check)
+            {
                 (pipeline, engine) = demoFactory.CreateDemo(solutionPath, environment, pipeline, skipSecrets);
+                request = request with { Pipeline = pipeline };
+            }
             else
+            {
                 engine = factory.Create(environment, skipSecrets);
+            }
 
-            var request = new EngineRequest(pipeline, environment) { TargetFilter = settings.Target };
             switch (phase)
             {
                 case ExecutionPhase.Check:
@@ -221,7 +255,11 @@ internal sealed class CommandRuntime(
         int Render(CheckResult result)
         {
             var explain = settings is CheckOptions { Explain: true };
-            if (settings.Json)
+            if (show && settings.Json)
+                json.RenderShowFailure(result.Diagnostics, stopwatch.Elapsed);
+            else if (show)
+                terminal.RenderShowFailure(result.Diagnostics, stopwatch.Elapsed);
+            else if (settings.Json)
                 json.Render(result, stopwatch.Elapsed, explain);
             else
                 terminal.Render(result, stopwatch.Elapsed, explain, solutionDirectory);

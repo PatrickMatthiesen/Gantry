@@ -22,7 +22,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         validation.Check(request, selection);
         var source = EnvironmentSources.Find(request.Environment);
         var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
-            .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)));
+            .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)))
+            .Concat(ProxyProvenance(request.Environment, source));
         return (new CheckResult(validation.Diagnostics.ToArray()) { Provenance = provenance.ToArray() },
             Stopwatch.GetElapsedTime(started));
     }
@@ -63,6 +64,15 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             yield return new ResolvedValueInfo("proxy", scope, proxyId ?? target.ResolvedProxy?.Id ?? "none",
                 origin ?? new ConfigOrigin(ConfigLayer.Target, null, null));
         }
+    }
+
+    private static IEnumerable<ResolvedValueInfo> ProxyProvenance(EnvironmentConfig environment, EnvironmentSource? source)
+    {
+        if (source is null)
+            yield break;
+
+        foreach (var (id, proxy) in source.Proxies)
+            yield return new ResolvedValueInfo(id, "sshProxy", environment.SshProxies[id].Host, proxy.Origin);
     }
 
     internal static bool ValidSecretSyntax(SecretRef reference) =>

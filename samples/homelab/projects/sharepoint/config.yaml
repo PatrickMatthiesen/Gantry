@@ -1,0 +1,3 @@
+# Set sharePointAdminUrl, sharePointClientId, sharePointTenantId,
+# sharePointThumbprint and the sharePointSites URL list under inputs.
+inputs: {}

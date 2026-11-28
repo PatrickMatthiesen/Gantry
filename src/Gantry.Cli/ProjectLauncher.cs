@@ -17,7 +17,7 @@ internal static class ProjectLauncher
         Program.WithConsoleCancellationAsync(async token =>
         {
             if (Environment.GetEnvironmentVariable(DelegatedVariable) != "1" &&
-                args is ["check" or "list" or "plan" or "apply", ..] &&
+                args is ["check" or "list" or "plan" or "apply" or "show", ..] &&
                 TryGetSolutionOption(args, out var solution))
             {
                 // Terminal Ctrl+C reaches both processes. Keep the launcher alive to return the child's exit code.
@@ -60,21 +60,35 @@ internal static class ProjectLauncher
             if (manifest is null)
                 return null;
 
-            var projects = new SolutionLoader().LoadProjectEntries(manifest)
-                .Where(project => Path.GetExtension(project.FullPath).Equals(".csproj", StringComparison.OrdinalIgnoreCase) &&
-                    File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath))
-                .DistinctBy(project => project.FullPath, PathComparer)
-                .ToArray();
-            if (projects.Length == 0)
-                return null;
-            if (projects.Length > 1)
+            var (host, entries) = new SolutionLoader().LoadLaunchEntries(manifest);
+            var solutionDirectory = Directory.Exists(manifest) ? manifest : Path.GetDirectoryName(manifest)!;
+            if (host is null)
             {
-                var names = string.Join(", ", projects.Select(project => $"'{project.Declared}'"));
-                return Fail($"'{manifest}' declares multiple launchable projects ({names}). Keep one executable project in the project list.");
+                var declared = entries.Where(project => HasExtension(project.FullPath, ".csproj")).ToArray();
+                var projects = declared.Where(project =>
+                        File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath))
+                    .DistinctBy(project => project.FullPath, PathComparer)
+                    .ToArray();
+                if (projects.Length > 1)
+                {
+                    var names = string.Join(", ", projects.Select(project => $"'{project.Declared}'"));
+                    return Fail($"'{manifest}' declares multiple launchable projects ({names}). Keep one executable project in the project list.");
+                }
+
+                var file = Path.Combine(solutionDirectory, "gantry.cs");
+                host = projects.SingleOrDefault();
+                if (host is null && declared.Length == 0 && File.Exists(file))
+                    host = new ProjectEntry("gantry.cs", file, manifest, null);
             }
 
-            var projectPath = projects[0].FullPath;
-            var (assembly, buildExitCode) = await PrepareAssemblyAsync(projectPath, cancellationToken);
+            if (host is null)
+                return null;
+            if (!HasExtension(host.FullPath, ".csproj") && !HasExtension(host.FullPath, ".cs"))
+                return Fail($"Host '{host.Declared}' must be a .cs file or an executable .csproj.");
+            if (!File.Exists(host.FullPath))
+                return Fail($"Host '{host.Declared}' does not exist.");
+
+            var (assembly, buildExitCode) = await PrepareAssemblyAsync(host.FullPath, solutionDirectory, cancellationToken);
             if (assembly is null)
                 return buildExitCode;
 
@@ -102,14 +116,19 @@ internal static class ProjectLauncher
     }
 
     private static async Task<(string? Assembly, int ExitCode)> PrepareAssemblyAsync(
-        string project, CancellationToken cancellationToken)
+        string project, string solutionDirectory, CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(project)!;
+        var fileBased = HasExtension(project, ".cs");
         var obj = Directory.CreateDirectory(Path.Combine(directory, "obj")).FullName;
         var cachePath = Path.Combine(obj, "gantry-launcher.cache");
         // Only one launcher can check and update the build output at a time.
         using var buildLock = await AcquireBuildLockAsync(cachePath + ".lock", cancellationToken);
         var inputs = GetBuildInputs(project, directory).ToArray();
+        var sources = fileBased
+            ? FileBasedSources(directory, solutionDirectory)
+                .Distinct(PathComparer).Order(PathComparer).Select(BuildInputForFile).ToArray()
+            : [];
         var cached = ReadCache(cachePath);
         var sameProject = cached is { Assembly.Length: > 0, Inputs: not null } &&
             PathComparer.Equals(cached.Project, project);
@@ -117,7 +136,9 @@ internal static class ProjectLauncher
         if (metadata is null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var start = Dotnet(directory, ["msbuild", project, "-nologo", "-getProperty:TargetPath,OutputType"]);
+            // The SDK evaluates file-based apps through dotnet build, not dotnet msbuild.
+            var start = Dotnet(directory, [fileBased ? "build" : "msbuild", project, "-nologo",
+                "-getProperty:TargetPath,OutputType"]);
             start.RedirectStandardOutput = true;
             using var query = Start(start);
             var output = await query.StandardOutput.ReadToEndAsync();
@@ -141,14 +162,20 @@ internal static class ProjectLauncher
         var needsBuild = (sameProject && (cached!.NeedsBuild || metadata != cached)) ||
             !File.Exists(assembly) ||
             inputs.Any(input => input.LastWriteTicks > lastBuild.Ticks) ||
-            SourceFiles(directory).Any(file => File.GetLastWriteTimeUtc(file) > lastBuild);
+            (fileBased
+                ? !sameProject || cached!.Sources is null || !cached.Sources.SequenceEqual(sources)
+                : SourceFiles(directory).Any(file => File.GetLastWriteTimeUtc(file) > lastBuild));
         if (needsBuild)
         {
             cancellationToken.ThrowIfCancellationRequested();
             // A failed build can leave a new DLL without all of its dependencies.
-            WriteCache(cachePath, metadata with { NeedsBuild = true });
+            WriteCache(cachePath, metadata with { NeedsBuild = true, Sources = sources });
             // Persistent build workers can keep the redirected output stream open after dotnet exits.
-            var start = Dotnet(directory, ["build", project, "--nologo", "-v", "quiet", "--disable-build-servers"]);
+            string[] buildArgs = ["build", project, "--nologo", "-v", "quiet", "--disable-build-servers"];
+            // File-based apps default to AOT publishing settings. Gantry runs the managed assembly.
+            if (fileBased)
+                buildArgs = [.. buildArgs, "-p:JsonSerializerIsReflectionEnabledByDefault=true"];
+            var start = Dotnet(directory, buildArgs);
             start.RedirectStandardOutput = true;
             using var build = Start(start);
             using var stderr = Console.OpenStandardError();
@@ -161,8 +188,31 @@ internal static class ProjectLauncher
         }
 
         if (needsBuild || metadata != cached)
-            WriteCache(cachePath, metadata with { NeedsBuild = false });
+            WriteCache(cachePath, metadata with { NeedsBuild = false, Sources = sources });
         return (assembly, 0);
+    }
+
+    private static bool HasExtension(string path, string extension) =>
+        Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
+
+    private static BuildInput BuildInputForFile(string file) => new(file, File.GetLastWriteTimeUtc(file).Ticks);
+
+    private static IEnumerable<string> FileBasedSources(string directory, string solutionDirectory)
+    {
+        foreach (var file in SourceFiles(directory))
+            yield return file;
+        if (!PathComparer.Equals(directory, solutionDirectory))
+        {
+            foreach (var name in new[] { "modules", "projects" })
+            {
+                var path = Path.Combine(solutionDirectory, name);
+                if (Directory.Exists(path))
+                {
+                    foreach (var file in SourceFiles(path))
+                        yield return file;
+                }
+            }
+        }
     }
 
     private static IEnumerable<BuildInput> GetBuildInputs(string project, string directory)
@@ -255,5 +305,5 @@ internal static class ProjectLauncher
     }
 
     private sealed record BuildInput(string Path, long LastWriteTicks);
-    private sealed record BuildMetadata(string Project, string Assembly, BuildInput[] Inputs, bool NeedsBuild);
+    private sealed record BuildMetadata(string Project, string Assembly, BuildInput[] Inputs, bool NeedsBuild, BuildInput[]? Sources = null);
 }

@@ -19,7 +19,7 @@ public sealed partial class SolutionLoader
 
         return Read(path, (file, root) =>
         {
-            Keys(root, file, "name", "environments", "pipelineProjects", "projects", "defaultEnvironment",
+            Keys(root, file, "name", "host", "environments", "pipelineProjects", "projects", "defaultEnvironment",
                 "defaults", "environmentSchema", "targetSchemas", "sshProxies", "defaultProxy");
             var defaults = new ConfigValues();
             defaults.Merge(root, "defaults", file, ConfigLayer.SolutionDefaults);
@@ -44,8 +44,11 @@ public sealed partial class SolutionLoader
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
                 : FindEnvironments(directory);
             var projects = ReadProjects(file, root);
+            var host = ReadHost(file, root);
+            var realRoot = ResolveRealPath(directory);
+            var projectFolders = FindProjectFolders(directory, realRoot);
             var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas,
-                proxies)).ToArray();
+                proxies, projectFolders, realRoot)).ToArray();
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var environment in loaded)
             {
@@ -55,6 +58,7 @@ public sealed partial class SolutionLoader
             }
             var solution = new SolutionManifest(RequiredString(root, "name", file))
             {
+                Host = host?.Declared,
                 DefaultEnvironment = OptionalString(root, "defaultEnvironment", file),
                 SshProxies = proxies.Definitions,
                 DefaultProxy = proxies.DefaultProxy,
@@ -75,6 +79,17 @@ public sealed partial class SolutionLoader
     public IReadOnlyList<ProjectEntry> LoadProjectEntries(string path) =>
         Read(Directory.Exists(path) ? Path.Combine(path, DefaultFileName) : path, ReadProjects);
 
+    public (ProjectEntry? Host, IReadOnlyList<ProjectEntry> Projects) LoadLaunchEntries(string path) =>
+        Read(Directory.Exists(path) ? Path.Combine(path, DefaultFileName) : path, (file, root) =>
+        {
+            var directory = Path.GetDirectoryName(file)!;
+            FindProjectFolders(directory, ResolveRealPath(directory));
+            return (ReadHost(file, root), ReadProjects(file, root));
+        });
+
+    private static ProjectEntry? ReadHost(string file, YamlMappingNode root) =>
+        Optional(root, "host") is { } node ? ReadProjectPath(file, node) : null;
+
     private static IReadOnlyList<ProjectEntry> ReadProjects(string file, YamlMappingNode root)
     {
         var projects = Optional(root, "projects");
@@ -82,25 +97,28 @@ public sealed partial class SolutionLoader
         if (projects is not null && legacyProjects is not null)
             throw Invalid(file, Line(projects.Start), "Use one project list.");
         var nodes = projects ?? legacyProjects;
-        var directory = Path.GetDirectoryName(file)!;
-        return nodes is null ? [] : Sequence(nodes, file).Select(node =>
+        return nodes is null ? [] : Sequence(nodes, file).Select(node => ReadProjectPath(file, node)).ToArray();
+    }
+
+    private static ProjectEntry ReadProjectPath(string file, YamlNode node)
+    {
+        var declared = NonEmpty(node, file);
+        try
         {
-            var declared = NonEmpty(node, file);
-            try
-            {
-                return new ProjectEntry(declared, Path.GetFullPath(declared, directory), file, Line(node.Start));
-            }
-            catch (ArgumentException)
-            {
-                throw Invalid(file, Line(node.Start), "Invalid pipeline project path.");
-            }
-        }).ToArray();
+            return new ProjectEntry(declared, Path.GetFullPath(declared, Path.GetDirectoryName(file)!),
+                file, Line(node.Start));
+        }
+        catch (ArgumentException)
+        {
+            throw Invalid(file, Line(node.Start), "Invalid project or host path.");
+        }
     }
 
     public EnvironmentConfig LoadEnvironment(string path) => LoadEnvironment(path, new ConfigValues(), null, [], new());
 
     private static EnvironmentConfig LoadEnvironment(string path, ConfigValues defaults,
-        InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas, ProxySettings solutionProxies)
+        InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas, ProxySettings solutionProxies,
+        IReadOnlyList<string>? projectFolders = null, string? solutionRoot = null)
     {
         var folder = Directory.Exists(path);
         var environmentFile = Path.GetFullPath(folder ? Path.Combine(path, "env.yaml") : path);
@@ -109,7 +127,8 @@ public sealed partial class SolutionLoader
         EnsureInsideEnvironment(environmentFile, realRoot);
         return Read(environmentFile, (file, root) =>
         {
-            Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected", "sshProxies", "defaultProxy");
+            Keys(root, file, "name", "inputs", "targets", "secretProviders", "protected", "sshProxies", "defaultProxy",
+                "defaultUser", "defaultElevate");
             var inputs = new ConfigValues();
             inputs.Merge(defaults);
             inputs.Merge(root, "inputs", file, ConfigLayer.Environment);
@@ -120,10 +139,12 @@ public sealed partial class SolutionLoader
             var providers = Entries(root, "secretProviders", file).Select(node => Map(node, file)).ToArray();
             UniqueIds(targetEntries, file, "target");
             UniqueIds(providers, file, "secret provider");
+            var targetDefaults = new TargetDefaults(OptionalString(root, "defaultUser", file),
+                Boolean(root, "defaultElevate", file, fallback: false));
             var targets = new Dictionary<string, TargetHost>(StringComparer.Ordinal);
             var targetOrigins = new Dictionary<string, ConfigOrigin>(StringComparer.Ordinal);
             foreach (var entry in targetEntries)
-                MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Target);
+                MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Target, targetDefaults);
 
             var name = folder ? Path.GetFileName(directory) : Path.GetFileNameWithoutExtension(file);
             var environment = new EnvironmentConfig(OptionalString(root, "name", file) ?? name)
@@ -148,8 +169,13 @@ public sealed partial class SolutionLoader
                         return new ProviderSource(Line(node.Start), Line(Required(node, "kind", file).Start),
                             Lines(settings, file));
                     }, StringComparer.Ordinal), targetOrigins, proxies.Sources);
+            var projects = new Dictionary<string, EnvironmentConfig>(StringComparer.Ordinal);
             if (folder || Path.GetFileName(file) == "env.yaml")
-                environment = environment with { ProjectConfigs = LoadProjects(directory, realRoot, environment, source, proxies) };
+                LoadLegacyProjects(projects, directory, realRoot, environment, source, proxies, targetDefaults);
+            if (projectFolders is { Count: > 0 })
+                LoadProjects(projects, projectFolders, solutionRoot!, environment, source, proxies, targetDefaults);
+            if (projects.Count > 0)
+                environment = environment with { ProjectConfigs = projects };
             EnvironmentSources.Add(environment, source);
             return environment;
         });

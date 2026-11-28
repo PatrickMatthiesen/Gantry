@@ -5,11 +5,51 @@ namespace Gantry.Engine;
 
 public sealed partial class SolutionLoader
 {
-    private static IReadOnlyDictionary<string, EnvironmentConfig> LoadProjects(
-        string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
-        ProxySettings environmentProxies)
+    private static string[] FindProjectFolders(string directory, string realRoot)
     {
-        var projects = new Dictionary<string, EnvironmentConfig>(StringComparer.Ordinal);
+        var projects = Path.Combine(directory, "projects");
+        EnsureInsideEnvironment(projects, realRoot);
+        if (!Directory.Exists(projects))
+            return [];
+
+        var folders = Directory.GetDirectories(projects).Order(StringComparer.Ordinal).ToArray();
+        foreach (var folder in folders)
+            EnsureInsideEnvironment(folder, realRoot);
+        return folders;
+    }
+
+    private static void LoadProjects(Dictionary<string, EnvironmentConfig> projects,
+        IReadOnlyList<string> folders, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
+        ProxySettings environmentProxies, TargetDefaults defaults)
+    {
+        // Use the inventory filename as a safe path segment, even when YAML provides a display name.
+        var inventory = Path.GetFileName(source.File) == "env.yaml"
+            ? Path.GetFileName(Path.GetDirectoryName(source.File))!
+            : Path.GetFileNameWithoutExtension(source.File);
+        foreach (var folder in folders)
+        {
+            var config = Path.Combine(folder, "config.yaml");
+            var overlay = Path.Combine(folder, "envs", inventory + ".yaml");
+            EnsureInsideEnvironment(config, realRoot);
+            EnsureInsideEnvironment(overlay, realRoot);
+            var hasConfig = File.Exists(config);
+            var hasOverlay = File.Exists(overlay);
+            if (!hasConfig && !hasOverlay)
+                continue;
+
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
+            if (hasConfig)
+                project.LoadConfig(config, ConfigLayer.Project);
+            if (hasOverlay)
+                project.LoadConfig(overlay, ConfigLayer.ProjectEnv);
+            projects[Path.GetFileName(folder)] = project.Resolve();
+        }
+    }
+
+    private static void LoadLegacyProjects(Dictionary<string, EnvironmentConfig> projects,
+        string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
+        ProxySettings environmentProxies, TargetDefaults defaults)
+    {
         foreach (var folder in Directory.GetDirectories(directory).Order(StringComparer.Ordinal))
         {
             EnsureInsideEnvironment(folder, realRoot);
@@ -22,64 +62,88 @@ public sealed partial class SolutionLoader
             var hosts = Path.Combine(folder, "hosts");
             EnsureInsideEnvironment(hosts, realRoot);
             var hasHosts = Directory.Exists(hosts);
-            var targets = environment.Targets.ToDictionary(target => target.Id, StringComparer.Ordinal);
             var directFiles = Directory.EnumerateFiles(folder)
                 .Where(file => IsYaml(file) && Path.GetFileName(file) != "config.yaml")
-                .Where(file => hasConfig || hasHosts || targets.ContainsKey(Path.GetFileNameWithoutExtension(file)))
+                .Where(file => hasConfig || hasHosts ||
+                    environment.Targets.Any(target => target.Id == Path.GetFileNameWithoutExtension(file)))
                 .Order(StringComparer.Ordinal).ToArray();
             if (!hasConfig && !hasHosts && directFiles.Length == 0)
                 continue;
 
-            var inputs = new ConfigValues();
-            inputs.Merge(environment.Inputs, environment.InputOrigins);
-            var proxies = new ProxySettings(environmentProxies);
-            var targetOrigins = new Dictionary<string, ConfigOrigin>(source.Targets, StringComparer.Ordinal);
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
             if (hasConfig)
-            {
-                Read(config, (file, root) =>
-                {
-                    Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy");
-                    inputs.Merge(root, "inputs", file, ConfigLayer.Project);
-                    proxies.Merge(root, file, ConfigLayer.Project);
-                    var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
-                    UniqueIds(entries, file, "target");
-                    foreach (var entry in entries)
-                        MergeTarget(targets, targetOrigins, entry, file, ConfigLayer.Project);
-                    return true;
-                });
-            }
-
+                project.LoadConfig(config, ConfigLayer.Project);
             foreach (var file in directFiles)
-                LoadHost(file);
+                project.LoadHost(file, realRoot);
             if (hasHosts)
             {
                 foreach (var file in Directory.EnumerateFiles(hosts).Where(IsYaml).Order(StringComparer.Ordinal))
-                    LoadHost(file);
+                    project.LoadHost(file, realRoot);
             }
-
-            var project = environment with
-            {
-                Inputs = inputs.Values,
-                InputOrigins = inputs.Origins,
-                Targets = proxies.Resolve(targets.Values),
-                SshProxies = proxies.Definitions,
-                DefaultProxy = proxies.DefaultProxy
-            };
-            EnvironmentSources.Add(project, source with { Targets = targetOrigins, Proxies = proxies.Sources });
-            projects.Add(Path.GetFileName(folder), project);
-
-            void LoadHost(string path)
-            {
-                EnsureInsideEnvironment(path, realRoot);
-                Read(path, (file, root) =>
-                {
-                    MergeTarget(targets, targetOrigins, root, file, ConfigLayer.Target,
-                        Path.GetFileNameWithoutExtension(file));
-                    return true;
-                });
-            }
+            projects.Add(Path.GetFileName(folder), project.Resolve());
         }
-        return projects;
+    }
+
+    private readonly record struct TargetDefaults(string? User, bool Elevate);
+
+    private sealed class ProjectLayers
+    {
+        private readonly EnvironmentConfig _environment;
+        private readonly EnvironmentSource _source;
+        private readonly TargetDefaults _defaults;
+        private readonly ConfigValues _inputs = new();
+        private readonly ProxySettings _proxies;
+        private readonly Dictionary<string, TargetHost> _targets;
+        private readonly Dictionary<string, ConfigOrigin> _targetOrigins;
+
+        public ProjectLayers(EnvironmentConfig environment, EnvironmentSource source,
+            ProxySettings proxies, TargetDefaults defaults)
+        {
+            _environment = environment;
+            _source = source;
+            _defaults = defaults;
+            _inputs.Merge(environment.Inputs, environment.InputOrigins);
+            _proxies = new ProxySettings(proxies);
+            _targets = environment.Targets.ToDictionary(target => target.Id, StringComparer.Ordinal);
+            _targetOrigins = new Dictionary<string, ConfigOrigin>(source.Targets, StringComparer.Ordinal);
+        }
+
+        public void LoadConfig(string path, ConfigLayer layer) => Read(path, (file, root) =>
+        {
+            Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy");
+            _inputs.Merge(root, "inputs", file, layer);
+            _proxies.Merge(root, file, layer);
+            var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
+            UniqueIds(entries, file, "target");
+            foreach (var entry in entries)
+                MergeTarget(_targets, _targetOrigins, entry, file, layer, _defaults);
+            return true;
+        });
+
+        public void LoadHost(string path, string realRoot)
+        {
+            EnsureInsideEnvironment(path, realRoot);
+            Read(path, (file, root) =>
+            {
+                MergeTarget(_targets, _targetOrigins, root, file, ConfigLayer.Target, _defaults,
+                    Path.GetFileNameWithoutExtension(file));
+                return true;
+            });
+        }
+
+        public EnvironmentConfig Resolve()
+        {
+            var project = _environment with
+            {
+                Inputs = _inputs.Values,
+                InputOrigins = _inputs.Origins,
+                Targets = _proxies.Resolve(_targets.Values),
+                SshProxies = _proxies.Definitions,
+                DefaultProxy = _proxies.DefaultProxy
+            };
+            EnvironmentSources.Add(project, _source with { Targets = _targetOrigins, Proxies = _proxies.Sources });
+            return project;
+        }
     }
 
     private static void EnsureInsideEnvironment(string path, string realRoot)
@@ -144,7 +208,7 @@ public sealed partial class SolutionLoader
     }
 
     private static void MergeTarget(Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins,
-        YamlMappingNode map, string file, ConfigLayer layer, string? fileId = null)
+        YamlMappingNode map, string file, ConfigLayer layer, TargetDefaults defaults, string? fileId = null)
     {
         string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy"];
         var bareVariables = fileId is not null && !known.Any(key => Optional(map, key) is not null);
@@ -159,7 +223,7 @@ public sealed partial class SolutionLoader
         var address = OptionalString(map, "address", file) ?? previous?.Address ?? RequiredString(map, "address", file);
         var osNode = Optional(map, "os");
         var os = osNode is null && previous is not null ? previous.Os : ParseOs(osNode ?? Required(map, "os", file), file);
-        if (previous is not null)
+        if (previous is not null && layer != ConfigLayer.ProjectEnv)
         {
             if (previous.Address != address)
                 throw Invalid(file, Line(Required(map, "address", file).Start), $"Target '{id}' has a conflicting address.");
@@ -184,9 +248,9 @@ public sealed partial class SolutionLoader
         var proxy = OptionalString(map, "proxy", file);
         targets[id] = new TargetHost(id, address, os)
         {
-            User = OptionalString(map, "user", file) ?? previous?.User,
+            User = OptionalString(map, "user", file) ?? previous?.User ?? defaults.User,
             Port = port,
-            Elevate = Boolean(map, "elevate", file, previous?.Elevate ?? false),
+            Elevate = Boolean(map, "elevate", file, previous?.Elevate ?? defaults.Elevate),
             Groups = previous is null ? groups : previous.Groups.Union(groups, StringComparer.Ordinal).ToArray(),
             Proxy = proxy ?? previous?.Proxy,
             ProxyOrigin = proxy is null ? previous?.ProxyOrigin : FieldOrigin(map, "proxy", file, layer),

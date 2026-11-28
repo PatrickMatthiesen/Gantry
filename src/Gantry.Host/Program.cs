@@ -55,7 +55,7 @@ public static class Program
             config.UseStrictParsing();
             config.Settings.Console = terminal;
             config.Settings.CancellationExitCode = 130;
-            if (args is [("check" or "plan" or "apply" or "list") and var command, ..] &&
+            if (args is [("check" or "plan" or "apply" or "list" or "show") and var command, ..] &&
                 args.Contains("--json", StringComparer.Ordinal))
             {
                 config.SetExceptionHandler((_, _) =>
@@ -67,6 +67,7 @@ public static class Program
                 });
             }
             config.AddCommand<CheckCommand>("check").WithDescription("Validate a pipeline locally.").WithData(runtime);
+            config.AddCommand<ShowCommand>("show").WithDescription("Show the resolved pipeline and its targets.").WithData(runtime);
             config.AddCommand<PlanCommand>("plan").WithDescription("Preview pipeline changes.").WithData(runtime);
             config.AddCommand<ApplyCommand>("apply").WithDescription("Run a pipeline.").WithData(runtime);
             config.AddCommand<ListCommand>("list").WithDescription("List solution environments and pipelines.").WithData(runtime);

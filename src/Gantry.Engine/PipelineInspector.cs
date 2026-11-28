@@ -1,0 +1,111 @@
+using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+
+namespace Gantry.Engine;
+
+public sealed record PipelineInspection(
+    string Pipeline, IReadOnlyList<PipelineTarget> Targets, IReadOnlyList<PipelineNode> Tree);
+
+public sealed record PipelineTarget(string Id, string Address, TargetOs Os, IReadOnlyList<string> Groups,
+    string Proxy, IReadOnlyDictionary<string, string> Variables);
+
+public sealed record PipelineNode(string Kind, string Name)
+{
+    public string? Dispatch { get; init; }
+    public int? BatchSize { get; init; }
+    public int? MaxInFlight { get; init; }
+    public IReadOnlyList<string>? TargetIds { get; init; }
+    public string? Shell { get; init; }
+    public IReadOnlyDictionary<string, ShellKind>? ShellByTarget { get; init; }
+    public IReadOnlyList<PipelineNode>? Init { get; init; }
+    public IReadOnlyList<PipelineNode>? Body { get; init; }
+    public IReadOnlyList<PipelineNode>? Then { get; init; }
+    public IReadOnlyList<PipelineNode>? Otherwise { get; init; }
+    public PipelineRescue? TryRescue { get; init; }
+}
+
+public sealed record PipelineRescue(RescueReport Report, IReadOnlyList<PipelineNode> Rescue);
+
+public static class PipelineInspector
+{
+    /// <summary>Describes a validated pipeline without executing operations or evaluating conditions.</summary>
+    public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default)
+    {
+        var selection = new TargetSelection(request);
+        var selected = new HashSet<string>(StringComparer.Ordinal);
+        var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>());
+        var targets = selection.Targets.Where(target => selected.Contains(target.Id)).Select(target =>
+            new PipelineTarget(target.Id, target.Address, target.Os, target.Groups,
+                SolutionLoader.SelectedProxyId(target, request.Environment.DefaultProxy) ?? target.ResolvedProxy?.Id ?? "none",
+                target.Variables.ToDictionary(entry => entry.Key, entry =>
+                    ResolvedValueInfo.FromValue(entry.Key, target.Id, entry.Value,
+                        target.VariableOrigins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(ConfigLayer.Target, null, null))
+                        .DisplayValue, StringComparer.Ordinal))).ToArray();
+        return new PipelineInspection(request.Pipeline.Name, targets, tree);
+
+        PipelineNode[] Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> hosts,
+            IReadOnlyDictionary<string, ShellKind> parentShells) =>
+            nodes.Select(node => Describe(node, hosts, parentShells)).ToArray();
+
+        PipelineNode Describe(IrNode node, IReadOnlyList<TargetHost> hosts, IReadOnlyDictionary<string, ShellKind> parentShells)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            switch (node)
+            {
+                case ScopeNode scope:
+                    var scoped = selection.Resolve(scope.Targets);
+                    var ids = scoped.Select(host => host.Id).ToArray();
+                    selected.UnionWith(ids);
+                    var scopeShells = scoped.Where(host => parentShells.ContainsKey(host.Id))
+                        .ToDictionary(host => host.Id, host => parentShells[host.Id], StringComparer.Ordinal);
+                    return new PipelineNode("scope", scope.Name)
+                    {
+                        Dispatch = scope.Dispatch switch
+                        {
+                            DispatchPolicy.Serial => "serial",
+                            DispatchPolicy.Batch => "batch",
+                            _ => "all"
+                        },
+                        BatchSize = (scope.Dispatch as DispatchPolicy.Batch)?.Size,
+                        MaxInFlight = scope.MaxInFlight,
+                        TargetIds = ids,
+                        Body = Block(scope.Body, scoped, scopeShells),
+                        TryRescue = Rescue(scope.OnFailure, scoped, scopeShells)
+                    };
+
+                case SessionNode session:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    var shells = hosts.ToDictionary(host => host.Id, host => session.Shell ??
+                        parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
+                        StringComparer.Ordinal);
+                    return new PipelineNode("session", session.Name)
+                    {
+                        Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
+                        ShellByTarget = shells,
+                        Init = Block(session.Init, hosts, shells),
+                        Body = Block(session.Body, hosts, shells),
+                        TryRescue = Rescue(session.OnFailure, hosts, shells)
+                    };
+
+                case WhenNode conditional:
+                    return new PipelineNode("when", conditional.Name)
+                    {
+                        Then = Block(conditional.ThenBody, hosts, parentShells),
+                        Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
+                    };
+
+                default:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    var typeName = node.GetType().Name;
+                    var kind = node is ComputeNode ? "compute" : char.ToLowerInvariant(typeName[0]) + typeName[1..^4];
+                    return new PipelineNode(kind, node.Name);
+            }
+        }
+
+        PipelineRescue? Rescue(FailurePolicy policy, IReadOnlyList<TargetHost> hosts,
+            IReadOnlyDictionary<string, ShellKind> shells) => policy is FailurePolicy.Rescue rescue
+                ? new PipelineRescue(rescue.Report, Block(rescue.Body, hosts, shells))
+                : null;
+    }
+}

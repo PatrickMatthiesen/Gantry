@@ -1,6 +1,4 @@
-name: lab
 inputs:
-  dnsDomain: lab.arpa
   adGuardRewrites:
     - domain: panel.lab.arpa
       answer: 192.168.2.20
@@ -8,8 +6,6 @@ targets:
   - id: lab-dns01
     address: lab-dns01.lab.arpa
     os: linux
-    user: gantry
-    elevate: true
     groups: [adguard]
     variables:
       ip: 192.168.2.10

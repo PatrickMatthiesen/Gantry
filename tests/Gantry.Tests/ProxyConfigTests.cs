@@ -166,7 +166,8 @@ public sealed class ProxyConfigTests
         Assert.Contains(Path.Combine("metrics", "config.yaml") + ":3", terminal.ToString());
         Assert.True(await Program.RunAsync([.. args, "--json"], console: console, jsonOutput: json) == 0, json.ToString());
         using var document = JsonDocument.Parse(json.ToString());
-        var entry = Assert.Single(document.RootElement.GetProperty("provenance").EnumerateArray());
+        var entry = Assert.Single(document.RootElement.GetProperty("provenance").EnumerateArray(),
+            value => value.GetProperty("scope").GetString() == "target:node");
         Assert.Equal("target:node", entry.GetProperty("scope").GetString());
         Assert.Equal("proxy", entry.GetProperty("key").GetString());
         Assert.Equal("corp-pam", entry.GetProperty("displayValue").GetString());

@@ -1,13 +1,10 @@
 inputs:
   pelicanHealthUrl: https://panel.home.arpa/up
-  pelicanWingsVersion: 1.0.0
   # Pin release overrides with pelicanPanelUrl, pelicanPanelSha256, pelicanWingsUrl and pelicanWingsSha256.
 targets:
   - id: panel01
     address: panel01.home.arpa
     os: linux
-    user: gantry
-    elevate: true
     groups: [panel]
     variables:
       ip: 192.168.1.20
@@ -15,8 +12,6 @@ targets:
   - id: wings01
     address: wings01.home.arpa
     os: linux
-    user: gantry
-    elevate: true
     groups: [wings]
     variables:
       ip: 192.168.1.21
@@ -24,8 +19,6 @@ targets:
   - id: wings02
     address: wings02.home.arpa
     os: linux
-    user: gantry
-    elevate: true
     groups: [wings]
     variables:
       ip: 192.168.1.22

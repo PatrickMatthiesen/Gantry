@@ -1,0 +1,5 @@
+name: lab
+defaultUser: gantry
+defaultElevate: true
+inputs:
+  dnsDomain: lab.arpa

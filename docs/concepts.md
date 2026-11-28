@@ -1,14 +1,12 @@
 # Gantry concepts
 
-The glossary describes Gantry's model. The configuration, schema, and CLI sections describe the v0.2 design. The model defines the contracts for the loader, engine, and CLI to implement.
-
 ## Glossary
 
 | Gantry term | Meaning | Closest Ansible equivalent |
 | --- | --- | --- |
 | Solution | The manifest and the projects and environments it registers. | A repository with playbooks and inventories. |
-| Environment | A named inventory of targets, shared inputs, and secret providers. | An inventory with its variables. |
-| Project | A C# project that defines one or more pipelines. Each pipeline uses its registered project configuration folder within an environment. | A collection or playbook project. |
+| Environment | Shared settings for a deployment environment, such as DNS, SSH defaults, and secret providers. | An inventory with its variables. |
+| Project | A folder that contains pipeline code, shared configuration, and inventory for each environment. | A collection or playbook project. |
 | Pipeline | A named sequence of operations and control steps defined with the C# builder. | A playbook. |
 | Module | A reusable unit of automation that a pipeline calls. | A module for an operation, or a role for a group of tasks. |
 | Target | A host with an ID, connection address, OS, groups, and variables. | An inventory host with host variables. |
@@ -16,37 +14,59 @@ The glossary describes Gantry's model. The configuration, schema, and CLI sectio
 
 ## Four configuration layers
 
-The four file layers are solution defaults, environment, project, and target. CLI overrides take precedence where a command supports them.
+Gantry discovers environment files under `environments/` and project folders under `projects/`. A solution can also list its environment files explicitly. Register each pipeline with its project folder name to use the project's configuration.
 
-| Precedence, from lowest to highest | Source |
+```text
+gantry.cs
+gantry.solution.yaml
+environments/
+  home.yaml
+  lab.yaml
+modules/
+projects/
+  pelican/
+    pipeline.cs
+    config.yaml
+    envs/
+      home.yaml
+      lab.yaml
+```
+
+| Layer | Source |
 | --- | --- |
 | Solution defaults | `defaults` in `gantry.solution.yaml`. |
-| Environment | Shared inputs and inventory in the environment YAML. |
-| Project | `config.yaml` in the environment's project folder. These settings apply to the selected project's pipelines. |
-| Target | Host-specific overrides in the inventory entry or the project's optional host file. |
-| CLI | Explicit flags for the current invocation. |
+| Environment | Global values in `environments/<env>.yaml`. Use `inputs` for DNS and gateway settings, and `defaultUser` and `defaultElevate` for target connection defaults. |
+| Project | Shared pipeline inputs in `projects/<project>/config.yaml`. |
+| ProjectEnv | Targets and overrides in `projects/<project>/envs/<env>.yaml`. Match the environment filename stem. |
 
-A later layer wins when it defines the same key in the same scope. A host override applies only to that host. Use a flat inventory for shared inputs and inline host variables.
+A later layer wins when it supplies the same input or host variable. CLI flags take precedence where supported. A target entry can specify its own `user` and `elevate`. Gantry also supports existing flat inventories and folder inventories with `environments/<env>/env.yaml` and per-project configuration under that directory.
 
-```text
-gantry.solution.yaml
-environments/
-  env.yaml                  # inputs and targets, with variables on each host
+Run `gantry check pelican-update --explain` to see the winning value, layer, and source file and line for inputs, variables, and proxies. Secret references appear as `[redacted]`.
+
+## File-based C# hosts
+
+With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host: gantry.cs` to declare the entry point. Gantry also discovers the file when the manifest declares no `.csproj`. The file can reference the Gantry host library and include source files directly.
+
+```csharp
+#!/usr/bin/env dotnet
+#:property PublishAot=false
+#:project ../gantry/src/Gantry.Host/Gantry.Host.csproj
+#:include modules/**/*.cs
+#:include projects/**/*.cs
+using Gantry.Host;
+
+return await GantryHost.CreateBuilder(args)
+    .AddPipeline("pelican-update", PelicanPipeline.Build, project: "pelican")
+    .RunAsync();
 ```
 
-The folder layout keeps shared inventory in `env.yaml` and gives each project a place for overrides. The optional host file uses the inventory host ID as its filename.
+Adjust the project reference to your Gantry checkout. Use `dotnet build gantry.cs` to compile the app or `dotnet run --file gantry.cs -- list` to run it directly. `PublishAot=false` keeps JSON reflection available when using the SDK directly. Gantry builds the app on its first invocation and reuses the assembly after YAML changes. Source changes trigger a build.
 
-```text
-gantry.solution.yaml
-environments/
-  home/
-    env.yaml                # shared inputs and inventory for home
-    metrics/
-      config.yaml           # metrics project settings
-      panel01.yaml          # optional overrides for target panel01
-```
+## Inspect a pipeline offline
 
-Use `gantry check --pipeline metrics-service --explain` to see the winning value for each key, its scope, the layer that supplied it, and the source file and line if available. For example, the `fqdn` key in `target:panel01` can come from the target layer at `environments/home/metrics/panel01.yaml:3`. The terminal and `--json` output redact secret references.
+Run `gantry show pelican-update` to validate the pipeline and inspect the resolved environment, target inventory, and execution order. The tree lists each scope's dispatch policy and target IDs, each session's shell and init and body steps, both branches of `When`, and rescue blocks. Gantry does not connect to targets, fetch secrets, or evaluate conditions. The launcher builds the host first if its assembly is missing or out of date.
+
+Pass `--env`, `--target`, or `--solution` to select the configuration. Use `--json` for a single structured summary with the same tree. If the host registers one pipeline, `gantry show` selects it automatically.
 
 ## SSH proxies and PAM jump hosts
 
@@ -55,11 +75,11 @@ The v0.3 configuration model defines named SSH proxies in `sshProxies`. Proxy de
 | Layer | Proxy settings |
 | --- | --- |
 | Solution | Define shared `sshProxies` and an optional `defaultProxy` in `gantry.solution.yaml`. |
-| Environment | Add proxy IDs or replace inherited definitions by ID in `env.yaml`. Set `defaultProxy` to override the solution default. |
+| Environment | Add proxy IDs or replace inherited definitions by ID in the environment YAML. Set `defaultProxy` to override the solution default. |
 | Project | Add or replace proxy definitions in the project's `config.yaml`. Set `defaultProxy` for that project's targets. |
-| Target | Set `proxy` to select an inherited proxy by ID. Omit `proxy` to use the effective default, or set `proxy: none` to connect directly even when a default exists. |
+| ProjectEnv | Replace proxy definitions or the default for one environment. Set `proxy` on a target to select a proxy by ID. Omit `proxy` to use the effective default, or set `proxy: none` to connect directly even when a default exists. |
 
-Gantry connects directly when a target has neither a proxy selection nor a default. A target can set `proxy` in its inventory entry or in the project's target file.
+Gantry connects directly when a target has neither a proxy selection nor a default. A target can set `proxy` in its inventory entry.
 
 - `kind: pamProxy` connects to a privileged access management gateway with a username that identifies the vault account and the target. Set `preset` to `cyberArkPsmp`, `beyondTrust`, `wallix`, or `safeguard`, or use `custom` with a `usernameTemplate`. A custom template can use `{vaultUser}`, `{targetUser}`, `{targetAddress}`, `{targetPort}`, `{domain}`, and `{service}`. If you omit `vaultUser`, Gantry uses `GANTRY_PAM_USER` or the local operating system user.
 - `kind: proxyJump` uses a standard SSH bastion to forward the connection to the target. Set `user` for the bastion login. The target keeps its own SSH login.
@@ -80,4 +100,4 @@ Environment and target schemas can allow extra keys owned by a project or pipeli
 - With no `--solution`, Gantry looks for `gantry.solution.yaml` or `gantry.solution.yml` in the current directory and its parents.
 - Gantry selects the environment in this order. An explicit `--env <name>` takes precedence over `GANTRY_ENV`. If neither is set, Gantry infers the environment when `--target` is present. Without those settings, Gantry uses `defaultEnvironment` or selects the only environment.
 - `--target <glob>` matches target IDs and addresses without case sensitivity. Quote patterns such as `'wings*'` and `'*.home.arpa'` to keep the shell from expanding them. Environment inference checks the shared inventory and every project overlay. If the filter matches multiple environments, specify `--env`. A filter with no matches fails. The selected pipeline evaluates its selectors against its own filtered inventory. An exactly-one selector requires one match in that inventory.
-- Set `protected: true` on an environment to require an explicit `--env <name>` for `apply`, even with `--yes`. You can still run `check` and `plan` with implicit selection.
+- Set `protected: true` on an environment to require an explicit `--env <name>` for `apply`, even with `--yes`. You can run `check`, `show`, and `plan` with implicit selection.

@@ -1,0 +1,9 @@
+targets:
+  - id: admin01
+    address: admin01.home.arpa
+    os: windows
+    elevate: false
+    groups: [sharepoint]
+    variables:
+      ip: 192.168.1.30
+      fqdn: admin01.home.arpa

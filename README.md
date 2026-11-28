@@ -58,7 +58,7 @@ dotnet run --project ../../src/Gantry.Cli -- apply metrics-service --env home --
 
 `check` validates the pipeline, custom environment/target schemas, and provenance locally. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
-The homelab manifest registers its pipeline project relative to `gantry.solution.yaml` and uses a 4-layer folder environment under [environments/home/env.yaml](samples/homelab/environments/home/env.yaml) with per-project overrides (`adguard/`, `pelican/`, `metrics/`, `sharepoint/`) plus a second `lab` environment under [environments/lab/env.yaml](samples/homelab/environments/lab/env.yaml). Artifact URLs and their pinned SHA-256 digests have separate inputs.
+The homelab manifest declares a file-based host. The global settings live in [home.yaml](samples/homelab/environments/home.yaml) and [lab.yaml](samples/homelab/environments/lab.yaml). Each project has shared configuration and its own targets under [projects/](samples/homelab/projects/). Run `gantry show pelican-update` to inspect the inventory and execution tree offline. Artifact URLs and pinned SHA-256 digests have separate inputs.
 
 ## Using Gantry in your own repo with `Gantry.Host`
 

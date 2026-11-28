@@ -1,5 +1,6 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Engine;
 using Spectre.Console;
 
 namespace Gantry.Cli;
@@ -94,6 +95,68 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         foreach (var pipeline in pipelines)
             names.AddNode(Escape(pipeline));
         console.Write(tree);
+    }
+
+    internal void Render(PipelineInspection inspection, IReadOnlyList<Diagnostic> diagnostics)
+    {
+        var targets = new Table().SimpleBorder().AddColumns("Target", "Address", "OS", "Groups", "Proxy", "Variables");
+        foreach (var target in inspection.Targets)
+        {
+            targets.AddRow(Escape(target.Id), Escape(target.Address), target.Os.ToString(),
+                Escape(string.Join(", ", target.Groups)), Escape(target.Proxy),
+                Escape(string.Join(", ", target.Variables.Select(entry => $"{entry.Key}={entry.Value}"))));
+        }
+        console.Write(targets);
+
+        var tree = new Tree(Escape(inspection.Pipeline));
+        AddNodes(tree, inspection.Tree);
+        console.Write(tree);
+        Diagnostics(diagnostics);
+
+        static void AddNodes(IHasTreeNodes parent, IReadOnlyList<PipelineNode> nodes)
+        {
+            foreach (var node in nodes)
+            {
+                var label = $"{node.Kind}: {node.Name}";
+                if (node.Dispatch is { } dispatch)
+                {
+                    if (node.BatchSize is { } size)
+                        dispatch += $"({size})";
+                    var limit = node.MaxInFlight is { } max ? $", max in flight {max}" : "";
+                    var ids = node.TargetIds is { Count: > 0 } ? string.Join(", ", node.TargetIds) : "none";
+                    label += $" ({dispatch}{limit}) [{ids}]";
+                }
+                if (node.Shell is { } shell)
+                {
+                    label += $" ({shell})";
+                    if (shell == "inherited" && node.ShellByTarget is { Count: > 0 } shells)
+                        label += $" [{string.Join(", ", shells.Select(entry => $"{entry.Key}={entry.Value.ToString().ToLowerInvariant()}"))}]";
+                }
+
+                var branch = parent.AddNode(Escape(label));
+                if (node.Init is { } init)
+                    AddNodes(branch.AddNode("Init"), init);
+                if (node.Body is { } body)
+                {
+                    if (node.TryRescue is not null)
+                        AddNodes(branch.AddNode(node.Init is null ? "Try" : "Body"), body);
+                    else
+                        AddNodes(node.Init is null ? branch : branch.AddNode("Body"), body);
+                }
+                if (node.Then is { } then)
+                    AddNodes(branch.AddNode("Then"), then);
+                if (node.Otherwise is { } otherwise)
+                    AddNodes(branch.AddNode("Otherwise"), otherwise);
+                if (node.TryRescue is { } rescue)
+                    AddNodes(branch.AddNode($"Rescue ({rescue.Report})"), rescue.Rescue);
+            }
+        }
+    }
+
+    internal void RenderShowFailure(IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed)
+    {
+        Diagnostics(diagnostics);
+        Summary("Show", false, $"{diagnostics.Count} diagnostic(s)", elapsed);
     }
 
     public void Report(ExecutionEvent value)

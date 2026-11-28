@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Engine;
 
 namespace Gantry.Cli;
 
@@ -63,6 +64,29 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         environments = solution.Environments.Select(environment => environment.Name),
         pipelines
     });
+
+    internal void Render(PipelineInspection inspection, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed) =>
+        RenderShow(inspection, diagnostics, elapsed);
+
+    internal void RenderShowFailure(IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed) =>
+        RenderShow(null, diagnostics, elapsed);
+
+    private void RenderShow(PipelineInspection? inspection, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed) =>
+        Write(new
+        {
+            SchemaVersion,
+            type = "summary",
+            phase = "show",
+            succeeded = inspection is not null,
+            environment = EnvironmentResolution?.Environment.Name,
+            environmentResolution = EnvironmentResolution?.Reason,
+            protectedEnvironment = EnvironmentResolution?.Environment.Protected,
+            durationMs = elapsed.TotalMilliseconds,
+            diagnostics,
+            pipeline = inspection?.Pipeline,
+            targets = inspection?.Targets,
+            tree = inspection?.Tree
+        });
 
     internal void RenderFailure(string phase, Diagnostic diagnostic, TimeSpan elapsed) =>
         Summary(phase, false, [diagnostic], elapsed);

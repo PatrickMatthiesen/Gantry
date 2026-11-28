@@ -29,6 +29,9 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
         new GantryEngine(new SshTargetTransport(), new ConfiguredSecrets(environment.SecretProviders, _providers),
             skipSecrets, ValidateSecretProvider);
 
+    internal CheckResult Check(EngineRequest request, CancellationToken cancellationToken) =>
+        new PipelineChecker(ValidateSecretProvider).Check(request, cancellationToken);
+
     internal (Pipeline Pipeline, IGantryEngine Engine) CreateDemo(
         string solution, EnvironmentConfig environment, Pipeline pipeline, bool skipSecrets)
     {

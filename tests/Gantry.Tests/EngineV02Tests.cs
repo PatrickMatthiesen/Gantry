@@ -171,6 +171,26 @@ public sealed class EngineV02Tests
         Assert.Contains("outside the environment root", error.Diagnostic.Message);
     }
 
+    [Theory]
+    [InlineData("projects")]
+    [InlineData("projects/example")]
+    [InlineData("projects/example/envs")]
+    public void ProjectsFirstRejectsSymlinksThatResolveOutsideTheSolution(string relative)
+    {
+        using var files = new ConfigurationFiles();
+        using var outside = new ConfigurationFiles();
+        var manifest = files.Write("gantry.solution.yaml", "name: example");
+        files.Write("environments/dev.yaml", "inputs: {local: true}");
+        var link = Path.Combine(files.Root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+        Directory.CreateSymbolicLink(link, outside.Root);
+
+        var error = Assert.Throws<SolutionLoadException>(() => new SolutionLoader().Load(manifest));
+
+        Assert.Equal("ENVIRONMENT_PATH_ESCAPE", error.Diagnostic.Code);
+        Assert.StartsWith(link, error.Diagnostic.FilePath, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void EnvironmentResolvesRelativeSymlinkTargetsThroughLinkedDirectories()
     {
