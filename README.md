@@ -6,6 +6,36 @@ Gantry is a controller-only configuration and automation engine for Linux and Wi
 
 See [Gantry concepts](docs/concepts.md) for terminology, the 4-layer configuration hierarchy, schema validation, and CLI environment resolution.
 
+## Install
+
+### Linux x64 and macOS arm64
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | bash
+```
+
+Review the installer before running it. [Read install.sh](install.sh)
+
+Set `GANTRY_VERSION` to install a specific release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.1.1 bash
+```
+
+### Windows x64
+
+```powershell
+irm https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.ps1 | iex
+```
+
+Review the installer before running it. [Read install.ps1](install.ps1)
+
+### .NET global tool
+
+```sh
+dotnet tool install -g Gantry.Cli
+```
+
 ## Quick start
 
 Use the .NET 11 SDK.
@@ -51,7 +81,7 @@ static Pipeline Build(IReadOnlyDictionary<string, object?> inputs) =>
 
 Keep a `gantry.solution.yaml` with your environments and targets. Declare your console project with `projects: [MyPipelines.csproj]`. The project path is relative to the manifest. The `gantry` tool discovers the manifest in the current directory or its parents. Use `--solution` to pass an explicit path.
 
-Install the CLI with `dotnet tool install --global Gantry.Cli`. Gantry builds and launches your project with the original CLI arguments. It reuses an up-to-date build after YAML-only edits.
+Gantry builds and launches your project with the original CLI arguments. It reuses an up-to-date build after YAML-only edits.
 
 ```sh
 gantry list
