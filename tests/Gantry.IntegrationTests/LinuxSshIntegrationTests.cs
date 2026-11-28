@@ -132,14 +132,27 @@ public sealed class LinuxSshIntegrationTests(SshFixture fixture)
     }
 
     [Fact]
+    public async Task ErrexitStopsTheScriptAndKeepsTheSshSessionUsable()
+    {
+        await using var session = await fixture.Transport().OpenSessionAsync(fixture.Server.Target());
+
+        var result = await session.ExecuteAsync(new ShellCommand("set -e\nfalse\necho should-not-run"));
+        Assert.Equal(1, result.ExitCode);
+        Assert.DoesNotContain("should-not-run", result.StandardOutput);
+
+        var next = await SshFixture.RunAsync(session, "false; echo still-connected");
+        Assert.Equal("still-connected", next.StandardOutput.Trim());
+    }
+
+    [Fact]
     public async Task SessionInitRunsOnceAndPersistentChildStateIsIsolated()
     {
         var request = SshFixture.Request(fixture.Server.Target(), "Persistent sessions", graph =>
         {
-            graph.ExecWrite(new ShellCommand("state=parent"));
-            graph.Session("first", init => init.Exec("state=${state:-}child"), body =>
+            graph.ExecWrite(new ShellCommand("export state=parent") { PreserveShellState = true });
+            graph.Session("first", init => init.Exec("export state=${state:-}child"), body =>
             {
-                body.Exec("test \"$state\" = child", name: "Read initialized state");
+                body.Exec("sh -c 'test \"$state\" = child'", name: "Read initialized state");
                 body.Exec("state=modified", name: "Change child state");
                 body.Exec("test \"$state\" = modified", name: "Read retained state");
             });

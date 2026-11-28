@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
@@ -256,7 +257,8 @@ public sealed class EngineV02Tests
             copied.Diagnostics.Select(diagnostic => (diagnostic.Code, diagnostic.Message)));
 
         var filtered = await Engine().CheckAsync(new EngineRequest(EmptyPipeline, environment) { TargetFilter = "panel" });
-        Assert.Equal(4, filtered.Diagnostics.Count);
+        Assert.Equal(5, filtered.Diagnostics.Count);
+        Assert.Contains(filtered.Diagnostics, diagnostic => diagnostic.Code == "TARGET_FILTER_NO_PIPELINE_MATCH");
         Assert.DoesNotContain(filtered.Diagnostics, diagnostic => diagnostic.Message.Contains("worker", StringComparison.Ordinal));
 
         void AssertDiagnostic(string code, string message, string file, int line) =>
@@ -387,6 +389,15 @@ public sealed class EngineV02Tests
             Assert.Empty(host.Files);
         });
 
+        var outside = request with { TargetFilter = "panel01" };
+        var diagnostic = Assert.Single((await engine.CheckAsync(outside)).Diagnostics);
+        Assert.Equal("TARGET_FILTER_NO_PIPELINE_MATCH", diagnostic.Code);
+        Assert.Contains("panel01", diagnostic.Message);
+        Assert.Contains("configure", diagnostic.Message);
+        Assert.Equal(diagnostic.Code, Assert.Single((await engine.PlanAsync(outside)).Diagnostics).Code);
+        Assert.Equal(diagnostic.Code, Assert.Single((await engine.ApplyAsync(outside)).Diagnostics).Code);
+        Assert.Empty(outsideScope.Sessions);
+
         var missed = request with { TargetFilter = "missing*" };
         var sessions = selected.Sessions.Count;
         Assert.Equal("TARGET_FILTER_EMPTY", Assert.Single((await engine.CheckAsync(missed)).Diagnostics).Code);
@@ -399,6 +410,101 @@ public sealed class EngineV02Tests
             Groups = groups,
             Variables = new Dictionary<string, object?> { ["fqdn"] = address }
         };
+    }
+
+    [Fact]
+    public async Task TargetOperandsResolvePerHostInPlanAndApply()
+    {
+        var transport = new InMemoryTargetTransport();
+        var first = AddHost("first", "192.0.2.1");
+        var second = AddHost("second", "192.0.2.2");
+        var environment = new EnvironmentConfig("home") { Targets = [first.Target, second.Target] };
+        var pipeline = PipelineBuilder.Build("configure", graph => graph.Scope(new GroupSelector("nodes"), scope =>
+        {
+            var ip = scope.TargetVar<string>("ip");
+            var fqdn = scope.TargetVar<string>("fqdn");
+            var path = scope.Compute(scope.Target(), target => $"/config-{target.Id}");
+            var content = scope.Compute<string, string, ReadOnlyMemory<byte>>(ip, fqdn,
+                (address, hostname) => Encoding.UTF8.GetBytes($"{address} {hostname}"));
+            var command = scope.Compute(fqdn, hostname => new ShellCommand($"echo {hostname}"));
+            var probe = scope.ReadExec(command);
+            scope.Assert(scope.Compute(probe, fqdn, (result, hostname) => result.StandardOutput == $"echo {hostname}"));
+            scope.WriteFile(path, content, name: "Write host configuration");
+        }));
+        var request = new EngineRequest(pipeline, environment);
+        var engine = Engine(transport);
+        first.Files["/config-first"] = "192.0.2.1 first.example.com"u8.ToArray();
+        second.Files["/config-second"] = "outdated"u8.ToArray();
+
+        var plan = await engine.PlanAsync(request);
+        Assert.True(plan.Succeeded);
+        var writes = plan.Steps.Where(step => step.Path[^1] == "Write host configuration")
+            .ToDictionary(step => step.TargetId, step => step.Disposition);
+        Assert.Equal(PlanDisposition.NoChange, writes["first"]);
+        Assert.Equal(PlanDisposition.Change, writes["second"]);
+        Assert.Equal("outdated"u8.ToArray(), second.Files["/config-second"]);
+
+        var apply = await engine.ApplyAsync(request);
+        Assert.True(apply.Succeeded);
+        Assert.Equal("192.0.2.1 first.example.com"u8.ToArray(), first.Files["/config-first"]);
+        Assert.Equal("192.0.2.2 second.example.com"u8.ToArray(), second.Files["/config-second"]);
+        Assert.Single(first.Files);
+        Assert.Single(second.Files);
+
+        InMemoryTarget AddHost(string id, string ip)
+        {
+            var fqdn = $"{id}.example.com";
+            var host = transport.AddHost(new TargetHost(id, fqdn, TargetOs.Linux)
+            {
+                Groups = ["nodes"],
+                Variables = new Dictionary<string, object?> { ["ip"] = ip, ["fqdn"] = fqdn }
+            });
+            host.CommandHandler = (_, command, _) => ValueTask.FromResult<CommandResult?>(new(0, command.Script, ""));
+            return host;
+        }
+    }
+
+    [Fact]
+    public async Task CheckReportsMissingAndMistypedTargetVariablesAtTheirInventoryLocations()
+    {
+        using var files = new ConfigurationFiles();
+        files.Write(SolutionLoader.DefaultFileName, """
+            name: test
+            environments: [environments/lab.yaml]
+            """);
+        var path = files.Write("environments/lab.yaml", """
+            targets:
+              - id: missing
+                address: missing.example.com
+                os: linux
+                groups: [nodes]
+              - id: mistyped
+                address: mistyped.example.com
+                os: linux
+                groups: [nodes]
+                variables:
+                  ip: 42
+              - id: outside
+                address: outside.example.com
+                os: linux
+            """);
+        var environment = Assert.Single(new SolutionLoader().Load(files.Root).Environments);
+        var pipeline = PipelineBuilder.Build("configure", graph => graph.Scope(new GroupSelector("nodes"), scope =>
+            scope.Compute(scope.TargetVar<string>("ip"), ip => ip, name: "Render address")));
+
+        var result = await Engine().CheckAsync(new EngineRequest(pipeline, environment));
+        Assert.False(result.Succeeded);
+        Assert.Collection(result.Diagnostics,
+            missing =>
+            {
+                Assert.Equal(("TARGET_VAR_REQUIRED", path, 2), (missing.Code, missing.FilePath, missing.Line!.Value));
+                Assert.Contains("variable 'ip' on target 'missing'", missing.Message);
+            },
+            mistyped =>
+            {
+                Assert.Equal(("TARGET_VAR_TYPE", path, 11), (mistyped.Code, mistyped.FilePath, mistyped.Line!.Value));
+                Assert.Contains("variable 'ip' on target 'mistyped' to be String, but it is Int64", mistyped.Message);
+            });
     }
 
     [Fact]

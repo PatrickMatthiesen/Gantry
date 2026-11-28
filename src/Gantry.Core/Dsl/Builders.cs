@@ -21,7 +21,14 @@ public sealed class PipelineBuilder(string name, InputSchema? inputs = null) : S
     }
 }
 
-public sealed class ScopeBuilder : StepBuilder;
+public sealed class ScopeBuilder : StepBuilder
+{
+    /// <summary>Returns the current host's effective inventory entry.</summary>
+    public ValueRef<TargetHost> Target() => ValueRef.ForTarget();
+
+    /// <summary>Requires a variable of type <typeparamref name="T"/> on each host that uses it.</summary>
+    public ValueRef<T> TargetVar<T>(string name) => ValueRef.ForTargetVariable<T>(name);
+}
 
 public sealed class SessionBuilder : StepBuilder
 {

@@ -55,7 +55,7 @@ internal sealed partial class PipelineRun
                 host.Set(compute.Output, compute.Evaluate(host));
                 return OperationResult.NoChange;
             case ReadFileNode read:
-                var path = read.Path.Select(host.Os);
+                var path = read.Path.Resolve(host.Os, host);
                 var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Files.Contains(path) || host.Plan.StoppedService || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
@@ -71,14 +71,14 @@ internal sealed partial class PipelineRun
             case ReadExecNode read:
                 if (Planning && host.Shell.DeferredCommand)
                     throw new DeferredValueException();
-                var command = await host.Session.ExecuteAsync(read.Command.Select(host.Os), cancellationToken).ConfigureAwait(false);
+                var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), cancellationToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService || host.Plan.Files.Count > 0 ||
                     host.Plan.Services.Count > 0))
                     throw new DeferredValueException();
                 host.Set(read.Output, command);
                 return OperationResult.NoChange;
             case WriteFileNode write:
-                return await FileOperation(host, write.Output, write.Path.Select(host.Os), write.Access?.Select(host.Os),
+                return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Select(host.Os),
                     _ => write.Content.Resolve(host), transform: false).ConfigureAwait(false);
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
@@ -99,7 +99,7 @@ internal sealed partial class PipelineRun
                     host.Defer(exec.Output);
                     return new OperationResult(PlanDisposition.Deferred, "Pending command execution. The engine makes one attempt and checks the exit code.");
                 }
-                var result = await RunCommand(host, exec.Command.Select(host.Os), "EXEC_WRITE_FAILED",
+                var result = await RunCommand(host, exec.Command.Resolve(host.Os, host), "EXEC_WRITE_FAILED",
                     "The write command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
                 host.Set(exec.Output, result);
                 return OperationResult.Change;
@@ -531,7 +531,7 @@ internal sealed partial class PipelineRun
         switch (node)
         {
             case WriteFileNode write:
-                MarkFile(write.Path.Select(host.Os));
+                MarkFileProfile(write.Path);
                 break;
             case TransformFileNode transform:
                 MarkFile(transform.Path.Select(host.Os));
@@ -556,6 +556,18 @@ internal sealed partial class PipelineRun
                 host.Plan.UnknownEffects = true;
                 host.Shell.DeferredCommand = true;
                 break;
+        }
+
+        void MarkFileProfile(PlatformProfile<string> path)
+        {
+            if (!potentiallyChanged || path.Reference is { } reference && !host.CanRead(reference))
+            {
+                host.Plan.Mutations++;
+                host.Plan.UnknownEffects |= potentiallyChanged;
+                return;
+            }
+
+            MarkFile(path.Resolve(host.Os, host));
         }
 
         void MarkFile(string path)

@@ -78,6 +78,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         private readonly HashSet<string> _providers = environment.SecretProviders.Select(provider => provider.Id)
             .ToHashSet(StringComparer.Ordinal);
 
+        private bool _hasPipelineTargets;
+
         public List<Diagnostic> Diagnostics { get; } = [];
 
         public void Check(EngineRequest request, TargetSelection selection)
@@ -121,6 +123,11 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 }
             }
             Block(pipeline.Body, selection.Targets, [], pipeline.Name, selection);
+            if (selection.Filtered && selection.Targets.Count > 0 && !_hasPipelineTargets)
+            {
+                Error("TARGET_FILTER_NO_PIPELINE_MATCH",
+                    $"Target filter '{request.TargetFilter}' matches no targets in pipeline '{pipeline.Name}'.");
+            }
         }
 
         private ConfigOrigin InputLocation => new(ConfigLayer.Environment, environment.SourceFile, _source?.InputsLine);
@@ -229,6 +236,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var path = $"{scope} / {node.Name}";
+                if (node is not (ScopeNode or WhenNode))
+                    _hasPipelineTargets |= targets.Count > 0;
                 switch (node)
                 {
                     case ScopeNode nested:
@@ -245,6 +254,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("SELECTOR_CARDINALITY", $"{path} has a selector that does not match exactly one target.");
                             selected = [];
                         }
+                        _hasPipelineTargets |= selected.Count > 0;
                         if (nested.MaxInFlight is <= 0)
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
                         var inherited = selected.All(target => targets.Any(parent => parent.Id == target.Id))
@@ -349,6 +359,11 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 {
                     if (profile is null)
                         return;
+                    if (profile.Reference is { } reference)
+                    {
+                        Dependencies([reference]);
+                        return;
+                    }
                     foreach (var os in OperatingSystems())
                     {
                         if (!profile.TrySelect(os, out _))
@@ -366,7 +381,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 {
                     foreach (var reference in references)
                     {
-                        if (!defined.Contains(reference))
+                        if (reference.TargetVariableName is { } variable)
+                        {
+                            foreach (var target in targets)
+                                CheckTargetVariable(reference, variable, target, path);
+                        }
+                        else if (!reference.IsTargetValue && !defined.Contains(reference))
                             Error("VALUE_UNDEFINED", $"{path} uses '{reference.Name}' before it is defined in this scope.");
                     }
                 }
@@ -376,6 +396,23 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     if (operand is Operand<T>.Reference reference)
                         Dependencies([reference.Value]);
                 }
+            }
+        }
+
+        private void CheckTargetVariable(ValueRef reference, string variable, TargetHost target, string path)
+        {
+            var targetOrigin = _source?.Targets.GetValueOrDefault(target.Id);
+            if (!target.Variables.TryGetValue(variable, out var value))
+            {
+                Error("TARGET_VAR_REQUIRED", $"{path} requires variable '{variable}' on target '{target.Id}'.",
+                    targetOrigin?.Line, targetOrigin?.FilePath);
+            }
+            else if (!reference.ValueType.IsInstanceOfType(value))
+            {
+                var origin = target.VariableOrigins.GetValueOrDefault(variable) ?? targetOrigin;
+                Error("TARGET_VAR_TYPE",
+                    $"{path} requires variable '{variable}' on target '{target.Id}' to be {reference.ValueType.Name}, but it is {value?.GetType().Name ?? "null"}.",
+                    origin?.Line, origin?.FilePath);
             }
         }
 

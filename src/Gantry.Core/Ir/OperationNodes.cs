@@ -13,7 +13,12 @@ public enum ShellKind
 public sealed record ShellCommand(
     string Script,
     IReadOnlyDictionary<string, string>? Environment = null,
-    TimeSpan? Timeout = null);
+    TimeSpan? Timeout = null)
+{
+    /// <summary>Overrides whether SSH sh runs the command in the persistent interpreter.</summary>
+    /// <remarks>Unscoped child session commands preserve state by default. Use a subshell to honor errexit.</remarks>
+    public bool? PreserveShellState { get; init; }
+}
 
 public sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError);
 

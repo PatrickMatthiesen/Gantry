@@ -1,16 +1,30 @@
+using Gantry.Core.Model;
+
 namespace Gantry.Core.Ir;
 
-/// <summary>An identity-based handle. Store outputs per target and execution scope.</summary>
+/// <summary>An identity-based handle for an output or an inventory value.</summary>
 public abstract class ValueRef
 {
-    private protected ValueRef(string name)
+    private protected ValueRef(string name, bool isTargetValue = false, string? targetVariableName = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         Name = name;
+        IsTargetValue = isTargetValue;
+        TargetVariableName = targetVariableName;
     }
 
     public string Name { get; }
+    public bool IsTargetValue { get; }
+    public string? TargetVariableName { get; }
     public abstract Type ValueType { get; }
+
+    internal static ValueRef<TargetHost> ForTarget() => new("Target", targetVariableName: null);
+
+    internal static ValueRef<T> ForTargetVariable<T>(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        return new ValueRef<T>($"Target variable {name}", name);
+    }
 
     public override string ToString() => Name;
 }
@@ -19,16 +33,18 @@ public sealed class ValueRef<T> : ValueRef
 {
     public ValueRef(string name) : base(name) { }
 
+    internal ValueRef(string name, string? targetVariableName) : base(name, true, targetVariableName) { }
+
     public override Type ValueType => typeof(T);
 }
 
-/// <summary>Resolves outputs in the current target and execution scope.</summary>
+/// <summary>Resolves values in the current target and execution scope.</summary>
 public interface IValueReader
 {
     T Read<T>(ValueRef<T> reference);
 }
 
-/// <summary>A literal or an output reference used as an operation argument.</summary>
+/// <summary>A literal or a value reference used as an operation argument.</summary>
 public abstract record Operand<T>
 {
     private Operand() { }

@@ -67,6 +67,38 @@ public sealed class TransportSshTests
     }
 
     [Fact]
+    public async Task LinuxErrexitStopsTheScriptAndKeepsTheChannelUsable()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        await using var channel = TransportFileRegressionTests.StartShell(ShellKind.Sh);
+        var result = await channel.ExecuteAsync(new ShellCommand("set -e\nfalse\necho should-not-run"));
+        Assert.Equal(1, result.ExitCode);
+        Assert.DoesNotContain("should-not-run", result.StandardOutput);
+
+        var next = await channel.ExecuteAsync(new ShellCommand("false; echo still-connected"));
+        Assert.Equal(0, next.ExitCode);
+        Assert.Equal("still-connected", next.StandardOutput.Trim());
+    }
+
+    [Fact]
+    public async Task LinuxChildSessionPreservesExportedState()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        await using var parent = new SshTargetSession(new TargetHost("host", "localhost", TargetOs.Linux),
+            TransportFileRegressionTests.StartShell(ShellKind.Sh),
+            (shell, _) => ValueTask.FromResult(TransportFileRegressionTests.StartShell(shell)));
+        await using var child = await parent.OpenChildSessionAsync("stateful");
+        Assert.Equal(0, (await child.ExecuteAsync(new ShellCommand("export gantry_state=initialized"))).ExitCode);
+        var result = await child.ExecuteAsync(new ShellCommand("printf '%s' \"$gantry_state\""));
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal("initialized", result.StandardOutput);
+    }
+
+    [Fact]
     public async Task ShellQuotesLinuxEnvironmentAndWorkingDirectory()
     {
         var stream = new ScriptedStream(EmptyFrame);

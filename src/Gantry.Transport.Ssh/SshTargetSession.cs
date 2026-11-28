@@ -16,6 +16,7 @@ public sealed partial class SshTargetSession : ITargetSession
     private readonly Func<CancellationToken, ValueTask<ITargetSession>>? _reopenSession;
     private readonly SftpClient? _sftp;
     private readonly SshClient? _ownedSsh;
+    private readonly bool _preserveShellState;
     private readonly SshClient? _bastion;
     private readonly ForwardedPortLocal? _forward;
     private readonly SemaphoreSlim _lifetime = new(1);
@@ -26,7 +27,7 @@ public sealed partial class SshTargetSession : ITargetSession
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
         SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null,
         SshClient? bastion = null, ForwardedPortLocal? forward = null,
-        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null)
+        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null, bool preserveShellState = false)
     {
         Target = target;
         _shell = shell;
@@ -34,6 +35,7 @@ public sealed partial class SshTargetSession : ITargetSession
         _openShell = openShell;
         _sftp = sftp;
         _reopenSession = reopenSession;
+        _preserveShellState = preserveShellState;
         _ownedSsh = ownedSsh;
         _bastion = bastion;
         _forward = forward;
@@ -264,6 +266,9 @@ public sealed partial class SshTargetSession : ITargetSession
         ShellCommand command, string? workingDirectory, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(command);
+        if (_preserveShellState && _shell.Shell == ShellKind.Sh && command.PreserveShellState is null)
+            command = command with { PreserveShellState = true };
         return _shell.ExecuteAsync(command, workingDirectory, cancellationToken);
     }
 
@@ -288,7 +293,8 @@ public sealed partial class SshTargetSession : ITargetSession
                 throw new InvalidOperationException("A child SSH session with that name is already open.");
 
             var channel = await _openShell(shell ?? _shell.Shell, cancellationToken).ConfigureAwait(false);
-            var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell, reopenSession: _reopenSession);
+            var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell,
+                reopenSession: _reopenSession, preserveShellState: true);
             _children[name] = child;
             return child;
         }

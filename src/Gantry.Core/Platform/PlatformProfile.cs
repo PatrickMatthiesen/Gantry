@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using Gantry.Core.Ir;
 using Gantry.Core.Model;
 
 namespace Gantry.Core.Platform;
@@ -38,6 +39,15 @@ public sealed record PlatformProfile<T>
         }
     }
 
+    private PlatformProfile(ValueRef<T> reference)
+    {
+        ArgumentNullException.ThrowIfNull(reference);
+        Reference = reference;
+        HasLinux = true;
+        HasWindows = true;
+    }
+
+    public ValueRef<T>? Reference { get; }
     public bool HasLinux { get; }
     public bool HasWindows { get; }
     public T Linux => Select(TargetOs.Linux);
@@ -47,20 +57,35 @@ public sealed record PlatformProfile<T>
 
     public static PlatformProfile<T> WindowsOnly(T value) => new(TargetOs.Windows, value);
 
+    internal static PlatformProfile<T> FromValue(ValueRef<T> reference) => new(reference);
+
+    public T Resolve(TargetOs os, IValueReader values)
+    {
+        if (Reference is null)
+            return Select(os);
+
+        var value = values.Read(Reference);
+        Validate(value, os, nameof(Reference));
+        return value;
+    }
+
     public T Select(TargetOs os) => TrySelect(os, out var value)
         ? value
-        : throw new InvalidOperationException($"The profile has no specification for {os}.");
+        : throw new InvalidOperationException(Reference is null
+            ? $"The profile has no specification for {os}."
+            : "The profile must be resolved against the current target.");
 
+    /// <summary>Returns the static specification, if one is available.</summary>
     public bool TrySelect(TargetOs os, [MaybeNullWhen(false)] out T value)
     {
         switch (os)
         {
             case TargetOs.Linux:
                 value = _linux!;
-                return HasLinux;
+                return HasLinux && Reference is null;
             case TargetOs.Windows:
                 value = _windows!;
-                return HasWindows;
+                return HasWindows && Reference is null;
             default:
                 throw new ArgumentOutOfRangeException(nameof(os));
         }

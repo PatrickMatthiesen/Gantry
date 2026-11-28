@@ -43,7 +43,7 @@ internal sealed partial class PipelineRun(
                 target => target.Id, path, new FailurePolicy.Continue(), async target =>
                 {
                     var session = await transport.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
-                    _connected[target.Id] = new HostContext(session);
+                    _connected[target.Id] = new HostContext(target, session);
                     if (target.Elevate && !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
                         throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation.");
                 }, "TARGET_CONNECTION", "Could not connect to or verify the target.").ConfigureAwait(false);
@@ -527,18 +527,19 @@ internal sealed partial class PipelineRun(
     }
 
     private sealed class HostContext(
-        ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values,
+        TargetHost target, ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values,
         Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan, ShellState shell) : IValueReader
     {
         private static readonly object Deferred = new();
 
-        public HostContext(ITargetSession session) : this(session, session, [], new Dictionary<string, ServiceSpec>(Comparer(session)),
-            new Dictionary<string, ServiceSpec>(Comparer(session)), new PlanState(Comparer(session)), new ShellState()) { }
+        public HostContext(TargetHost target, ITargetSession session) : this(target, session, session, [],
+            new Dictionary<string, ServiceSpec>(Comparer(target)), new Dictionary<string, ServiceSpec>(Comparer(target)),
+            new PlanState(Comparer(target)), new ShellState()) { }
 
         public ITargetSession Session { get; } = session;
         public ITargetSession ControlSession { get; } = controlSession;
-        public TargetOs Os => Session.Target.Os;
-        public string Id => Session.Target.Id;
+        public TargetOs Os => target.Os;
+        public string Id => target.Id;
         public Dictionary<string, ServiceSpec> Stopped { get; } = stopped;
         // Includes confirmed temporary stops until the enclosing settings change finishes.
         public Dictionary<string, ServiceSpec> UncertainStops { get; } = uncertainStops;
@@ -552,7 +553,7 @@ internal sealed partial class PipelineRun(
         }
 
         public HostContext Fork(ITargetSession? child = null, ShellState? childState = null) =>
-            new(child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, UncertainStops, Plan,
+            new(target, child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, UncertainStops, Plan,
                 child is null ? Shell : childState ?? new ShellState());
 
         public void Set(ValueRef reference, object? value) => values[reference] = value;
@@ -560,15 +561,23 @@ internal sealed partial class PipelineRun(
         public bool IsDeferred(ValueRef reference) => values.TryGetValue(reference, out var value) &&
             ReferenceEquals(value, Deferred);
 
+        public bool CanRead(ValueRef reference) => reference.IsTargetValue ||
+            (values.TryGetValue(reference, out var value) && !ReferenceEquals(value, Deferred));
+
         public T Read<T>(ValueRef<T> reference)
         {
+            if (reference.TargetVariableName is { } variable)
+                return (T)target.Variables[variable]!;
+            if (reference.IsTargetValue)
+                return (T)(object)target;
+
             var value = values[reference];
             if (ReferenceEquals(value, Deferred))
                 throw new DeferredValueException();
             return (T)value!;
         }
 
-        private static StringComparer Comparer(ITargetSession session) => session.Target.Os == TargetOs.Windows
+        private static StringComparer Comparer(TargetHost target) => target.Os == TargetOs.Windows
             ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     }
 }

@@ -10,12 +10,12 @@ on:
         required: false
         type: string
 
-permissions:
-  contents: write
-  packages: write
-
 jobs:
   release:
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -100,10 +100,17 @@ jobs:
           dotnet nuget push 'artifacts/packages/*.nupkg' --skip-duplicate --no-symbols \
             --source github --api-key "$GITHUB_TOKEN" --configfile "$config"
 
+      - name: Sign in to NuGet.org
+        if: ${{ vars.NUGET_USER != '' }}
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Publish to NuGet.org
-        if: ${{ env.NUGET_API_KEY != '' }}
+        if: ${{ vars.NUGET_USER != '' }}
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           dotnet nuget push 'artifacts/packages/*.nupkg' --skip-duplicate \
             --source https://api.nuget.org/v3/index.json --api-key "$NUGET_API_KEY"

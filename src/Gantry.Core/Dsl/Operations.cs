@@ -11,6 +11,9 @@ public abstract partial class StepBuilder
         AddOutput<ReadOnlyMemory<byte>?>(name, Describe("Read file", path, value => value),
             output => new ReadFileNode(output.Name, path, output));
 
+    public ValueRef<ReadOnlyMemory<byte>?> ReadFile(ValueRef<string> path, string? name = null) =>
+        ReadFile(PlatformProfile<string>.FromValue(path), name);
+
     public ValueRef<ServiceState> ReadService(PlatformProfile<ServiceSpec> service, string? name = null) =>
         AddOutput<ServiceState>(name, Describe("Read service", service, spec => spec.Name),
             output => new ReadServiceNode(output.Name, service, output));
@@ -21,6 +24,9 @@ public abstract partial class StepBuilder
 
     public ValueRef<CommandResult> ReadExec(ShellCommand command, string? name = null) =>
         ReadExec(Platform.Select(command, command), name);
+
+    public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null) =>
+        ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name);
 
     public ValueRef<ChangeResult> WriteFile(
         PlatformProfile<string> path,
@@ -36,6 +42,20 @@ public abstract partial class StepBuilder
         PlatformProfile<FileAccessSpec>? access = null,
         string? name = null) =>
         WriteFile(path, new Operand<ReadOnlyMemory<byte>>.Literal(content.ToArray()), access, name);
+
+    public ValueRef<ChangeResult> WriteFile(
+        ValueRef<string> path,
+        Operand<ReadOnlyMemory<byte>> content,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null) =>
+        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name);
+
+    public ValueRef<ChangeResult> WriteFile(
+        ValueRef<string> path,
+        ReadOnlyMemory<byte> content,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null) =>
+        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name);
 
     public ValueRef<ChangeResult> TransformFile(
         PlatformProfile<string> path,
@@ -99,6 +119,9 @@ public abstract partial class StepBuilder
     public ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null) =>
         ExecWrite(Platform.Select(command, command), name);
 
+    public ValueRef<CommandResult> ExecWrite(ValueRef<ShellCommand> command, string? name = null) =>
+        ExecWrite(PlatformProfile<ShellCommand>.FromValue(command), name);
+
     private ValueRef<ChangeResult> AddTransform(
         PlatformProfile<string> path,
         Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> transform,
@@ -117,6 +140,9 @@ public abstract partial class StepBuilder
 
     private static string Describe<T>(string verb, PlatformProfile<T> profile, Func<T, string> describe)
     {
+        if (profile.Reference is not null)
+            return $"{verb} from {profile.Reference.Name}";
+
         var linux = profile.TrySelect(TargetOs.Linux, out var linuxSpec) ? describe(linuxSpec) : null;
         var windows = profile.TrySelect(TargetOs.Windows, out var windowsSpec) ? describe(windowsSpec) : null;
         return linux is null || windows is null || linux == windows

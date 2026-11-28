@@ -30,7 +30,7 @@ internal static class ShellProtocol
         }
 
         return shell == ShellKind.Sh
-            ? BuildSh(command.Script, environment, workingDirectory, nonce, input)
+            ? BuildSh(command.Script, environment, workingDirectory, nonce, input, command.PreserveShellState == true)
             : BuildPowerShell(command.Script, environment, workingDirectory, nonce, input);
     }
 
@@ -53,33 +53,37 @@ internal static class ShellProtocol
         (char.IsAsciiLetter(name[0]) || name[0] == '_') &&
         name.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
 
-    private static string BuildSh(string script, KeyValuePair<string, string>[] environment, string? directory, string nonce, bool input)
+    private static string BuildSh(string script, KeyValuePair<string, string>[] environment, string? directory,
+        string nonce, bool input, bool preserveShellState)
     {
         var delimiter = input ? PayloadDelimiter(nonce) : "";
         var operation = new StringBuilder();
-        var scoped = environment.Length > 0 || directory is not null;
-        if (scoped)
-            operation.Append("(\n");
+        var stateful = preserveShellState && environment.Length == 0 && directory is null && !input;
+        operation.Append(stateful ? "if {\n" : "(\n");
         if (directory is not null)
             operation.Append("cd -- ").Append(QuoteSh(directory)).Append(" || exit $?\n");
         foreach (var (name, value) in environment)
             operation.Append("export ").Append(name).Append('=').Append(QuoteSh(value)).Append(" || exit $?\n");
         operation.Append("eval ").Append(QuoteSh(script));
-        if (scoped)
-            operation.Append("\n)");
+        operation.Append(stateful ? "\n}" : "\n)")
+            .Append(input ? " <<'" + delimiter + "'" : " </dev/null")
+            .Append(" 2>&9 8<&- 9>&-");
+        if (stateful)
+            operation.Append("; then __gantry_status=0; else __gantry_status=$?; fi");
 
         // Read and write descriptors keep the stderr file accessible after unlinking it.
         // The command cannot consume the shell's input, including later frame commands.
+        // An unguarded subshell honors errexit. Guard in-place commands to keep the interpreter alive.
         return $$"""
             {
             printf '\036%s:out\037' '{{nonce}}'
             if __gantry_err=$(command mktemp /tmp/gantry.XXXXXXXXXX); then
               exec 8<"$__gantry_err" 9>"$__gantry_err"
               command rm -f -- "$__gantry_err"
-              if {
+            {{(stateful ? "" : "  set +e")}}
             {{operation}}
-              } {{(input ? "<<'" + delimiter + "'" : "</dev/null")}} 2>&9 8<&- 9>&-; then __gantry_status=0; else __gantry_status=$?; fi
             {{delimiter}}
+            {{(stateful ? "  set +e" : "  __gantry_status=$?")}}
               exec 9>&-
               printf '\036%s:err\037' '{{nonce}}'
               command cat <&8
