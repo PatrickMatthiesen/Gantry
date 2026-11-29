@@ -51,19 +51,19 @@ public sealed class CliLauncherTests
     }
 
     [Fact]
-    public async Task LaunchesFileBasedHostAndTracksYamlAndSourceEdits()
+    public async Task LaunchesFileBasedHostWithNestedModulesAndRebuildsAfterSourceRestore()
     {
         var directory = Directory.CreateTempSubdirectory("gantry-file-launcher-");
         try
         {
             var root = directory.CreateSubdirectory("file consumer repo").FullName;
-            var modules = Directory.CreateDirectory(Path.Combine(root, "modules")).FullName;
+            var modules = Directory.CreateDirectory(Path.Combine(root, "modules", "adguard")).FullName;
             var project = Directory.CreateDirectory(Path.Combine(root, "projects", "example")).FullName;
             var envs = Directory.CreateDirectory(Path.Combine(project, "envs")).FullName;
             var environments = Directory.CreateDirectory(Path.Combine(root, "environments")).FullName;
             var manifest = Path.Combine(root, "gantry.solution.yaml");
             var entrypoint = Path.Combine(root, "gantry.cs");
-            var module = Path.Combine(modules, "Words.cs");
+            var reconciler = Path.Combine(modules, "Reconciler.cs");
             var pipeline = Path.Combine(project, "pipeline.cs");
             var home = Path.Combine(envs, "home.yaml");
 
@@ -79,7 +79,10 @@ public sealed class CliLauncherTests
                     .AddPipeline(Words.Name, Example.Build, project: "example")
                     .RunAsync();
                 """);
-            File.WriteAllText(module, """static class Words { public const string Name = "example"; }""");
+            File.WriteAllText(Path.Combine(modules, "Install.cs"),
+                """static class Words { public const string Name = Reconciler.Name; }""");
+            const string originalModule = """static class Reconciler { public const string Name = "example"; }""";
+            File.WriteAllText(reconciler, originalModule);
             File.WriteAllText(pipeline, """
                 using Gantry.Core.Dsl;
                 using Gantry.Core.Ir;
@@ -135,8 +138,18 @@ public sealed class CliLauncherTests
             Assert.True(File.GetLastWriteTimeUtc(assembly) > builtAt);
             builtAt = File.GetLastWriteTimeUtc(assembly);
 
-            File.WriteAllText(module, File.ReadAllText(module).Replace("example", "renamed"));
+            File.WriteAllText(reconciler, originalModule.Replace("example", "renamed"));
+            var editedAt = File.GetLastWriteTimeUtc(reconciler);
             await AssertStep("Changed step", "renamed");
+            Assert.True(File.GetLastWriteTimeUtc(assembly) > builtAt);
+            builtAt = File.GetLastWriteTimeUtc(assembly);
+
+            File.WriteAllText(reconciler, originalModule);
+            // Preserve the cached timestamp to require content-based invalidation.
+            File.SetLastWriteTimeUtc(reconciler, editedAt);
+            Assert.Equal(editedAt, File.GetLastWriteTimeUtc(reconciler));
+            Assert.True(editedAt < builtAt);
+            await AssertStep("Changed step");
             Assert.True(File.GetLastWriteTimeUtc(assembly) > builtAt);
 
             File.WriteAllText(entrypoint, File.ReadAllText(entrypoint).Replace("Words.Name, Example.Build", """ "registered", Example.Build """));

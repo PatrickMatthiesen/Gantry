@@ -60,6 +60,8 @@ return await GantryHost.CreateBuilder(args)
     .RunAsync();
 ```
 
+The recursive `#:include` directives allow single C# files such as `modules/adguard.cs` and `projects/pelican.cs`, or multi-file subfolders such as `modules/adguard/Install.cs` and `modules/adguard/Reconciler.cs`.
+
 Adjust the project reference to your Gantry checkout. Use `dotnet build gantry.cs` to compile the app or `dotnet run --file gantry.cs -- list` to run it directly. `PublishAot=false` keeps JSON reflection available when using the SDK directly. Gantry builds the app on its first invocation and reuses the assembly after YAML changes. Source changes trigger a build.
 
 ## Inspect a pipeline offline

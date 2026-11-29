@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Gantry.Engine;
 
@@ -159,7 +160,8 @@ internal static class ProjectLauncher
 
         var assembly = metadata.Assembly;
         var lastBuild = File.GetLastWriteTimeUtc(assembly);
-        var needsBuild = (sameProject && (cached!.NeedsBuild || metadata != cached)) ||
+        var cachedBuildInvalid = sameProject && (cached!.NeedsBuild || metadata != cached);
+        var needsBuild = cachedBuildInvalid ||
             !File.Exists(assembly) ||
             inputs.Any(input => input.LastWriteTicks > lastBuild.Ticks) ||
             (fileBased
@@ -172,6 +174,9 @@ internal static class ProjectLauncher
             WriteCache(cachePath, metadata with { NeedsBuild = true, Sources = sources });
             // Persistent build workers can keep the redirected output stream open after dotnet exits.
             string[] buildArgs = ["build", project, "--nologo", "-v", "quiet", "--disable-build-servers"];
+            // The SDK can skip compilation when changed inputs have older timestamps than the DLL.
+            if (fileBased || cachedBuildInvalid)
+                buildArgs = [.. buildArgs, "--no-incremental"];
             // File-based apps default to AOT publishing settings. Gantry runs the managed assembly.
             if (fileBased)
                 buildArgs = [.. buildArgs, "-p:JsonSerializerIsReflectionEnabledByDefault=true"];
@@ -195,11 +200,15 @@ internal static class ProjectLauncher
     private static bool HasExtension(string path, string extension) =>
         Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
 
-    private static BuildInput BuildInputForFile(string file) => new(file, File.GetLastWriteTimeUtc(file).Ticks);
+    private static BuildInput BuildInputForFile(string file)
+    {
+        using var stream = File.OpenRead(file);
+        return new BuildInput(file, File.GetLastWriteTimeUtc(file).Ticks, Convert.ToHexString(SHA256.HashData(stream)));
+    }
 
     private static IEnumerable<string> FileBasedSources(string directory, string solutionDirectory)
     {
-        foreach (var file in SourceFiles(directory))
+        foreach (var file in SourceFiles(directory, includeBuildFiles: true))
             yield return file;
         if (!PathComparer.Equals(directory, solutionDirectory))
         {
@@ -208,7 +217,7 @@ internal static class ProjectLauncher
                 var path = Path.Combine(solutionDirectory, name);
                 if (Directory.Exists(path))
                 {
-                    foreach (var file in SourceFiles(path))
+                    foreach (var file in SourceFiles(path, includeBuildFiles: true))
                         yield return file;
                 }
             }
@@ -217,22 +226,26 @@ internal static class ProjectLauncher
 
     private static IEnumerable<BuildInput> GetBuildInputs(string project, string directory)
     {
-        yield return new BuildInput(project, File.GetLastWriteTimeUtc(project).Ticks);
+        yield return BuildInputForFile(project);
         for (DirectoryInfo? parent = new(directory); parent is not null; parent = parent.Parent)
         {
             foreach (var name in BuildInputNames)
             {
                 var path = Path.Combine(parent.FullName, name);
                 if (File.Exists(path))
-                    yield return new BuildInput(path, File.GetLastWriteTimeUtc(path).Ticks);
+                    yield return BuildInputForFile(path);
             }
         }
     }
 
-    private static IEnumerable<string> SourceFiles(string directory)
+    private static IEnumerable<string> SourceFiles(string directory, bool includeBuildFiles = false)
     {
-        foreach (var file in Directory.EnumerateFiles(directory, "*.cs"))
-            yield return file;
+        foreach (var file in Directory.EnumerateFiles(directory, includeBuildFiles ? "*" : "*.cs"))
+        {
+            if (!includeBuildFiles || HasExtension(file, ".cs") || HasExtension(file, ".csproj") ||
+                BuildInputNames.Contains(Path.GetFileName(file), PathComparer))
+                yield return file;
+        }
 
         var options = new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint };
         foreach (var child in Directory.EnumerateDirectories(directory, "*", options))
@@ -241,7 +254,7 @@ internal static class ProjectLauncher
             if (name.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("obj", StringComparison.OrdinalIgnoreCase))
                 continue;
-            foreach (var file in SourceFiles(child))
+            foreach (var file in SourceFiles(child, includeBuildFiles))
                 yield return file;
         }
     }
@@ -304,6 +317,6 @@ internal static class ProjectLauncher
         return 1;
     }
 
-    private sealed record BuildInput(string Path, long LastWriteTicks);
+    private sealed record BuildInput(string Path, long LastWriteTicks, string? ContentHash);
     private sealed record BuildMetadata(string Project, string Assembly, BuildInput[] Inputs, bool NeedsBuild, BuildInput[]? Sources = null);
 }
