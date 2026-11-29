@@ -288,6 +288,76 @@ public sealed class EngineV02Tests
     }
 
     [Fact]
+    public async Task ProjectTargetSchemasMergeWithSolutionRulesAndStayWithinTheProject()
+    {
+        using var files = new ConfigurationFiles();
+        files.Write(SolutionLoader.DefaultFileName, """
+            name: test
+            targetSchemas:
+              - fields:
+                  - { name: fqdn, type: string, required: true, format: fqdn }
+            """);
+        var inventory = files.Write("environments/home.yaml", """
+            targets:
+              - id: first
+                address: first.example.com
+                os: linux
+                groups: [nodes]
+                variables: { fqdn: first.example.com }
+              - id: second
+                address: second.example.com
+                os: linux
+                groups: [nodes]
+                variables: { fqdn: second.example.com }
+            """);
+        files.Write("projects/a/config.yaml", """
+            targetSchemas:
+              - group: nodes
+                fields:
+                  - { name: ip, type: string, required: true, format: ip }
+            """);
+        files.Write("projects/b/config.yaml", "inputs: {}");
+        var overlay = files.Write("projects/a/envs/home.yaml", """
+            targets:
+              - id: first
+                variables:
+                  ip: invalid
+            """);
+
+        EnvironmentConfig Load() => Assert.Single(new SolutionLoader().Load(files.Root).Environments);
+        var shared = Load();
+        Assert.Single(shared.TargetSchemas);
+        Assert.Equal(2, shared.ProjectConfigs["a"].TargetSchemas.Count);
+        Assert.Single(shared.ProjectConfigs["b"].TargetSchemas);
+
+        Task<CheckResult> Check(EnvironmentConfig environment) =>
+            Engine().CheckAsync(new EngineRequest(EmptyPipeline, environment));
+
+        var invalid = await Check(shared.ProjectConfigs["a"]);
+        Assert.Collection(invalid.Diagnostics,
+            format =>
+            {
+                Assert.Equal(("INPUT_FORMAT", overlay, 4), (format.Code, format.FilePath, format.Line!.Value));
+                Assert.Contains("Target 'first': Input 'ip'", format.Message);
+            },
+            missing =>
+            {
+                Assert.Equal(("INPUT_REQUIRED", inventory, 7), (missing.Code, missing.FilePath, missing.Line!.Value));
+                Assert.Contains("Target 'second': Input 'ip'", missing.Message);
+            });
+        Assert.True((await Check(shared.ProjectConfigs["b"])).Succeeded);
+
+        files.Write("projects/a/envs/home.yaml", """
+            targets:
+              - id: first
+                variables: { ip: 192.0.2.1 }
+              - id: second
+                variables: { ip: 192.0.2.2 }
+            """);
+        Assert.True((await Check(Load().ProjectConfigs["a"])).Succeeded);
+    }
+
+    [Fact]
     public async Task StrictSchemasKeepUnknownKeyChecksAndAllowDeclaredSharedInputsInPipelineSchema()
     {
         using var files = new ConfigurationFiles();

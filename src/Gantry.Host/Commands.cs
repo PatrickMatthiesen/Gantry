@@ -19,9 +19,6 @@ internal class SolutionOptions : CommandSettings
 
     [CommandOption("--json")]
     public bool Json { get; init; }
-
-    [CommandOption("--demo")]
-    public bool Demo { get; init; }
 }
 
 internal class PipelineOptions : SolutionOptions
@@ -93,7 +90,7 @@ internal sealed record PipelineRegistration(
     string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
 
 internal sealed class CommandRuntime(
-    IGantryServiceFactory factory, GantryServiceFactory demoFactory, IAnsiConsole console, TextWriter output,
+    IGantryServiceFactory factory, GantryServiceFactory offlineFactory, IAnsiConsole console, TextWriter output,
     IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null)
 {
     private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
@@ -194,7 +191,7 @@ internal sealed class CommandRuntime(
             var request = new EngineRequest(pipeline, environment) { TargetFilter = settings.Target };
             if (show)
             {
-                var check = demoFactory.Check(request, cancellationToken);
+                var check = offlineFactory.Check(request, cancellationToken);
                 if (!check.Succeeded)
                     return RenderDiagnostics(check.Diagnostics);
 
@@ -207,16 +204,7 @@ internal sealed class CommandRuntime(
             }
 
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
-            IGantryEngine engine;
-            if (settings.Demo && phase != ExecutionPhase.Check)
-            {
-                (pipeline, engine) = demoFactory.CreateDemo(solutionPath, environment, pipeline, skipSecrets);
-                request = request with { Pipeline = pipeline };
-            }
-            else
-            {
-                engine = factory.Create(environment, skipSecrets);
-            }
+            var engine = factory.Create(environment, skipSecrets);
 
             switch (phase)
             {
@@ -268,8 +256,6 @@ internal sealed class CommandRuntime(
 
         int RenderPlan(PlanResult result)
         {
-            if (settings.Demo && result.Succeeded)
-                result = result with { Diagnostics = [DemoNotice, .. result.Diagnostics] };
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -279,8 +265,6 @@ internal sealed class CommandRuntime(
 
         int RenderApply(ApplyResult result)
         {
-            if (settings.Demo && result.Succeeded)
-                result = result with { Diagnostics = [DemoNotice, .. result.Diagnostics] };
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -288,9 +272,6 @@ internal sealed class CommandRuntime(
             return result.Succeeded ? 0 : 1;
         }
     }
-
-    private static readonly Diagnostic DemoNotice =
-        new("DEMO", DiagnosticSeverity.Info, "Demo mode uses in-memory targets.");
 
     private IReadOnlyDictionary<string, PipelineRegistration> PipelineFactories(SolutionManifest solution)
     {

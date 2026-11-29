@@ -5,9 +5,13 @@ using System.Text.Json;
 using Gantry.Cli;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
+using Gantry.Engine.Testing;
+using Gantry.Host;
+using Gantry.Secrets;
 using Spectre.Console;
 using Xunit;
 using YamlDotNet.Core;
@@ -353,6 +357,94 @@ public sealed class CliTests
             Assert.Contains("Credentials pending", terminal.ToString());
             Assert.DoesNotContain("private-reference", terminal.ToString());
             Assert.DoesNotContain("do-not-display-this-value", terminal.ToString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("plan", false)]
+    [InlineData("plan", true)]
+    [InlineData("apply", false)]
+    [InlineData("apply", true)]
+    public async Task ReadExecReportsScrubbedOutputAndOmitsRedactedProbes(string phase, bool json)
+    {
+        const string activeSecret = "active-probe-credential";
+        const string targetSecret = "private-value-from-target";
+        const string discoveredToken = "ghp_exampletargettoken1234567890";
+        var directory = Directory.CreateTempSubdirectory("gantry-read-exec-");
+        try
+        {
+            var manifest = Path.GetFullPath(Path.Combine(directory.FullName, "gantry.solution.yaml"));
+            File.WriteAllText(manifest, "name: test\nenvironments: [home.yaml]");
+            File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
+                secretProviders: [{id: fixture, kind: env}]
+                targets: [{id: node, address: node.example.com, os: linux}]
+                """);
+
+            var transport = new InMemoryTargetTransport();
+            var host = transport.AddHost(new TargetHost("node", "node.example.com", TargetOs.Linux));
+            host.ThrowOnUnhandledCommand = true;
+            host.CommandHandler = (_, command, _) => ValueTask.FromResult<CommandResult?>(command.Script switch
+            {
+                "health" => new CommandResult(0, "  200 OK\r\n  PHP 8.4.3  ", ""),
+                "echo credentials" => new CommandResult(0, $"Credentials {activeSecret} {discoveredToken}", ""),
+                "private check" => new CommandResult(4, targetSecret, targetSecret),
+                "failed check" => new CommandResult(7, "cached status", "  probe unavailable  "),
+                "long check" => new CommandResult(0, new string('x', 236) + activeSecret, ""),
+                _ => null
+            });
+            var provider = new InMemorySecretProvider("fixture", new Dictionary<string, string> { ["secret"] = activeSecret });
+            var factory = new InMemoryServiceFactory(transport, new CompositeSecretResolver([provider]));
+            using var terminal = new StringWriter();
+            using var output = new StringWriter();
+            string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+
+            var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
+                .AddPipeline("verify", () => PipelineBuilder.Build("verify", pipeline =>
+                    pipeline.Scope(new AllTargets(), scope =>
+                    {
+                        scope.ReadExec(new ShellCommand("health"), "Health probe");
+                        scope.WriteSecretFile(scope.Platform.Linux("/etc/fixture"), new SecretRef("fixture", "secret"),
+                            scope.Platform.Linux<FileAccessSpec>(new PosixFileAccess("root", "root", UnixFileMode.UserRead)));
+                        scope.ReadExec(new ShellCommand("echo credentials"), "Credential probe");
+                        scope.ReadExec(new ShellCommand("private check"), "Private probe", redacted: true);
+                        scope.ReadExec(new ShellCommand("failed check"), "Failed probe");
+                        scope.ReadExec(new ShellCommand("long check"), "Long probe");
+                    })))
+                .RunAsync(ConsoleFor(terminal), output, serviceFactory: factory);
+
+            var display = json ? output.ToString() : terminal.ToString();
+            Assert.True(exit == 0, display);
+            Assert.Contains("200 OK PHP 8.4.3", display);
+            Assert.Contains("Exit code 7: probe unavailable stdout: cached status", display);
+            Assert.DoesNotContain(activeSecret, display);
+            Assert.DoesNotContain(targetSecret, display);
+            Assert.DoesNotContain(discoveredToken, display);
+            if (json)
+            {
+                using var document = JsonDocument.Parse(display.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
+                var steps = document.RootElement.GetProperty("steps").EnumerateArray().ToDictionary(
+                    step => step.GetProperty("path").EnumerateArray().Last().GetString()!);
+                Assert.Equal("200 OK PHP 8.4.3", steps["Health probe"].GetProperty("summary").GetString());
+                Assert.Contains("Credentials [REDACTED] [redacted]",
+                    steps["Credential probe"].GetProperty("summary").GetString());
+                var privateProbe = steps["Private probe"];
+                if (phase == "plan")
+                    Assert.Equal("Pending a prior operation.", privateProbe.GetProperty("summary").GetString());
+                else
+                    Assert.False(privateProbe.TryGetProperty("summary", out _));
+                var longSummary = steps["Long probe"].GetProperty("summary").GetString()!;
+                Assert.True(longSummary.Length <= 240);
+                Assert.EndsWith("…", longSummary);
+                Assert.DoesNotContain(activeSecret[..4], longSummary);
+            }
+            else
+            {
+                Assert.Contains("Credentials [REDACTED] [redacted]", display);
+            }
         }
         finally
         {

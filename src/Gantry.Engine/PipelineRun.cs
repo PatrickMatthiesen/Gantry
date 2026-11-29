@@ -449,9 +449,9 @@ internal sealed partial class PipelineRun(
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
-        TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null) =>
+        TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
-            diagnostic, disposition));
+            diagnostic, disposition) { Summary = RedactText(summary) });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
 

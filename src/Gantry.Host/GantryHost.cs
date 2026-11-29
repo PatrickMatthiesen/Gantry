@@ -55,10 +55,11 @@ public sealed class GantryHostBuilder
     public Task<int> RunAsync(CancellationToken cancellationToken = default) =>
         Program.WithConsoleCancellationAsync(token => RunAsync(AnsiConsole.Console, Console.Out, token), cancellationToken);
 
-    internal Task<int> RunAsync(IAnsiConsole console, TextWriter output, CancellationToken cancellationToken = default)
+    internal Task<int> RunAsync(IAnsiConsole console, TextWriter output, CancellationToken cancellationToken = default,
+        IGantryServiceFactory? serviceFactory = null)
     {
         var factory = new GantryServiceFactory(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders));
-        var runtime = new CommandRuntime(factory, factory, console, output,
+        var runtime = new CommandRuntime(serviceFactory ?? factory, factory, console, output,
             new Dictionary<string, PipelineRegistration>(_pipelines));
         return Program.RunCommandAsync(_args, runtime, console, output, cancellationToken);
     }

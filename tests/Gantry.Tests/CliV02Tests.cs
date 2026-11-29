@@ -2,8 +2,10 @@ using System.Text.Json;
 using Gantry.Cli;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Engine.Testing;
 using Spectre.Console;
 using Xunit;
 
@@ -66,6 +68,29 @@ public sealed class CliV02Tests
         Assert.Equal(0, result.ExitCode);
         Assert.StartsWith("env: home (default, protected)", result.Terminal);
         Assert.Equal(AdGuardRewritesPipeline.Name, Assert.IsType<EngineRequest>(factory.Request).Pipeline.Name);
+    }
+
+    [Fact]
+    public async Task TargetFilterAppliesToProjectInventoryWithAnInjectedTransport()
+    {
+        using var sample = new FlatSolution();
+        sample.Write("projects/adguard/envs/home.yaml", """
+            targets:
+              - {id: adguard, address: adguard.home.arpa, os: linux, groups: [adguard]}
+            """);
+        var transport = new InMemoryTargetTransport();
+        var target = transport.AddHost(new TargetHost("adguard", "adguard.home.arpa", TargetOs.Linux));
+        target.ThrowOnUnhandledCommand = true;
+        target.Services["AdGuardHome"] = ServiceState.Running;
+        const string path = "/opt/AdGuardHome/AdGuardHome.yaml";
+        target.Files[path] = "filtering: {rewrites: []}"u8.ToArray();
+
+        var result = await sample.RunAsync(new InMemoryServiceFactory(transport),
+            ["apply", "adguard-rewrites", "--target", "adguard.home.arpa", "--env", "home", "--json"]);
+
+        Assert.True(result.ExitCode == 0, result.Json);
+        Assert.Contains("panel.home.arpa", System.Text.Encoding.UTF8.GetString(target.Files[path]));
+        Assert.Equal(ServiceState.Running, target.Services["AdGuardHome"]);
     }
 
     [Theory]

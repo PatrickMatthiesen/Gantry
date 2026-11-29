@@ -93,6 +93,7 @@ public sealed partial class SolutionLoader
         private readonly TargetDefaults _defaults;
         private readonly ConfigValues _inputs = new();
         private readonly ProxySettings _proxies;
+        private IReadOnlyList<TargetSchemaRule> _targetSchemas;
         private readonly Dictionary<string, TargetHost> _targets;
         private readonly Dictionary<string, ConfigOrigin> _targetOrigins;
 
@@ -104,13 +105,23 @@ public sealed partial class SolutionLoader
             _defaults = defaults;
             _inputs.Merge(environment.Inputs, environment.InputOrigins);
             _proxies = new ProxySettings(proxies);
+            _targetSchemas = environment.TargetSchemas;
             _targets = environment.Targets.ToDictionary(target => target.Id, StringComparer.Ordinal);
             _targetOrigins = new Dictionary<string, ConfigOrigin>(source.Targets, StringComparer.Ordinal);
         }
 
         public void LoadConfig(string path, ConfigLayer layer) => Read(path, (file, root) =>
         {
-            Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy");
+            if (layer == ConfigLayer.Project)
+            {
+                Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy", "targetSchemas");
+                if (Optional(root, "targetSchemas") is not null)
+                    _targetSchemas = [.. _targetSchemas, .. ReadTargetSchemas(root, file)];
+            }
+            else
+            {
+                Keys(root, file, "inputs", "targets", "sshProxies", "defaultProxy");
+            }
             _inputs.Merge(root, "inputs", file, layer);
             _proxies.Merge(root, file, layer);
             var entries = Entries(root, "targets", file).Select(node => Map(node, file)).ToArray();
@@ -138,6 +149,7 @@ public sealed partial class SolutionLoader
                 Inputs = _inputs.Values,
                 InputOrigins = _inputs.Origins,
                 Targets = _proxies.Resolve(_targets.Values),
+                TargetSchemas = _targetSchemas,
                 SshProxies = _proxies.Definitions,
                 DefaultProxy = _proxies.DefaultProxy
             };

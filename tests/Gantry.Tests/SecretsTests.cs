@@ -98,6 +98,43 @@ public sealed class SecretsTests
         Assert.Throws<ObjectDisposedException>(() => first.ComputeDigest("secret"u8));
     }
 
+    [Theory]
+    [InlineData("key:\n-----BEGIN RSA PRIVATE KEY-----\nfixture\n-----END RSA PRIVATE KEY-----", "key:\n[redacted]")]
+    [InlineData("-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----", "[redacted]")]
+    [InlineData("Authorization: Bearer a.b_c-42", "Authorization: Bearer [redacted]")]
+    [InlineData("authorization: basic Zml4dHVyZQ==", "authorization: basic [redacted]")]
+    [InlineData("GitHub ghp_fixture01 gho_fixture02 ghu_fixture03 ghs_fixture04 ghr_fixture05 github_pat_fixture06",
+        "GitHub [redacted] [redacted] [redacted] [redacted] [redacted] [redacted]")]
+    [InlineData("AWS AKIA1234567890ABCDEF", "AWS [redacted]")]
+    [InlineData("Slack xoxb-fixture xoxa-fixture xoxp-fixture xoxr-fixture xoxs-fixture",
+        "Slack [redacted] [redacted] [redacted] [redacted] [redacted]")]
+    [InlineData("Stripe sk_live_fixture1 rk_live_fixture2", "Stripe [redacted] [redacted]")]
+    [InlineData("JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.signature_1", "JWT [redacted]")]
+    [InlineData("https://blob.example/?sv=1&sig=abc%2Bdef%3D&sp=r", "https://blob.example/?sv=1&sig=[redacted]&sp=r")]
+    [InlineData("https://blob.example/?sig=abc#fragment", "https://blob.example/?sig=[redacted]#fragment")]
+    [InlineData("Server=local;Password=two words;AccountKey=abc==;SharedAccessKey=xyz==;",
+        "Server=local;Password=[redacted];AccountKey=[redacted];SharedAccessKey=[redacted];")]
+    [InlineData("api_key=abc password=def secret='two words' token=ghi", "api_key=[redacted] password=[redacted] secret='[redacted]' token=[redacted]")]
+    [InlineData("sig=abc&sv=1", "sig=[redacted]&sv=1")]
+    [InlineData("Password='two; words';Server=local", "Password='[redacted]';Server=local")]
+    [InlineData("200 OK PHP 8.4.3 192.168.1.150", "200 OK PHP 8.4.3 192.168.1.150")]
+    public void RedactorScrubsKnownPatternsAndPreservesOtherText(string input, string expected)
+    {
+        var redactor = new SecretRedactor();
+        Assert.Equal(expected, redactor.Redact(input));
+        Assert.Equal(expected, redactor.Redact(expected));
+    }
+
+    [Fact]
+    public void RedactorMasksTheEntirePatternWhenAnActiveValueOverlapsIt()
+    {
+        var redactor = new SecretRedactor();
+        using var lease = new SecretLease("fixture"u8.ToArray());
+        using var registration = redactor.Register(lease);
+
+        Assert.Equal("GitHub [redacted]", redactor.Redact("GitHub ghp_fixture1234"));
+    }
+
     [Fact]
     public void RedactorRemovesUnicodeRepeatsAndOverlappingActiveValues()
     {

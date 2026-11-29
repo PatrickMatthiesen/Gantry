@@ -94,7 +94,10 @@ public enum StepOutcome
 public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, PlanDisposition Disposition, string? Summary = null);
 
 /// <summary>Contains sanitized display text only.</summary>
-public sealed record AppliedStep(string TargetId, IReadOnlyList<string> Path, StepOutcome Outcome, TimeSpan Duration);
+public sealed record AppliedStep(string TargetId, IReadOnlyList<string> Path, StepOutcome Outcome, TimeSpan Duration)
+{
+    public string? Summary { get; init; }
+}
 
 public enum ExecutionPhase
 {
@@ -124,4 +127,7 @@ public sealed record ExecutionEvent(
     StepOutcome? Outcome = null,
     TimeSpan? Duration = null,
     Diagnostic? Diagnostic = null,
-    PlanDisposition? Disposition = null);
+    PlanDisposition? Disposition = null)
+{
+    public string? Summary { get; init; }
+}

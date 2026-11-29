@@ -18,15 +18,15 @@ public abstract partial class StepBuilder
         AddOutput<ServiceState>(name, Describe("Read service", service, spec => spec.Name),
             output => new ReadServiceNode(output.Name, service, output));
 
-    public ValueRef<CommandResult> ReadExec(PlatformProfile<ShellCommand> command, string? name = null) =>
+    public ValueRef<CommandResult> ReadExec(PlatformProfile<ShellCommand> command, string? name = null, bool redacted = false) =>
         AddOutput<CommandResult>(name, "Probe shell command",
-            output => new ReadExecNode(output.Name, command, output));
+            output => new ReadExecNode(output.Name, command, output) { Redacted = redacted });
 
-    public ValueRef<CommandResult> ReadExec(ShellCommand command, string? name = null) =>
-        ReadExec(Platform.Select(command, command), name);
+    public ValueRef<CommandResult> ReadExec(ShellCommand command, string? name = null, bool redacted = false) =>
+        ReadExec(Platform.Select(command, command), name, redacted);
 
-    public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null) =>
-        ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name);
+    public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null, bool redacted = false) =>
+        ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name, redacted);
 
     public ValueRef<ChangeResult> WriteFile(
         PlatformProfile<string> path,

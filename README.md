@@ -61,18 +61,16 @@ dotnet build
 dotnet test
 ```
 
-Run the homelab pipelines with in-memory Linux and Windows targets. When run inside `samples/homelab`, Gantry auto-discovers `gantry.solution.yaml` and uses `defaultEnvironment: home`:
+Inspect the homelab pipelines offline. When run inside `samples/homelab`, Gantry auto-discovers `gantry.solution.yaml` and uses `defaultEnvironment: home`.
 
 ```sh
 cd samples/homelab
 dotnet run --project ../../src/Gantry.Cli -- list
 dotnet run --project ../../src/Gantry.Cli -- check metrics-service --explain
-dotnet run --project ../../src/Gantry.Cli -- plan metrics-service --demo
-dotnet run --project ../../src/Gantry.Cli -- plan adguard-rewrites --target "*.lab.arpa" --demo
-dotnet run --project ../../src/Gantry.Cli -- apply metrics-service --env home --demo
+dotnet run --project ../../src/Gantry.Cli -- show metrics-service
 ```
 
-`check` validates the pipeline, custom environment/target schemas, and provenance locally. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
+`check` validates the pipeline, custom environment/target schemas, and provenance locally. Configure reachable SSH targets, release artifacts, and credentials before running `plan` or `apply`. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
 The homelab manifest declares a file-based host. The global settings live in [home.yaml](samples/homelab/environments/home.yaml) and [lab.yaml](samples/homelab/environments/lab.yaml). Each project has shared configuration and its own targets under [projects/](samples/homelab/projects/). Run `gantry show pelican-update` to inspect the inventory and execution tree offline. Artifact URLs and pinned SHA-256 digests have separate inputs.
 
@@ -102,13 +100,13 @@ Gantry builds and launches your project with the original CLI arguments. It reus
 ```sh
 gantry list
 gantry check example --explain
-gantry plan example --demo
-gantry apply example --env dev --demo
+gantry plan example
+gantry apply example --env dev
 ```
 
 The `project` argument to `AddPipeline` selects overrides under the matching environment subfolder. To register a pipeline that takes no inputs, pass a parameterless factory.
 
-Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID. Demo mode simulates targets in memory and does not call configured secret providers.
+Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID.
 
 ## Project interfaces
 

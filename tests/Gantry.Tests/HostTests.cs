@@ -1,5 +1,7 @@
 using System.Text.Json;
 using Gantry.Core.Dsl;
+using Gantry.Engine;
+using Gantry.Engine.Testing;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Host;
@@ -71,9 +73,9 @@ public sealed class HostTests : IDisposable
     }
 
     [Fact]
-    public async Task PlanDemoUsesTheCustomPipelineAndFiltersTargets()
+    public async Task PlanUsesTheCustomPipelineAndFiltersTargets()
     {
-        var result = await RunAsync("plan", "custom-pipeline", "--demo", "--target", "first.example.test");
+        var result = await RunAsync("plan", "custom-pipeline", "--target", "first.example.test");
 
         Assert.Equal(0, result.ExitCode);
         var step = Assert.Single(result.Summary.GetProperty("steps").EnumerateArray());
@@ -82,13 +84,13 @@ public sealed class HostTests : IDisposable
     }
 
     [Fact]
-    public async Task ApplyDemoRequiresAnExplicitProtectedEnvironmentAndRunsAParameterlessPipeline()
+    public async Task ApplyRequiresAnExplicitProtectedEnvironmentAndRunsAParameterlessPipeline()
     {
-        var blocked = await RunAsync("apply", "--pipeline", "metricsService", "--demo", "--target", "second", "--yes");
+        var blocked = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--yes");
         Assert.Equal(1, blocked.ExitCode);
         Assert.Equal("ENVIRONMENT_PROTECTED", blocked.Summary.GetProperty("diagnostics")[0].GetProperty("code").GetString());
 
-        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--demo", "--target", "second", "--env", "home");
+        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home");
         Assert.Equal(0, applied.ExitCode);
         var step = Assert.Single(applied.Summary.GetProperty("steps").EnumerateArray());
         Assert.Equal("second", step.GetProperty("targetId").GetString());
@@ -108,13 +110,24 @@ public sealed class HostTests : IDisposable
             Out = new AnsiConsoleOutput(terminal)
         });
 
+        var transport = new InMemoryTargetTransport();
+        foreach (var target in Assert.Single(new SolutionLoader().Load(_manifest).Environments).Targets)
+        {
+            var host = transport.AddHost(target);
+            host.ThrowOnUnhandledCommand = true;
+            host.CommandHandler = (_, command, _) => ValueTask.FromResult<CommandResult?>(
+                command.Script == "true" ? new CommandResult(0, "", "") : null);
+        }
+        var factory = args[0] is "plan" or "apply"
+            ? new InMemoryServiceFactory(transport, validateProvider: _ => null)
+            : null;
         var exit = await GantryHost.CreateBuilder([.. args, "--solution", _manifest, "--json"])
             .AddPipeline("custom-pipeline", inputs =>
                 Build($"Write {inputs["label"]}", new InputSchema([new InputField("label", InputFieldType.String)])),
                 project: "external")
             .AddPipeline("metricsService", () => Build("Write without inputs"))
             .AddSecretProvider("custom", _ => throw new InvalidOperationException("This command must not construct providers."))
-            .RunAsync(console, json);
+            .RunAsync(console, json, serviceFactory: factory);
         using var summary = JsonDocument.Parse(json.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
         return (exit, summary.RootElement.Clone());
     }

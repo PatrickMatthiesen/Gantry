@@ -27,18 +27,7 @@ public sealed partial class SolutionLoader
             proxies.Merge(root, file, ConfigLayer.SolutionDefaults);
             var environmentSchema = Optional(root, "environmentSchema") is { } schema
                 ? Schema(Map(schema, file), file) : null;
-            var targetSchemas = Entries(root, "targetSchemas", file).Select(node =>
-            {
-                var map = Map(node, file);
-                var group = Optional(map, "group");
-                var name = group is null ? null : Value(group, file) switch
-                {
-                    string text => text,
-                    null => null,
-                    _ => throw Invalid(file, Line(group.Start), "The target schema group must be a string.")
-                };
-                return new TargetSchemaRule(name, Schema(map, file, target: true));
-            }).ToArray();
+            var targetSchemas = ReadTargetSchemas(root, file);
             var directory = Path.GetDirectoryName(file)!;
             var environments = Optional(root, "environments") is { } entries
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
@@ -180,6 +169,20 @@ public sealed partial class SolutionLoader
             return environment;
         });
     }
+
+    private static TargetSchemaRule[] ReadTargetSchemas(YamlMappingNode root, string file) =>
+        Entries(root, "targetSchemas", file).Select(node =>
+        {
+            var map = Map(node, file);
+            var group = Optional(map, "group");
+            var name = group is null ? null : Value(group, file) switch
+            {
+                string text => text,
+                null => null,
+                _ => throw Invalid(file, Line(group.Start), "The target schema group must be a string.")
+            };
+            return new TargetSchemaRule(name, Schema(map, file, target: true));
+        }).ToArray();
 
     private static Dictionary<string, int> Lines(YamlMappingNode map, string file) =>
         map.Children.ToDictionary(pair => Scalar(pair.Key, file), pair => Line(pair.Key.Start)!.Value, StringComparer.Ordinal);

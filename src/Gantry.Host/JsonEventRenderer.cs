@@ -33,7 +33,8 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         value.Outcome,
         durationMs = value.Duration?.TotalMilliseconds,
         value.Diagnostic,
-        value.Disposition
+        value.Disposition,
+        value.Summary
     });
 
     public void Render(CheckResult result, TimeSpan elapsed) => Render(result, elapsed, explain: false);
@@ -51,7 +52,8 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
             step.TargetId,
             step.Path,
             step.Outcome,
-            durationMs = step.Duration.TotalMilliseconds
+            durationMs = step.Duration.TotalMilliseconds,
+            step.Summary
         }));
 
     public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) => Write(new

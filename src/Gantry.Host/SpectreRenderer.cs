@@ -51,17 +51,7 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                 _ => "[grey]ok[/]"
             };
             return $"{Escape(StepName(step.Path))} {label}";
-        }, (node, step) =>
-        {
-            if (step.Summary is null)
-                return;
-
-            foreach (var line in step.Summary.ReplaceLineEndings("\n").Split('\n'))
-            {
-                var color = line.StartsWith('+') ? "green" : line.StartsWith('-') ? "red" : "grey";
-                node.AddNode(new Markup($"[{color}]{Escape(line)}[/]"));
-            }
-        });
+        }, (node, step) => RenderStepSummary(node, step.Summary));
 
         Diagnostics(result.Diagnostics);
         Summary("Plan", result.Succeeded,
@@ -74,7 +64,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         if (includeSteps)
         {
             RenderTree("Apply", result.Steps, step => step.Path, step => step.TargetId,
-                step => $"{Escape(StepName(step.Path))} {Outcome(step.Outcome)} {Milliseconds(step.Duration)}");
+                step => $"{Escape(StepName(step.Path))} {Outcome(step.Outcome)} {Milliseconds(step.Duration)}",
+                (node, step) => RenderStepSummary(node, step.Summary));
         }
 
         Diagnostics(result.Diagnostics);
@@ -180,8 +171,22 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                     break;
                 case ExecutionEventKind.StepCompleted:
                     console.MarkupLine($"{indent}{Outcome(value.Outcome)} {Escape(StepName(value.Path))}{target}{elapsed}");
+                    if (value.Summary is { } summary)
+                        console.MarkupLine($"{indent}  [grey]{Escape(summary)}[/]");
                     break;
             }
+        }
+    }
+
+    private static void RenderStepSummary(TreeNode node, string? summary)
+    {
+        if (summary is null)
+            return;
+
+        foreach (var line in summary.ReplaceLineEndings("\n").Split('\n'))
+        {
+            var color = line.StartsWith('+') ? "green" : line.StartsWith('-') ? "red" : "grey";
+            node.AddNode(new Markup($"[{color}]{Escape(line)}[/]"));
         }
     }
 

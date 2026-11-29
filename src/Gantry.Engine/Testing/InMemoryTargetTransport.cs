@@ -53,6 +53,8 @@ public sealed class InMemoryTarget
 
     public TargetHost Target { get; }
     public bool Elevated { get; set; } = true;
+    /// <summary>Fails commands handled by neither the test nor the built-in simulation.</summary>
+    public bool ThrowOnUnhandledCommand { get; set; }
     public ConcurrentDictionary<string, byte[]> Files { get; }
     public ConcurrentDictionary<string, UnixFileMode> Modes { get; }
     public ConcurrentDictionary<string, (string Owner, string Group)> Ownership { get; }
@@ -324,6 +326,8 @@ public sealed class InMemoryTargetSession : ITargetSession
                 RemoveDirectory(path);
                 return Success();
             default:
+                if (Host.ThrowOnUnhandledCommand)
+                    throw new InvalidOperationException("The in-memory target has no handler for this command.");
                 return Success();
         }
 

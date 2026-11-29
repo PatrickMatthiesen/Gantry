@@ -36,7 +36,7 @@ projects/
 | --- | --- |
 | Solution defaults | `defaults` in `gantry.solution.yaml`. |
 | Environment | Global values in `environments/<env>.yaml`. Use `inputs` for DNS and gateway settings, and `defaultUser` and `defaultElevate` for target connection defaults. |
-| Project | Shared pipeline inputs in `projects/<project>/config.yaml`. |
+| Project | Shared pipeline inputs and target schemas in `projects/<project>/config.yaml`. |
 | ProjectEnv | Targets and overrides in `projects/<project>/envs/<env>.yaml`. Match the environment filename stem. |
 
 A later layer wins when it supplies the same input or host variable. CLI flags take precedence where supported. A target entry can specify its own `user` and `elevate`. Gantry also supports existing flat inventories and folder inventories with `environments/<env>/env.yaml` and per-project configuration under that directory.
@@ -92,10 +92,14 @@ Gantry connects directly when a target has neither a proxy selection nor a defau
 Gantry validates built-in fields, including a target's `id`, `address`, `os`, and `port`. User-defined schemas validate values after Gantry resolves the configuration layers.
 
 1. **Environment schema.** The solution can require shared inputs such as `dnsDomain`.
-2. **Target schema.** The solution or project can require host variables such as `ip` or `fqdn`. A rule without a group applies to every target. A rule with a group applies to members of that group. A target must satisfy every applicable rule.
+2. **Target schema.** Set `targetSchemas` in `gantry.solution.yaml` for shared rules or in `projects/<project>/config.yaml` for rules that apply only to that project. A project inherits the solution rules. A rule without a group applies to every target. A rule with a group applies to members of that group. A target must satisfy every applicable rule.
 3. **Pipeline input schema.** The pipeline declares the input keys and types it consumes, including which values are required.
 
 Environment and target schemas can allow extra keys owned by a project or pipeline. Declared keys still have to pass validation. Pipeline schemas reject unknown keys by default. String fields support `ip`, `ipv4`, `ipv6`, `fqdn`, and `uri` format checks and optional regex patterns. Use an absolute URI, a dotted DNS host name, or a bare IP address for the corresponding format.
+
+## Read-only command output
+
+Plan and apply display a short summary of `ReadExec` output. Gantry scrubs resolved secret values and common credential patterns such as authorization headers, private keys, and access tokens. Use `redacted: true` on probes that can return sensitive output, such as secrets already on the target.
 
 ## CLI defaults and guardrails
 

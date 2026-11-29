@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -26,7 +27,7 @@ internal sealed partial class PipelineRun
             else
             {
                 RecordApply(host.Id, path, result.Disposition == PlanDisposition.Change ? StepOutcome.Changed : StepOutcome.Unchanged,
-                    Stopwatch.GetElapsedTime(started));
+                    Stopwatch.GetElapsedTime(started), result.Summary);
             }
         }
         catch (DeferredValueException) when (Planning)
@@ -72,11 +73,16 @@ internal sealed partial class PipelineRun
                 if (Planning && host.Shell.DeferredCommand)
                     throw new DeferredValueException();
                 var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), cancellationToken).ConfigureAwait(false);
-                if (Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService || host.Plan.Files.Count > 0 ||
-                    host.Plan.Services.Count > 0))
-                    throw new DeferredValueException();
+                var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
+                    host.Plan.Files.Count > 0 || host.Plan.Services.Count > 0);
+                var summary = read.Redacted ? null : SummarizeReadExec(command, pending);
+                if (pending)
+                {
+                    host.Defer(read.Output);
+                    return new OperationResult(PlanDisposition.Deferred, summary ?? "Pending a prior operation.");
+                }
                 host.Set(read.Output, command);
-                return OperationResult.NoChange;
+                return new OperationResult(PlanDisposition.NoChange, summary);
             case WriteFileNode write:
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Select(host.Os),
                     _ => write.Content.Resolve(host), transform: false).ConfigureAwait(false);
@@ -106,6 +112,47 @@ internal sealed partial class PipelineRun
             default:
                 throw new InvalidOperationException("An unsupported node reached execution.");
         }
+    }
+
+    private string? SummarizeReadExec(CommandResult result, bool pending)
+    {
+        const int maxLength = 240;
+        var output = result.StandardOutput;
+        if (result.ExitCode != 0 && !string.IsNullOrWhiteSpace(result.StandardError))
+        {
+            output = string.IsNullOrWhiteSpace(output)
+                ? result.StandardError : $"{result.StandardError}\nstdout: {output}";
+        }
+
+        var summary = new StringBuilder(pending ? "Current output" : "");
+        if (result.ExitCode != 0)
+        {
+            if (pending)
+                summary.Append(": ");
+            summary.Append($"Exit code {result.ExitCode}");
+        }
+        var prefixLength = summary.Length;
+        var separator = prefixLength > 0 ? ": " : "";
+        // Scrub first so trimming cannot leave part of a secret in the summary.
+        foreach (var character in _redactor.Redact(output))
+        {
+            if (char.IsWhiteSpace(character) || char.IsControl(character))
+            {
+                if (summary.Length > 0 && separator.Length == 0)
+                    separator = " ";
+                continue;
+            }
+
+            summary.Append(separator).Append(character);
+            separator = "";
+            if (summary.Length > maxLength)
+            {
+                var length = char.IsHighSurrogate(summary[maxLength - 2]) ? maxLength - 2 : maxLength - 1;
+                return summary.ToString(0, length).TrimEnd() + "…";
+            }
+        }
+
+        return result.ExitCode == 0 && summary.Length == prefixLength ? null : summary.ToString();
     }
 
     private static void RequireValues(HostContext host, IEnumerable<ValueRef> references)
@@ -614,10 +661,13 @@ internal sealed partial class PipelineRun
         _ => null
     };
 
-    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration)
+    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null)
     {
-        AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration));
-        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration);
+        AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration)
+        {
+            Summary = RedactText(summary)
+        });
+        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary);
     }
 
     private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null)

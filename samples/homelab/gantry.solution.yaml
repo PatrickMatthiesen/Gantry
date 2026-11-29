@@ -1,5 +1,5 @@
-# Use --demo with the sample inventory. The Pelican and metrics builders use example artifact
-# URLs and digests. Supply release artifacts and the SharePoint tenant settings before live use.
+# The Pelican and metrics builders use example artifact URLs and digests.
+# Supply release artifacts and the SharePoint tenant settings before live use.
 name: homelab
 host: gantry.cs
 pipelineProjects:

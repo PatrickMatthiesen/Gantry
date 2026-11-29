@@ -1,6 +1,4 @@
-using System.Collections.Concurrent;
 using Gantry.Core.Abstractions;
-using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
 using Gantry.Secrets;
@@ -15,12 +13,9 @@ public interface IGantryServiceFactory
 
 public sealed class GantryServiceFactory : IGantryServiceFactory
 {
-    private readonly ConcurrentDictionary<(string Solution, string Environment), DemoEnvironment> _demos = new();
     private readonly IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> _providers;
-    private readonly bool _homelabDemo;
 
-    public GantryServiceFactory() : this(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>()) =>
-        _homelabDemo = true;
+    public GantryServiceFactory() : this(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>()) { }
 
     internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers) =>
         _providers = providers;
@@ -31,15 +26,6 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
 
     internal CheckResult Check(EngineRequest request, CancellationToken cancellationToken) =>
         new PipelineChecker(ValidateSecretProvider).Check(request, cancellationToken);
-
-    internal (Pipeline Pipeline, IGantryEngine Engine) CreateDemo(
-        string solution, EnvironmentConfig environment, Pipeline pipeline, bool skipSecrets)
-    {
-        var key = (Path.GetFullPath(solution), environment.Name);
-        var demo = _demos.AddOrUpdate(key, _ => new DemoEnvironment(environment, _homelabDemo),
-            (_, existing) => existing.MatchesInventory(environment) ? existing : new DemoEnvironment(environment, _homelabDemo));
-        return (demo.PipelineFor(pipeline), demo.CreateEngine(environment, skipSecrets, ValidateSecretProvider));
-    }
 
     private SecretProviderValidationError? ValidateSecretProvider(SecretProviderConfig provider)
     {

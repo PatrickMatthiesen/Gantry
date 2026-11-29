@@ -53,7 +53,10 @@ public sealed record ReadServiceNode(
 public sealed record ReadExecNode(
     string Name,
     PlatformProfile<ShellCommand> Command,
-    ValueRef<CommandResult> Output) : IrNode(Name);
+    ValueRef<CommandResult> Output) : IrNode(Name)
+{
+    public bool Redacted { get; init; }
+}
 
 public sealed record WriteFileNode(
     string Name,
