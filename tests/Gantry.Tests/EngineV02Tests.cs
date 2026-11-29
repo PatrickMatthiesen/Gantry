@@ -181,7 +181,7 @@ public sealed class EngineV02Tests
         using var outside = new ConfigurationFiles();
         var manifest = files.Write("gantry.solution.yaml", "name: example");
         files.Write("environments/dev.yaml", "inputs: {local: true}");
-        var link = Path.Combine(files.Root, relative);
+        var link = Path.GetFullPath(Path.Combine(files.Root, relative));
         Directory.CreateDirectory(Path.GetDirectoryName(link)!);
         Directory.CreateSymbolicLink(link, outside.Root);
 
