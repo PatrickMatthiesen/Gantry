@@ -138,8 +138,10 @@ internal static class ProjectLauncher
         {
             cancellationToken.ThrowIfCancellationRequested();
             // The SDK evaluates file-based apps through dotnet build, not dotnet msbuild.
-            var start = Dotnet(directory, [fileBased ? "build" : "msbuild", project, "-nologo",
-                "-getProperty:TargetPath,OutputType"]);
+            string[] queryArgs = fileBased
+                ? ["build", project, "-nologo", "-p:PublishAot=false", "-getProperty:TargetPath,OutputType"]
+                : ["msbuild", project, "-nologo", "-getProperty:TargetPath,OutputType"];
+            var start = Dotnet(directory, queryArgs);
             start.RedirectStandardOutput = true;
             using var query = Start(start);
             var output = await query.StandardOutput.ReadToEndAsync();
@@ -179,7 +181,7 @@ internal static class ProjectLauncher
                 buildArgs = [.. buildArgs, "--no-incremental"];
             // File-based apps default to AOT publishing settings. Gantry runs the managed assembly.
             if (fileBased)
-                buildArgs = [.. buildArgs, "-p:JsonSerializerIsReflectionEnabledByDefault=true"];
+                buildArgs = [.. buildArgs, "-p:PublishAot=false", "-p:JsonSerializerIsReflectionEnabledByDefault=true"];
             var start = Dotnet(directory, buildArgs);
             start.RedirectStandardOutput = true;
             using var build = Start(start);
