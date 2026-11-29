@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Gantry.Engine;
+using Spectre.Console;
 using Spectre.Console.Cli;
 
 namespace Gantry.Cli;
@@ -15,12 +16,14 @@ internal static class ProjectLauncher
     private static readonly string[] BuildInputNames =
         ["Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json"];
 
-    public static Task<int> RunAsync(string[] args) =>
+    public static Task<int> RunAsync(string[] args, HttpClient? nugetClient = null,
+        IAnsiConsole? console = null, TextWriter? jsonOutput = null) =>
         Program.WithConsoleCancellationAsync(async token =>
         {
             if (args is ["--apply-staged-update", ..])
                 return await WindowsUpdate.RunHelperAsync(args[1..], token);
 
+            // Only pipeline commands launch a solution host.
             if (Environment.GetEnvironmentVariable(DelegatedVariable) != "1" &&
                 args is ["check" or "list" or "plan" or "apply" or "show", ..] &&
                 TryGetSolutionOption(args, out var solution))
@@ -29,12 +32,15 @@ internal static class ProjectLauncher
                 if (await TryLaunchAsync(solution, args, token) is { } exitCode)
                     return exitCode;
             }
+            var terminal = console ?? AnsiConsole.Console;
+            var output = jsonOutput ?? Console.Out;
             return await Program.RunWithConfigurationAsync(args, config =>
             {
                 if (UpdateCommand.InstalledVersion is { } version)
                     config.SetApplicationVersion(version);
                 config.AddCommand<UpdateCommand>("update").WithDescription("Update to the latest stable Gantry release.");
-            }, cancellationToken: token);
+                ScaffoldCommands.Configure(config, args, terminal, output, nugetClient);
+            }, console: terminal, jsonOutput: output, cancellationToken: token);
         });
 
     private static bool TryGetSolutionOption(string[] args, out string? solution)

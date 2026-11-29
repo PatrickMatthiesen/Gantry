@@ -1,0 +1,335 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using Gantry.Engine;
+using NuGet.Versioning;
+
+namespace Gantry.Cli;
+
+internal sealed partial class ScaffoldRuntime
+{
+    private const string HostFileName = "gantry.cs";
+
+    public ScaffoldResult Init(InitOptions settings, CancellationToken cancellationToken)
+    {
+        var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.Directory ?? "."));
+        var name = settings.Name ?? Path.GetFileName(directory);
+        if (settings.Name is null && name.Length == 0)
+            name = "gantry";
+        if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
+            throw new ArgumentException("Specify a non-empty solution name on one line.");
+
+        var installed = UpdateCommand.InstalledVersion;
+        var version = installed != "1.0.0" && NuGetVersion.TryParse(installed, out _)
+            ? installed!
+            : "0.3.0";
+
+        return WithWriteLock(directory, cancellationToken, () =>
+        {
+            var files = ProjectFiles(directory, "example", "Example", "dev", settings.Force, useBaseline: true);
+            files.InsertRange(0,
+            [
+                NewFile(directory, HostFileName, ScaffoldTemplates.Host(version), settings.Force),
+                NewFile(directory, SolutionLoader.DefaultFileName, ScaffoldTemplates.Manifest(name), settings.Force),
+                NewFile(directory, "environments/dev.yaml", ScaffoldTemplates.Dev, settings.Force),
+                NewFile(directory, "environments/prod.yaml", ScaffoldTemplates.Prod, settings.Force),
+                NewFile(directory, "modules/Baseline.cs", ScaffoldTemplates.Module("Baseline"), settings.Force)
+            ]);
+            var ignore = Path.Combine(directory, ".gitignore");
+            var existing = File.Exists(ignore) ? File.ReadAllText(ignore) : "";
+            var newline = ScaffoldEdits.NewLine(existing);
+            var missing = ScaffoldTemplates.GitIgnore.Split('\n')
+                .Except(existing.Split('\n').Select(line => line.TrimEnd('\r')), StringComparer.Ordinal).ToArray();
+            if (missing.Length > 0)
+            {
+                var separator = existing.Length == 0 || existing.EndsWith('\n') ? "" : newline;
+                files.Insert(2, new FileEdit(ignore, existing + separator + string.Join(newline, missing) + newline, true));
+            }
+
+            WriteFiles(directory, files);
+            return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files),
+                ["gantry list", "gantry show example", "gantry check example --explain"]);
+        });
+    }
+
+    public ScaffoldResult NewProject(NewProjectOptions settings, CancellationToken cancellationToken)
+    {
+        var (name, type) = ParseName(settings.Name);
+        var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
+            "No Gantry solution was found. Run 'gantry init' or pass --solution <path>.");
+        var directory = Path.GetDirectoryName(manifestPath)!;
+
+        return WithWriteLock(directory, cancellationToken, () =>
+        {
+            var solution = new SolutionLoader().Load(manifestPath);
+            var environment = solution.DefaultEnvironment ?? solution.Environments.FirstOrDefault()?.Name ?? "dev";
+            // The loader matches overlays to the inventory filename, which can differ from its display name.
+            var source = solution.Environments.FirstOrDefault(item => item.Name == environment)?.SourceFile;
+            var inventory = source is null ? environment : Path.GetFileName(source) == "env.yaml"
+                ? Path.GetFileName(Path.GetDirectoryName(source)!) : Path.GetFileNameWithoutExtension(source);
+            if (inventory.Length == 0 || inventory is "." or ".." ||
+                inventory.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || inventory.Contains('\\'))
+                throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
+
+            var files = ProjectFiles(directory, name, type, inventory, settings.Force);
+            var manifest = File.ReadAllText(manifestPath);
+            var updatedManifest = ScaffoldEdits.AddProject(manifest, name);
+            if (updatedManifest != manifest)
+                files.Add(new FileEdit(manifestPath, updatedManifest, true));
+
+            var registration = $""".AddPipeline("{name}", {type}Project.Build, project: "{name}")""";
+            var hostPath = Path.Combine(directory, HostFileName);
+            string[]? steps = [$"Add this registration before .RunAsync() in your host: {registration}"];
+            if (File.Exists(hostPath) && (solution.Host is null ||
+                string.Equals(Path.GetFullPath(solution.Host, directory), hostPath, PathComparison)))
+            {
+                var host = File.ReadAllText(hostPath);
+                if (ScaffoldEdits.RegisterPipeline(host, name, registration) is { } updatedHost)
+                {
+                    if (updatedHost != host)
+                        files.Add(new FileEdit(hostPath, updatedHost, true));
+                    steps = null;
+                }
+            }
+
+            WriteFiles(directory, files);
+            return new ScaffoldResult($"Created project '{name}'.", directory, RelativeFiles(directory, files), steps);
+        });
+    }
+
+    public ScaffoldResult NewModule(NewModuleOptions settings, CancellationToken cancellationToken)
+    {
+        var (name, type) = ParseName(settings.Name);
+        var manifest = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
+            "No Gantry solution was found. Run 'gantry init' or pass --solution <path>.");
+        var directory = Path.GetDirectoryName(manifest)!;
+
+        return WithWriteLock(directory, cancellationToken, () =>
+        {
+            if (!File.Exists(manifest))
+                throw new FileNotFoundException($"Solution manifest '{manifest}' does not exist.", manifest);
+            var flat = Path.Combine(directory, "modules", $"{type}.cs");
+            var folder = Path.Combine(directory, "modules", name, $"{type}Module.cs");
+            var alternative = settings.Folder ? flat : folder;
+            if (File.Exists(alternative))
+                throw new IOException($"'{alternative}' already defines {type}Module.");
+
+            FileEdit[] files = [NewFile(directory, settings.Folder ? folder : flat,
+                ScaffoldTemplates.Module(type), settings.Force)];
+            WriteFiles(directory, files);
+            return new ScaffoldResult($"Created module '{name}'.", directory, RelativeFiles(directory, files));
+        });
+    }
+
+    public async Task<ScaffoldResult> AddPackageAsync(AddPackageOptions settings, CancellationToken cancellationToken)
+    {
+        var package = settings.Package;
+        if (package.Length > 100 || !PackageIdPattern().IsMatch(package))
+            throw new ArgumentException("Specify a NuGet package ID containing letters, digits, dots, hyphens or underscores.");
+
+        var manifest = FindManifest(settings.Solution);
+        if (manifest is not null && !File.Exists(manifest))
+            throw new FileNotFoundException($"Solution manifest '{manifest}' does not exist.", manifest);
+        var current = Directory.GetCurrentDirectory();
+        var directory = manifest is null ? current : Path.GetDirectoryName(manifest)!;
+        if (settings.Solution is null && !File.Exists(Path.Combine(directory, HostFileName)))
+            directory = current;
+        var path = Path.Combine(directory, HostFileName);
+        if (!File.Exists(path))
+            throw new FileNotFoundException($"No {HostFileName} was found in '{directory}'. Run 'gantry init' first.", path);
+
+        var version = settings.Version;
+        if (version is null)
+        {
+            using var defaultClient = http is null ? new HttpClient { Timeout = TimeSpan.FromSeconds(30) } : null;
+            version = await NuGetVersionLookup.LatestAsync(http ?? defaultClient!, package, cancellationToken);
+        }
+        else if (version.Any(char.IsWhiteSpace) || !NuGetVersion.TryParse(version, out _))
+            throw new ArgumentException("Specify a valid NuGet version, such as '1.2.3'.");
+
+        return WithWriteLock(directory, cancellationToken, () =>
+        {
+            var host = File.ReadAllText(path);
+            var updated = ScaffoldEdits.SetPackage(host, package, version);
+            if (updated == host)
+                return new ScaffoldResult($"'{package}@{version}' is already in {HostFileName}.", directory, [],
+                    Package: package, Version: version);
+
+            WriteFiles(directory, [new FileEdit(path, updated, true)]);
+            return new ScaffoldResult($"Set '{package}@{version}' in {HostFileName}.", directory, [HostFileName],
+                Package: package, Version: version);
+        });
+    }
+
+    private static string? FindManifest(string? option)
+    {
+        var path = CliContextResolver.FindSolution(option, Directory.GetCurrentDirectory());
+        if (path is null || !Directory.Exists(path))
+            return path;
+        var yaml = Path.Combine(path, SolutionLoader.DefaultFileName);
+        var yml = Path.ChangeExtension(yaml, ".yml");
+        return File.Exists(yaml) || !File.Exists(yml) ? yaml : yml;
+    }
+
+    private static (string Name, string Type) ParseName(string input)
+    {
+        if (!ScaffoldNamePattern().IsMatch(input))
+            throw new ArgumentException("Use a name that starts with a letter and contains letters, digits, hyphens or underscores.");
+
+        var split = WordBoundary().Replace(input, "-").Replace('_', '-');
+        var name = split.ToLowerInvariant();
+        if (name.Length > 60)
+            throw new ArgumentException("Use a name of at most 60 characters after conversion to kebab-case.");
+        if (name is "con" or "prn" or "aux" or "nul" || ReservedDeviceName().IsMatch(name))
+            throw new ArgumentException($"'{input}' is a reserved filename.");
+
+        var type = string.Concat(name.Split('-').Select(word => char.IsAsciiDigit(word[0])
+            ? "_" + word
+            : char.ToUpperInvariant(word[0]) + word[1..]));
+        return (name, type);
+    }
+
+    [GeneratedRegex(@"\A[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*\z")]
+    private static partial Regex ScaffoldNamePattern();
+
+    [GeneratedRegex(@"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")]
+    private static partial Regex WordBoundary();
+
+    [GeneratedRegex(@"\A(?:com|lpt)[0-9]\z")]
+    private static partial Regex ReservedDeviceName();
+
+    [GeneratedRegex(@"\A[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*\z")]
+    private static partial Regex PackageIdPattern();
+
+    private static readonly StringComparison PathComparison =
+        OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    private static List<FileEdit> ProjectFiles(string directory, string name, string type, string inventory, bool force,
+        bool useBaseline = false)
+    {
+        var project = Path.Combine("projects", name);
+        return
+        [
+            NewFile(directory, Path.Combine(project, "pipeline.cs"), ScaffoldTemplates.Pipeline(name, type, useBaseline), force),
+            NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force),
+            NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"), ScaffoldTemplates.ProjectEnvironment(name), force)
+        ];
+    }
+
+    private static FileEdit NewFile(string directory, string path, string content, bool overwrite) =>
+        new(Path.Combine(directory, path), content.ReplaceLineEndings() + Environment.NewLine, overwrite);
+
+    private static string[] RelativeFiles(string directory, IReadOnlyList<FileEdit> files) =>
+        files.Select(file => Path.GetRelativePath(directory, file.Path)).ToArray();
+
+    private static ScaffoldResult WithWriteLock(string directory, CancellationToken cancellationToken, Func<ScaffoldResult> write)
+    {
+        var canonical = CanonicalDirectory(new DirectoryInfo(directory));
+        var key = OperatingSystem.IsWindows() ? canonical.ToUpperInvariant() : canonical;
+        using var mutex = new Mutex(false, "Gantry.Scaffold." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))));
+        try
+        {
+            if (!mutex.WaitOne(TimeSpan.FromSeconds(10)))
+                throw new IOException($"Another Gantry command is updating '{directory}'. Try again.");
+        }
+        catch (AbandonedMutexException)
+        {
+            // The previous process exited without releasing the mutex. This process now owns it.
+        }
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return write();
+        }
+        finally
+        {
+            mutex.ReleaseMutex();
+        }
+    }
+
+    private static string CanonicalDirectory(DirectoryInfo directory) =>
+        directory.Exists || directory.Parent is null
+            ? UpdateCommand.ResolveParentLinks(directory)
+            : Path.Combine(CanonicalDirectory(directory.Parent), directory.Name);
+
+    private static void WriteFiles(string directory, IReadOnlyList<FileEdit> files)
+    {
+        foreach (var file in files)
+        {
+            if (Directory.Exists(file.Path) || new FileInfo(file.Path).LinkTarget is not null)
+                throw new IOException($"Expected a regular file at '{file.Path}'.");
+            if (!file.Overwrite && File.Exists(file.Path))
+                throw new IOException($"'{file.Path}' already exists. Pass --force to overwrite it.");
+
+            for (var parent = new DirectoryInfo(Path.GetDirectoryName(file.Path)!);
+                !parent.FullName.Equals(directory, PathComparison); parent = parent.Parent!)
+            {
+                if (parent.LinkTarget is not null || File.Exists(parent.FullName))
+                    throw new IOException($"Expected a directory at '{parent.FullName}'.");
+            }
+        }
+
+        // Stage the whole set before publication and keep originals until publication completes.
+        var staged = new List<(FileEdit Edit, string Temporary, string? Backup)>();
+        var published = 0;
+        try
+        {
+            foreach (var file in files)
+            {
+                var parent = Directory.CreateDirectory(Path.GetDirectoryName(file.Path)!).FullName;
+                var temporary = Path.Combine(parent, $".gantry-scaffold-{Guid.NewGuid():N}.tmp");
+                var backup = file.Overwrite && File.Exists(file.Path) ? temporary + ".bak" : null;
+                staged.Add((file, temporary, backup));
+                File.WriteAllText(temporary, file.Content);
+                if (!OperatingSystem.IsWindows() && backup is not null)
+                    File.SetUnixFileMode(temporary, File.GetUnixFileMode(file.Path));
+            }
+
+            foreach (var (edit, temporary, backup) in staged)
+            {
+                if (backup is null)
+                    File.Move(temporary, edit.Path);
+                else
+                    File.Replace(temporary, edit.Path, backup);
+                published++;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            var rollbackErrors = new List<string>();
+            for (var index = published - 1; index >= 0; index--)
+            {
+                var (edit, _, backup) = staged[index];
+                try
+                {
+                    if (backup is null)
+                        File.Delete(edit.Path);
+                    else
+                        File.Move(backup, edit.Path, overwrite: true);
+                }
+                catch (Exception rollback) when (rollback is IOException or UnauthorizedAccessException)
+                {
+                    var recovery = backup is null ? $"Remove '{edit.Path}'." : $"Restore '{backup}' to '{edit.Path}'.";
+                    rollbackErrors.Add($"{rollback.Message} {recovery}");
+                }
+            }
+
+            if (rollbackErrors.Count > 0)
+                throw new IOException($"{exception.Message} {string.Join(" ", rollbackErrors)}", exception);
+            throw;
+        }
+        finally
+        {
+            foreach (var (_, temporary, _) in staged)
+                File.Delete(temporary);
+        }
+
+        foreach (var (_, _, backup) in staged)
+        {
+            if (backup is not null)
+                File.Delete(backup);
+        }
+    }
+
+    private sealed record FileEdit(string Path, string Content, bool Overwrite);
+}

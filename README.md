@@ -54,7 +54,28 @@ Use the corresponding .NET command for a tool installation.
 
 ## Quick start
 
-Use the .NET 11 SDK.
+Install the .NET 11 SDK, then scaffold a solution and inspect the example pipeline without connecting to targets.
+
+```sh
+gantry init my-automation
+cd my-automation
+gantry list
+gantry show example
+gantry check example --explain
+```
+
+`gantry init` creates a file-based host, a starter project, a reusable module, and dev and prod environments. The first pipeline command builds the host and restores its NuGet dependencies. Add your own project and module, or add a NuGet package to the host.
+
+```sh
+gantry new project billing
+gantry new module nginx
+gantry new module adguard --folder
+gantry add Spectre.Console --version 0.57.2
+```
+
+Omit `--version` to use the latest stable version on NuGet.org. If the package has only prereleases, Gantry uses the latest prerelease. Set a reachable address in the project inventory before running `plan` or `apply`. The example uses an address reserved for documentation.
+
+### Run the homelab sample from source
 
 ```sh
 dotnet build

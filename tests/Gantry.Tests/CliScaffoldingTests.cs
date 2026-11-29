@@ -1,0 +1,283 @@
+using System.Net;
+using System.Text.Json;
+using Gantry.Cli;
+using Gantry.Engine;
+using Spectre.Console;
+using Xunit;
+using static Gantry.Tests.CliLauncherTests;
+
+namespace Gantry.Tests;
+
+[Collection("CLI launcher builds")]
+public sealed class CliScaffoldingTests
+{
+    [Fact]
+    public async Task InitCreatesRunnableSolutionAndProtectsExistingFiles()
+    {
+        using var solution = new ScaffoldedSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", solution.Root, "--name", "Team's solution");
+        string[] files =
+        [
+            "gantry.cs", "gantry.solution.yaml", ".gitignore", "environments/dev.yaml", "environments/prod.yaml",
+            "modules/Baseline.cs", "projects/example/pipeline.cs", "projects/example/config.yaml",
+            "projects/example/envs/dev.yaml"
+        ];
+        Assert.Equal(files.Order(), init.RootElement.GetProperty("result").GetProperty("files").EnumerateArray()
+            .Select(file => file.GetString()!.Replace('\\', '/')).Order());
+        Assert.All(files, path => Assert.True(File.Exists(solution.PathFor(path)), path));
+        Assert.Equal(["bin/", "obj/", ".gantry/"], File.ReadAllLines(solution.PathFor(".gitignore")));
+
+        var manifest = new SolutionLoader().Load(solution.Manifest);
+        Assert.Equal("Team's solution", manifest.Name);
+        Assert.Equal("dev", manifest.DefaultEnvironment);
+        Assert.False(manifest.Environments[0].Protected);
+        Assert.True(manifest.Environments[1].Protected);
+
+        File.AppendAllText(solution.Host, "// Keep this without --force.\n");
+        File.AppendAllText(solution.PathFor(".gitignore"), "local.txt\n");
+        var refused = await RunFromAsync(solution.Root, ["init", "--json"]);
+        Assert.Equal(1, refused.ExitCode);
+        Assert.Contains("--force", refused.Output);
+        Assert.Contains("Keep this", File.ReadAllText(solution.Host));
+
+        using var forced = await RunJsonAsync(solution.Root, "init", "--force");
+        Assert.DoesNotContain("Keep this", File.ReadAllText(solution.Host));
+        Assert.Contains("local.txt", File.ReadAllLines(solution.PathFor(".gitignore")));
+
+        solution.UseLocalHost();
+        using var list = await RunJsonAsync(solution.Root, "list");
+        Assert.Equal("example", list.RootElement.GetProperty("pipelines")[0].GetString());
+        await VerifyPipelineAsync(solution.Root, "example");
+    }
+
+    [Fact]
+    public async Task NewProjectAndModulesCompileInTheScaffoldedHost()
+    {
+        using var solution = new ScaffoldedSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
+        var nested = solution.PathFor("projects/example");
+
+        using var billing = await RunJsonAsync(nested, "new", "project", "billing");
+        Assert.True(File.Exists(solution.PathFor("projects/billing/pipeline.cs")));
+        Assert.True(File.Exists(solution.PathFor("projects/billing/config.yaml")));
+        Assert.True(File.Exists(solution.PathFor("projects/billing/envs/dev.yaml")));
+        Assert.Contains("projects: [example, billing]", File.ReadAllText(solution.Manifest));
+
+        using var reapply = await RunJsonAsync(nested, "new", "project", "billing", "--force");
+        var registration = """.AddPipeline("billing", BillingProject.Build, project: "billing")""";
+        var host = File.ReadAllText(solution.Host);
+        Assert.Single(host.Split('\n'), line => line.Contains(registration, StringComparison.Ordinal));
+        Assert.Contains(registration + Environment.NewLine + "    .RunAsync()", host);
+
+        using var nginx = await RunJsonAsync(solution.Parent, "new", "module", "nginx", "--solution", solution.Manifest);
+        using var adguard = await RunJsonAsync(nested, "new", "module", "adguard", "--folder");
+        Assert.Contains("static class NginxModule", File.ReadAllText(solution.PathFor("modules/Nginx.cs")));
+        Assert.Contains("static class AdguardModule", File.ReadAllText(solution.PathFor("modules/adguard/AdguardModule.cs")));
+
+        Assert.False(Directory.Exists(solution.PathFor("obj")));
+        solution.UseLocalHost();
+        await VerifyPipelineAsync(nested, "billing");
+    }
+
+    [Theory]
+    [InlineData("../other")]
+    [InlineData("path/nested")]
+    [InlineData("path\\nested")]
+    [InlineData("1starts-with-digit")]
+    [InlineData("name with spaces")]
+    [InlineData("CON")]
+    public async Task NewRejectsInvalidNames(string name)
+    {
+        using var solution = new ScaffoldedSolution();
+        var result = await RunFromAsync(solution.Parent, ["new", "project", name, "--json"]);
+        Assert.Equal(1, result.ExitCode);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert.False(json.RootElement.GetProperty("success").GetBoolean());
+        Assert.Contains("name", json.RootElement.GetProperty("error").GetString()!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task NewProjectPreservesBlockListAndUsesFirstInventoryWithoutDefault()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Manifest, """
+            name: test
+            environments: [staging.yaml]
+            projects: # keep list comment
+              - existing # keep project comment
+            defaults: { shared: true }
+            """.ReplaceLineEndings("\r\n"));
+        File.WriteAllText(solution.PathFor("staging.yaml"), "name: display-name\n");
+
+        using var response = await RunJsonAsync(solution.Root, "new", "project", "BillingApi");
+        Assert.True(File.Exists(solution.PathFor("projects/billing-api/envs/staging.yaml")));
+        Assert.Contains("  - existing # keep project comment\r\n  - billing-api\r\ndefaults:", File.ReadAllText(solution.Manifest));
+        var steps = response.RootElement.GetProperty("result").GetProperty("nextSteps");
+        Assert.Contains(""".AddPipeline("billing-api", BillingApiProject.Build, project: "billing-api")""",
+            steps[0].GetString());
+    }
+
+    [Fact]
+    public async Task NewProjectAddsYamlStringToEmptyProjectList()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Manifest, "name: test\nprojects: [] # keep comment\n");
+
+        using var response = await RunJsonAsync(solution.Root, "new", "project", "null");
+        Assert.Contains("projects: ['null'] # keep comment", File.ReadAllText(solution.Manifest));
+        Assert.Equal(["null"], new SolutionLoader().Load(solution.Manifest).PipelineProjects);
+        Assert.True(File.Exists(solution.PathFor("projects/null/envs/dev.yaml")));
+    }
+
+    [Fact]
+    public async Task AddUsesCurrentDirectoryWhenThereIsNoManifest()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Host, "#!/usr/bin/env dotnet\n// #:package Demo@1.0.0\nreturn 0;\n");
+
+        using var result = await RunJsonAsync(solution.Root, "add", "Demo", "--version", "2.0.0");
+        Assert.Equal(["#!/usr/bin/env dotnet", "#:package Demo@2.0.0", "// #:package Demo@1.0.0", "return 0;"],
+            File.ReadAllLines(solution.Host));
+    }
+
+    [Fact]
+    public async Task AddResolvesStableVersionAndUpdatesExistingDirectiveWithoutRewritingItOnRepeat()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Manifest, "name: test\n");
+        var original = """
+            #!/usr/bin/env dotnet
+            #:package Existing.Dependency@3.4.5
+            #:include modules/**/*.cs
+            using System;
+            """.ReplaceLineEndings("\r\n") + "\r\n";
+        File.WriteAllText(solution.Host, original);
+        using var handler = new VersionIndexHandler("""{"versions":["2.0.0-preview.20","1.10.0","1.9.0"]}""");
+        using var http = new HttpClient(handler);
+
+        using var first = await AddAsync(solution, http, "Demo.Dependency");
+        Assert.Equal("1.10.0", first.RootElement.GetProperty("result").GetProperty("version").GetString());
+        Assert.Equal(new Uri("https://api.nuget.org/v3-flatcontainer/demo.dependency/index.json"), handler.Request);
+        Assert.Equal(1, handler.Calls);
+        var expected = original.Replace("using System;", "#:package Demo.Dependency@1.10.0\r\nusing System;");
+        Assert.Equal(expected, File.ReadAllText(solution.Host));
+
+        using var second = await AddAsync(solution, http, "demo.dependency", "2.0.0");
+        Assert.Equal(expected.Replace("@1.10.0", "@2.0.0"), File.ReadAllText(solution.Host));
+        using var repeated = await AddAsync(solution, http, "Demo.Dependency", "2.0.0");
+        Assert.Empty(repeated.RootElement.GetProperty("result").GetProperty("files").EnumerateArray());
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task AddUsesHighestPrereleaseWhenNoStableVersionExists()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Host, "return 0;\n");
+        File.WriteAllText(solution.Manifest, "name: test\n");
+        using var handler = new VersionIndexHandler("""{"versions":["2.0.0-rc.10","2.0.0-rc.9","1.0.0-rc.99"]}""");
+        using var http = new HttpClient(handler);
+
+        using var result = await AddAsync(solution, http, "Demo");
+        Assert.Equal("#:package Demo@2.0.0-rc.10", File.ReadLines(solution.Host).First());
+    }
+
+    [Theory]
+    [InlineData("Bad/Package")]
+    [InlineData("Bad\\Package")]
+    [InlineData("Bad\nPackage")]
+    [InlineData("Bad Package")]
+    [InlineData("../Bad")]
+    public async Task AddRejectsInvalidPackageIds(string package)
+    {
+        using var solution = new ScaffoldedSolution();
+        using var handler = new VersionIndexHandler("""{"versions":["1.0.0"]}""");
+        using var http = new HttpClient(handler);
+        using var json = await AddAsync(solution, http, package, expectedExitCode: 1);
+        Assert.Contains("package ID", json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(0, handler.Calls);
+    }
+
+    private static async Task<JsonDocument> AddAsync(ScaffoldedSolution solution, HttpClient http, string package,
+        string? version = null, int expectedExitCode = 0)
+    {
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(terminal)
+        });
+        string[] args = ["add", package, "--solution", solution.Manifest, "--json"];
+        if (version is not null)
+            args = [.. args, "--version", version];
+
+        var exitCode = await ProjectLauncher.RunAsync(args, http, console, output);
+        Assert.True(exitCode == expectedExitCode, $"{terminal}\n{output}");
+        return JsonDocument.Parse(output.ToString());
+    }
+
+    private static async Task VerifyPipelineAsync(string root, string pipeline)
+    {
+        using var shown = await RunJsonAsync(root, "show", pipeline);
+        Assert.Equal(pipeline, shown.RootElement.GetProperty("pipeline").GetString());
+        Assert.Single(shown.RootElement.GetProperty("targets").EnumerateArray());
+        using var checkedResult = await RunJsonAsync(root, "check", pipeline, "--explain");
+        Assert.True(checkedResult.RootElement.GetProperty("succeeded").GetBoolean());
+        Assert.Contains(checkedResult.RootElement.GetProperty("provenance").EnumerateArray(),
+            value => value.GetProperty("key").GetString() == "dnsDomain");
+    }
+
+    private static async Task<JsonDocument> RunJsonAsync(string root, params string[] args)
+    {
+        var result = await RunFromAsync(root, [.. args, "--json"]);
+        Assert.True(result.ExitCode == 0, $"Exit code {result.ExitCode}\n{result.Error}\n{result.Output}");
+        return JsonDocument.Parse(result.Output);
+    }
+
+    private sealed class ScaffoldedSolution : IDisposable
+    {
+        private readonly DirectoryInfo _temporary = Directory.CreateTempSubdirectory("gantry-scaffold-");
+
+        public string Parent => _temporary.FullName;
+        public string Root => Path.GetFullPath("starter solution", Parent);
+        public string Host => PathFor("gantry.cs");
+        public string Manifest => PathFor("gantry.solution.yaml");
+
+        public string PathFor(string relativePath) => Path.GetFullPath(relativePath, Root);
+
+        public void UseLocalHost()
+        {
+            var local = Path.GetFullPath(Path.Combine("src", "Gantry.Host", "Gantry.Host.csproj"), FindRepoRoot());
+            var lines = File.ReadAllLines(Host);
+            var package = Assert.Single(lines, line => line.StartsWith("#:package Gantry.Host@", StringComparison.Ordinal));
+            File.WriteAllLines(Host, lines.Select(line => line == package ? $"#:project {local}" : line));
+            File.WriteAllText(PathFor("NuGet.Config"), """
+                <configuration><packageSources><clear /></packageSources></configuration>
+                """);
+        }
+
+        public void Dispose() => _temporary.Delete(recursive: true);
+    }
+
+    private sealed class VersionIndexHandler(string index) : HttpMessageHandler
+    {
+        public Uri? Request { get; private set; }
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Request = request.RequestUri;
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(index) });
+        }
+    }
+}

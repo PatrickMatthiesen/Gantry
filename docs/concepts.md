@@ -43,9 +43,21 @@ A later layer wins when it supplies the same input or host variable. CLI flags t
 
 Run `gantry check pelican-update --explain` to see the winning value, layer, and source file and line for inputs, variables, and proxies. Secret references appear as `[redacted]`.
 
+## Create a solution, projects, and modules
+
+Run `gantry init [directory]` to create the starter layout. The directory defaults to the current one. Use `--name` to set the solution name and `--force` to replace existing scaffold files. The example project has a dev target for offline validation. The prod environment requires an explicit environment selection for `apply`.
+
+Run `gantry new project billing` to put the pipeline and shared configuration in `projects/billing/`. Gantry creates the target overlay for the default environment, or the first environment when the manifest has no default. A solution without environments gets a dev overlay. Gantry adds the project to an explicit `projects` list and registers its pipeline in the file-based host when it can identify the builder call. For a custom host, copy the registration printed by the command.
+
+Run `gantry new module nginx` to create `modules/Nginx.cs`. Use `--folder` for a module with several source files. For example, `gantry new module adguard --folder` writes `modules/adguard/AdguardModule.cs`. Project and module names must start with a letter and can contain letters, digits, hyphens, and underscores. Gantry derives lowercase folder names and PascalCase C# type names.
+
+Run `gantry add <packageId>` to add or update a package directive in `gantry.cs`. It uses the latest stable version on NuGet.org, or the latest prerelease if there is no stable version. Pass `--version` to select a version without a lookup.
+
+Use `--solution` with `new` or `add` to select a manifest. Use `--json` for structured command results.
+
 ## File-based C# hosts
 
-With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host: gantry.cs` to declare the entry point. Gantry also discovers the file when the manifest declares no `.csproj`. The file can reference the Gantry host library and include source files directly.
+With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host: gantry.cs` to declare the entry point. Gantry also discovers the file when the manifest declares no `.csproj`. The generated host references the released `Gantry.Host` NuGet package. Use a local project reference when developing against a checkout.
 
 ```csharp
 #!/usr/bin/env dotnet

@@ -5,6 +5,7 @@ using Xunit;
 
 namespace Gantry.Tests;
 
+[Collection("CLI launcher builds")]
 public sealed class CliLauncherTests
 {
     [Fact]
@@ -253,7 +254,7 @@ public sealed class CliLauncherTests
         Assert.Equal("environment", entry.GetProperty("origin").GetProperty("layer").GetString());
     }
 
-    private sealed record CommandResult(int ExitCode, string Output, string Error);
+    internal sealed record CommandResult(int ExitCode, string Output, string Error);
 
     private sealed class Consumer : IDisposable
     {
@@ -332,7 +333,7 @@ public sealed class CliLauncherTests
         public void Dispose() => _temporary.Delete(recursive: true);
     }
 
-    private static async Task<CommandResult> RunFromAsync(string workingDirectory, string[] args, bool delegated = false)
+    internal static async Task<CommandResult> RunFromAsync(string workingDirectory, string[] args, bool delegated = false)
     {
         var launcher = Path.GetFullPath("gantry.dll", AppContext.BaseDirectory);
         Assert.True(File.Exists(launcher), $"Could not find {launcher}.");
@@ -346,6 +347,7 @@ public sealed class CliLauncherTests
         start.Environment.Remove("GANTRY_ENV");
         start.Environment.Remove("GANTRY_CLI_DELEGATED");
         start.Environment["NuGetAudit"] = "false";
+        start.Environment["GITHUB_ACTIONS"] = "true";
         if (delegated)
             start.Environment["GANTRY_CLI_DELEGATED"] = "1";
         start.ArgumentList.Add(launcher);
@@ -368,7 +370,7 @@ public sealed class CliLauncherTests
         }
     }
 
-    private static string FindRepoRoot()
+    internal static string FindRepoRoot()
     {
         for (DirectoryInfo? directory = new(AppContext.BaseDirectory); directory is not null; directory = directory.Parent)
         {

@@ -8,6 +8,8 @@
     <Description>The Gantry command-line tool for validating, planning, and applying pipelines.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="NuGet.Versioning" />
     <ProjectReference Include="../Gantry.Host/Gantry.Host.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(GantryStandaloneRelease)' == 'true' And '$(PublishSingleFile)' == 'true'">
