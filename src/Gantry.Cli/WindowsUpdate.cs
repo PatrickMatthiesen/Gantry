@@ -24,7 +24,7 @@ internal static class WindowsUpdate
     private const FileAttributes NonRegular = FileAttributes.ReparsePoint | FileAttributes.Directory | FileAttributes.Device;
 
     // The caller must preserve the stage on success or HandoffUnconfirmedException.
-    internal static async Task<string> ScheduleAsync(string destination, string stagedPath, byte[] originalHash,
+    internal static async Task ScheduleAsync(string destination, string stagedPath, byte[] originalHash,
         Version version, FileStream updateLock, CancellationToken cancellationToken)
     {
         var installedPath = GetInstalledPath();
@@ -107,8 +107,6 @@ internal static class WindowsUpdate
                 await pipe.WriteAsync(Commit, confirmation.Token);
                 if (await reader.ReadLineAsync(confirmation.Token) != Committed)
                     throw new IOException("The Windows update helper did not acknowledge the commit.");
-
-                return errorPath;
             }
             catch (Exception exception) when (commitAttempted &&
                 exception is IOException or OperationCanceledException)

@@ -86,10 +86,9 @@ internal sealed class UpdateCommand : AsyncCommand
             cancellationToken.ThrowIfCancellationRequested();
             if (OperatingSystem.IsWindows())
             {
-                var errorLog = await WindowsUpdate.ScheduleAsync(destination, stagedPath, originalHash, latest, updateLock, cancellationToken);
+                await WindowsUpdate.ScheduleAsync(destination, stagedPath, originalHash, latest, updateLock, cancellationToken);
                 stagedPath = null;
                 Console.WriteLine($"Scheduled Gantry {latest} to install after this command exits.");
-                Console.WriteLine($"If the installation fails, see '{errorLog}'.");
             }
             else
             {
