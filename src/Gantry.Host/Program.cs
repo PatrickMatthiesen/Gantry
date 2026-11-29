@@ -36,17 +36,26 @@ public static class Program
         IGantryServiceFactory? factory = null,
         IAnsiConsole? console = null,
         TextWriter? jsonOutput = null,
+        CancellationToken cancellationToken = default) =>
+        RunWithConfigurationAsync(args, null, factory, console, jsonOutput, cancellationToken);
+
+    internal static Task<int> RunWithConfigurationAsync(
+        string[] args,
+        Action<IConfigurator>? configure,
+        IGantryServiceFactory? factory = null,
+        IAnsiConsole? console = null,
+        TextWriter? jsonOutput = null,
         CancellationToken cancellationToken = default)
     {
         var terminal = console ?? AnsiConsole.Console;
         var output = jsonOutput ?? Console.Out;
         var runtime = new CommandRuntime(factory ?? DefaultFactory, factory as GantryServiceFactory ?? DefaultFactory,
             terminal, output);
-        return RunCommandAsync(args, runtime, terminal, output, cancellationToken);
+        return RunCommandAsync(args, runtime, terminal, output, cancellationToken, configure);
     }
 
     internal static Task<int> RunCommandAsync(string[] args, CommandRuntime runtime, IAnsiConsole terminal,
-        TextWriter output, CancellationToken cancellationToken)
+        TextWriter output, CancellationToken cancellationToken, Action<IConfigurator>? configure = null)
     {
         var app = new CommandApp();
         app.Configure(config =>
@@ -71,6 +80,7 @@ public static class Program
             config.AddCommand<PlanCommand>("plan").WithDescription("Preview pipeline changes.").WithData(runtime);
             config.AddCommand<ApplyCommand>("apply").WithDescription("Run a pipeline.").WithData(runtime);
             config.AddCommand<ListCommand>("list").WithDescription("List solution environments and pipelines.").WithData(runtime);
+            configure?.Invoke(config);
         });
         return app.RunAsync(args, cancellationToken);
     }

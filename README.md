@@ -36,6 +36,22 @@ Review the installer before running it. [Read install.ps1](install.ps1)
 dotnet tool install -g Gantry.Cli
 ```
 
+## Update Gantry
+
+Run `gantry update` if you installed a standalone release with the installer above. Gantry checks for the latest stable GitHub release, verifies the archive's SHA-256 checksum, and replaces the executable at `~/.gantry/bin/gantry` or `%LOCALAPPDATA%/Gantry/bin/gantry.exe`. It leaves your current version in place if it is newer than the latest stable release.
+
+On Windows, `gantry update` schedules the replacement for after the command exits and prints the path to its failure log. Run `gantry --version` to confirm the installed version. If another process keeps Gantry open and the update fails, close that process and retry.
+
+If your version lacks the `update` command, rerun the installer for your platform to get a release with the updater. For a manually placed standalone binary, download and verify the release archive, then replace the executable yourself.
+
+Use the corresponding .NET command for a tool installation.
+
+| Installation | Update command |
+| --- | --- |
+| Global | `dotnet tool update -g Gantry.Cli` |
+| Local | `dotnet tool update Gantry.Cli` from the directory with your tool manifest |
+| Custom tool path | `dotnet tool update Gantry.Cli --tool-path <directory>` |
+
 ## Quick start
 
 Use the .NET 11 SDK.

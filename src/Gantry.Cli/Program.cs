@@ -1,3 +1,6 @@
-using Gantry.Cli;
+namespace Gantry.Cli;
 
-return await ProjectLauncher.RunAsync(args);
+internal static class CliEntryPoint
+{
+    public static Task<int> Main(string[] args) => ProjectLauncher.RunAsync(args);
+}
