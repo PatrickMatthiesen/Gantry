@@ -77,18 +77,23 @@ internal sealed partial class ScaffoldRuntime
             if (updatedManifest != manifest)
                 files.Add(new FileEdit(manifestPath, updatedManifest, true));
 
-            var registration = $""".AddPipeline("{name}", {type}Project.Build, project: "{name}")""";
-            var hostPath = Path.Combine(directory, HostFileName);
+            var builder = $"{type}Project.Build";
+            var registration = $""".AddPipeline("{name}", {builder}, project: "{name}")""";
+            var resolution = ResolveManifestHost(manifestPath, directory);
             string[]? steps = [$"Add this registration before .RunAsync() in your host: {registration}"];
-            if (File.Exists(hostPath) && (solution.Host is null ||
-                string.Equals(Path.GetFullPath(solution.Host, directory), hostPath, PathComparison)))
+            if (resolution.HostPath is { } hostPath && File.Exists(hostPath))
             {
+                var hostDisplay = Path.GetRelativePath(directory, hostPath);
                 var host = File.ReadAllText(hostPath);
-                if (ScaffoldEdits.RegisterPipeline(host, name, registration) is { } updatedHost)
+                if (ScaffoldEdits.RegisterPipeline(host, name, builder, registration, hostDisplay) is { } updatedHost)
                 {
                     if (updatedHost != host)
                         files.Add(new FileEdit(hostPath, updatedHost, true));
                     steps = null;
+                }
+                else
+                {
+                    steps = [$"Add this registration before .RunAsync() in {hostDisplay}: {registration}"];
                 }
             }
 
@@ -132,12 +137,44 @@ internal sealed partial class ScaffoldRuntime
             throw new FileNotFoundException($"Solution manifest '{manifest}' does not exist.", manifest);
         var current = Directory.GetCurrentDirectory();
         var directory = manifest is null ? current : Path.GetDirectoryName(manifest)!;
-        if (settings.Solution is null && !File.Exists(Path.Combine(directory, HostFileName)))
-            directory = current;
-        var path = Path.Combine(directory, HostFileName);
-        if (!File.Exists(path))
-            throw new FileNotFoundException($"No {HostFileName} was found in '{directory}'. Run 'gantry init' first.", path);
+        string path;
+        if (manifest is not null)
+        {
+            var resolution = ResolveManifestHost(manifest, directory);
+            if (resolution.NonFileHost is { } nonFileHost)
+            {
+                throw new InvalidOperationException(
+                    $"Host '{nonFileHost}' is not a file-based .cs host. Use 'dotnet add {nonFileHost} package {package}' instead.");
+            }
 
+            path = resolution.HostPath!;
+            if (resolution.IsExplicit)
+            {
+                if (!File.Exists(path))
+                    throw new FileNotFoundException($"Host '{resolution.Display}' does not exist.", path);
+            }
+            else if (!File.Exists(path))
+            {
+                var currentHost = Path.Combine(current, HostFileName);
+                if (settings.Solution is null && File.Exists(currentHost))
+                {
+                    directory = current;
+                    path = currentHost;
+                }
+                else
+                {
+                    throw new FileNotFoundException($"No {HostFileName} was found in '{directory}'. Run 'gantry init' first.", path);
+                }
+            }
+        }
+        else
+        {
+            path = Path.Combine(current, HostFileName);
+            if (!File.Exists(path))
+                throw new FileNotFoundException($"No {HostFileName} was found in '{current}'. Run 'gantry init' first.", path);
+        }
+
+        var hostDisplay = Path.GetRelativePath(directory, path);
         var version = settings.Version;
         if (version is null)
         {
@@ -152,11 +189,11 @@ internal sealed partial class ScaffoldRuntime
             var host = File.ReadAllText(path);
             var updated = ScaffoldEdits.SetPackage(host, package, version);
             if (updated == host)
-                return new ScaffoldResult($"'{package}@{version}' is already in {HostFileName}.", directory, [],
+                return new ScaffoldResult($"'{package}@{version}' is already in {hostDisplay}.", directory, [],
                     Package: package, Version: version);
 
-            WriteFiles(directory, [new FileEdit(path, updated, true)]);
-            return new ScaffoldResult($"Set '{package}@{version}' in {HostFileName}.", directory, [HostFileName],
+            WriteFiles(Path.GetDirectoryName(path)!, [new FileEdit(path, updated, true)]);
+            return new ScaffoldResult($"Set '{package}@{version}' in {hostDisplay}.", directory, [hostDisplay],
                 Package: package, Version: version);
         });
     }
@@ -262,7 +299,7 @@ internal sealed partial class ScaffoldRuntime
                 throw new IOException($"'{file.Path}' already exists. Pass --force to overwrite it.");
 
             for (var parent = new DirectoryInfo(Path.GetDirectoryName(file.Path)!);
-                !parent.FullName.Equals(directory, PathComparison); parent = parent.Parent!)
+                parent is not null && !parent.FullName.Equals(directory, PathComparison); parent = parent.Parent)
             {
                 if (parent.LinkTarget is not null || File.Exists(parent.FullName))
                     throw new IOException($"Expected a directory at '{parent.FullName}'.");
@@ -331,5 +368,32 @@ internal sealed partial class ScaffoldRuntime
         }
     }
 
+    private static HostResolution ResolveManifestHost(string manifestPath, string directory)
+    {
+        var (host, entries) = new SolutionLoader().LoadLaunchEntries(manifestPath);
+        if (host is not null)
+        {
+            return HasExtension(host.FullPath, ".cs")
+                ? new HostResolution(host.FullPath, host.Declared, IsExplicit: true, NonFileHost: null)
+                : new HostResolution(null, host.Declared, IsExplicit: true, NonFileHost: host.Declared);
+        }
+
+        var csprojEntries = entries.Where(project => HasExtension(project.FullPath, ".csproj")).ToArray();
+        if (csprojEntries.Length > 0)
+        {
+            var launchable = csprojEntries.FirstOrDefault(project =>
+                File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath));
+            var declared = (launchable ?? csprojEntries[0]).Declared;
+            return new HostResolution(null, declared, IsExplicit: false, NonFileHost: declared);
+        }
+
+        var defaultHost = Path.Combine(directory, HostFileName);
+        return new HostResolution(defaultHost, HostFileName, IsExplicit: false, NonFileHost: null);
+    }
+
+    private static bool HasExtension(string path, string extension) =>
+        Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
+
+    private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHost);
     private sealed record FileEdit(string Path, string Content, bool Overwrite);
 }
