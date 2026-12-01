@@ -75,7 +75,7 @@ internal static partial class ScaffoldEdits
             .Where(call =>
                 call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "AddPipeline" } &&
                 TryGetStringArgument(call.ArgumentList, "name", 0, out var existingName) &&
-                string.Equals(existingName, name, StringComparison.OrdinalIgnoreCase))
+                string.Equals(existingName, name, StringComparison.Ordinal))
             .ToArray();
         if (matching.Length > 0)
         {
