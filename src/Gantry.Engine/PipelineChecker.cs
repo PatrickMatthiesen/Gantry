@@ -341,6 +341,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Profile(action.Service);
                         Define(action.Output);
                         break;
+                    case RebootNode reboot:
+                        if (reboot.IfChanged is not null)
+                            Dependencies(reboot.IfChanged);
+                        if (reboot.Timeout <= TimeSpan.Zero || reboot.Timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+                            Error("REBOOT_TIMEOUT", $"{path} requires a positive timer-compatible timeout.");
+                        Define(reboot.Output);
+                        break;
                     case ArtifactInstallNode install:
                         Profile(install.Artifact);
                         foreach (var os in OperatingSystems())

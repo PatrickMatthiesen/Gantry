@@ -66,6 +66,11 @@ public sealed class InMemoryTarget
     public ConcurrentDictionary<string, ServiceSpec> ServiceSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<Uri, byte[]> Artifacts { get; } = new();
     public IReadOnlyList<InMemoryTargetSession> Sessions => _sessions.ToArray();
+    public Guid BootIdentity { get; internal set; } = Guid.NewGuid();
+    public bool RebootChangesBootIdentity { get; set; } = true;
+    public bool RebootTimesOut { get; set; }
+    public bool RebootLosesElevation { get; set; }
+    public TimeSpan? LastRebootTimeout { get; internal set; }
 
     /// <summary>Returns null to use the default simulation for the command.</summary>
     public Func<InMemoryTargetSession, ShellCommand, CancellationToken, ValueTask<CommandResult?>>? CommandHandler { get; set; }
@@ -76,6 +81,7 @@ public sealed class InMemoryTarget
     public Func<string, CancellationToken, ValueTask<ZeroingBuffer?>>? SecretFileReader { get; set; }
     public Func<string, CancellationToken, ValueTask>? AfterFileStaging { get; set; }
     public Func<string, CancellationToken, ValueTask>? BeforeFilePublication { get; set; }
+    public Action<InMemoryTargetSession>? SessionDisposed { get; set; }
 
     internal object FileLock { get; } = new();
 
@@ -101,6 +107,7 @@ public sealed class InMemoryTargetSession : ITargetSession
         Target = target;
         Name = name;
         Shell = shell;
+        BootIdentity = host.BootIdentity;
         host.Opened(this);
     }
 
@@ -108,6 +115,7 @@ public sealed class InMemoryTargetSession : ITargetSession
     public TargetHost Target { get; }
     public string? Name { get; }
     public ShellKind Shell { get; }
+    public Guid BootIdentity { get; }
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     public Dictionary<string, object?> State { get; } = new(StringComparer.Ordinal);
 
@@ -413,9 +421,43 @@ public sealed class InMemoryTargetSession : ITargetSession
         return ValueTask.FromResult(Host.Elevated);
     }
 
+    public async ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+            throw new ArgumentOutOfRangeException(nameof(timeout));
+        if (Name is not null)
+            throw new InvalidOperationException("Reboot requires the root session.");
+
+        Host.LastRebootTimeout = timeout;
+        foreach (var session in Host.Sessions.Where(session => !session.IsDisposed))
+        {
+            session.State.Clear();
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+
+        if (Host.RebootTimesOut)
+            throw new TimeoutException("The target did not return before the reboot deadline.");
+
+        if (Host.RebootChangesBootIdentity)
+            Host.BootIdentity = Guid.NewGuid();
+        if (Host.RebootLosesElevation)
+            Host.Elevated = false;
+
+        var replacement = new InMemoryTargetSession(Host, Target, name: null, Shell);
+        if (replacement.BootIdentity == BootIdentity)
+        {
+            await replacement.DisposeAsync().ConfigureAwait(false);
+            throw new TimeoutException("The target did not report a different boot identity before the reboot deadline.");
+        }
+
+        return replacement;
+    }
+
     public ValueTask DisposeAsync()
     {
-        Interlocked.Exchange(ref _disposed, 1);
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            Host.SessionDisposed?.Invoke(this);
         return ValueTask.CompletedTask;
     }
 

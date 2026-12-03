@@ -218,7 +218,9 @@ internal sealed partial class PipelineRun(
             {
                 var shell = await parent.Session.OpenChildSessionAsync(session.Name, session.Shell, cancellationToken)
                     .ConfigureAwait(false);
-                opened[parent.Id] = parent.Fork(shell);
+                var child = new SessionHolder(shell, parent.ActiveSession, session.Name, session.Shell);
+                parent.ActiveSession.Children.Add(child);
+                opened[parent.Id] = parent.Fork(child);
             }, "SESSION_OPEN", "Could not open the child session.").ConfigureAwait(false);
             var children = parents.Where(parent => opened.ContainsKey(parent.Id))
                 .Select(parent => opened[parent.Id]).ToArray();
@@ -248,7 +250,7 @@ internal sealed partial class PipelineRun(
             if ((!opening.Succeeded || !result.Succeeded) && !Planning && session.OnFailure is FailurePolicy.Rescue rescue)
             {
                 var parentsById = parents.ToDictionary(parent => parent.Id, StringComparer.Ordinal);
-                var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.Session, child.Shell)).ToArray();
+                var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.ActiveSession)).ToArray();
                 result = await Rescue(rescue, result, rescueContexts, sessionExcluded, limits, path).ConfigureAwait(false);
             }
             result.Merge(opening);
@@ -424,6 +426,10 @@ internal sealed partial class PipelineRun(
             {
                 return new Failure(host.Id, path, "SESSION_CLOSE", "Could not close the target session.");
             }
+            finally
+            {
+                host.ActiveSession.Parent?.Children.Remove(host.ActiveSession);
+            }
         })).ConfigureAwait(false);
         foreach (var failure in failures)
         {
@@ -528,28 +534,57 @@ internal sealed partial class PipelineRun(
         public HashSet<string> Services { get; } = new(comparer);
         public bool StoppedService { get; set; }
         public bool UnknownEffects { get; set; }
+        public bool PendingReboot { get; set; }
         public int Mutations { get; set; }
     }
 
+    private sealed class SessionHolder(
+        ITargetSession session, SessionHolder? parent = null, string? name = null, ShellKind? shell = null)
+    {
+        public ITargetSession Session { get; set; } = session;
+        public SessionHolder? Parent { get; } = parent;
+        public List<SessionHolder> Children { get; } = [];
+        public string? Name { get; } = name;
+        public ShellKind? ShellKind { get; } = shell;
+        public ShellState State { get; } = new();
+
+        public IEnumerable<SessionHolder> Descendants()
+        {
+            foreach (var child in Children)
+            {
+                yield return child;
+                foreach (var descendant in child.Descendants())
+                    yield return descendant;
+            }
+        }
+    }
+
     private sealed class HostContext(
-        TargetHost target, ITargetSession session, ITargetSession controlSession, Dictionary<ValueRef, object?> values,
-        Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan, ShellState shell) : IValueReader
+        TargetHost target, SessionHolder session, SessionHolder controlSession, Dictionary<ValueRef, object?> values,
+        Dictionary<ValueRef<ChangeResult>, PlanDisposition> plannedChanges,
+        Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan) : IValueReader
     {
         private static readonly object Deferred = new();
 
-        public HostContext(TargetHost target, ITargetSession session) : this(target, session, session, [],
-            new Dictionary<string, ServiceSpec>(Comparer(target)), new Dictionary<string, ServiceSpec>(Comparer(target)),
-            new PlanState(Comparer(target)), new ShellState()) { }
+        public HostContext(TargetHost target, ITargetSession session) : this(target, new SessionHolder(session)) { }
 
-        public ITargetSession Session { get; } = session;
-        public ITargetSession ControlSession { get; } = controlSession;
+        private HostContext(TargetHost target, SessionHolder session) : this(target, session, session, [], [],
+            new Dictionary<string, ServiceSpec>(Comparer(target)), new Dictionary<string, ServiceSpec>(Comparer(target)),
+            new PlanState(Comparer(target))) { }
+
+        public SessionHolder ActiveSession { get; } = session;
+        public SessionHolder RootSession { get; } = controlSession;
+        public ITargetSession Session => ActiveSession.Session;
+        public ITargetSession ControlSession => RootSession.Session;
+        public TargetHost Target => target;
         public TargetOs Os => target.Os;
         public string Id => target.Id;
         public Dictionary<string, ServiceSpec> Stopped { get; } = stopped;
         // Includes confirmed temporary stops until the enclosing settings change finishes.
         public Dictionary<string, ServiceSpec> UncertainStops { get; } = uncertainStops;
         public PlanState Plan { get; } = plan;
-        public ShellState Shell { get; } = shell;
+        public ShellState Shell => ActiveSession.State;
+        public Dictionary<ValueRef<ChangeResult>, PlanDisposition> PlannedChanges { get; } = plannedChanges;
 
         public void ForgetStop(string name)
         {
@@ -557,9 +592,9 @@ internal sealed partial class PipelineRun(
             UncertainStops.Remove(name);
         }
 
-        public HostContext Fork(ITargetSession? child = null, ShellState? childState = null) =>
-            new(target, child ?? Session, ControlSession, new Dictionary<ValueRef, object?>(values), Stopped, UncertainStops, Plan,
-                child is null ? Shell : childState ?? new ShellState());
+        public HostContext Fork(SessionHolder? child = null) =>
+            new(target, child ?? ActiveSession, RootSession, new Dictionary<ValueRef, object?>(values),
+                new Dictionary<ValueRef<ChangeResult>, PlanDisposition>(PlannedChanges), Stopped, UncertainStops, Plan);
 
         public void Set(ValueRef reference, object? value) => values[reference] = value;
         public void Defer(ValueRef reference) => Set(reference, Deferred);

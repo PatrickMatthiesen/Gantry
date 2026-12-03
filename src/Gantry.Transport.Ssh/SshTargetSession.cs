@@ -304,14 +304,16 @@ public sealed partial class SshTargetSession : ITargetSession
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() =>
+        Interlocked.Exchange(ref _disposed, 1) == 0 ? DisposeClaimedSessionAsync() : ValueTask.CompletedTask;
+
+    // Claim disposal before waiting on the lifetime lock so a second disposal
+    // cannot block behind a reboot's abandoned cleanup.
+    private async ValueTask DisposeClaimedSessionAsync()
     {
         await _lifetime.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
-                return;
-
             try
             {
                 await Task.WhenAll(_children.Values.Select(child => child.DisposeAsync().AsTask())

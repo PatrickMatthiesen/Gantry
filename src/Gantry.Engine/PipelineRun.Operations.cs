@@ -21,6 +21,7 @@ internal sealed partial class PipelineRun
             var result = await Operation(node, host).ConfigureAwait(false);
             if (Planning)
             {
+                RecordPlannedChange(node, host, result.Disposition);
                 MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange);
                 RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff);
             }
@@ -34,6 +35,7 @@ internal sealed partial class PipelineRun
         {
             if (OutputOf(node) is { } output)
                 host.Defer(output);
+            RecordPlannedChange(node, host, PlanDisposition.Deferred);
             MarkMutation(node, host);
             RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.", Stopwatch.GetElapsedTime(started));
         }
@@ -70,7 +72,7 @@ internal sealed partial class PipelineRun
                 host.Set(read.Output, state);
                 return OperationResult.NoChange;
             case ReadExecNode read:
-                if (Planning && host.Shell.DeferredCommand)
+                if (Planning && (host.Shell.DeferredCommand || host.Plan.PendingReboot))
                     throw new DeferredValueException();
                 var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), cancellationToken).ConfigureAwait(false);
                 var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
@@ -97,6 +99,8 @@ internal sealed partial class PipelineRun
             case ServiceActionNode action:
                 return await ChangeService(host, action.Service.Select(host.Os), action.Action, action.Output)
                     .ConfigureAwait(false);
+            case RebootNode reboot:
+                return await Reboot(host, reboot).ConfigureAwait(false);
             case ArtifactInstallNode install:
                 return await InstallArtifact(host, install.Artifact.Select(host.Os), install.Output).ConfigureAwait(false);
             case ExecWriteNode exec:
@@ -159,6 +163,110 @@ internal sealed partial class PipelineRun
     {
         if (references.Any(host.IsDeferred))
             throw new DeferredValueException();
+    }
+
+    private static void RecordPlannedChange(IrNode node, HostContext host, PlanDisposition disposition)
+    {
+        if (node is not ComputeNode && OutputOf(node) is ValueRef<ChangeResult> output)
+            host.PlannedChanges[output] = disposition;
+    }
+
+    private static PlanDisposition RebootDisposition(HostContext host, RebootNode node)
+    {
+        if (node.IfChanged is null)
+            return PlanDisposition.Change;
+
+        var pending = false;
+        foreach (var trigger in node.IfChanged)
+        {
+            if (host.CanRead(trigger))
+            {
+                if (host.Read(trigger).Changed)
+                    return PlanDisposition.Change;
+            }
+            else
+            {
+                var disposition = host.PlannedChanges.GetValueOrDefault(trigger, PlanDisposition.Deferred);
+                if (disposition == PlanDisposition.Change)
+                    return PlanDisposition.Change;
+                pending |= disposition != PlanDisposition.NoChange;
+            }
+        }
+        return pending ? PlanDisposition.Deferred : PlanDisposition.NoChange;
+    }
+
+    private async Task<OperationResult> Reboot(HostContext host, RebootNode node)
+    {
+        if (Planning)
+        {
+            var disposition = RebootDisposition(host, node);
+            if (disposition == PlanDisposition.Deferred)
+            {
+                host.Defer(node.Output);
+                return new OperationResult(disposition, "Pending reboot triggers.");
+            }
+
+            var changed = disposition == PlanDisposition.Change;
+            // A plan disposition is not the runtime result. Keep downstream value consumers deferred.
+            host.Defer(node.Output);
+            return new OperationResult(disposition, changed ? "Will reboot." : "No reboot trigger changed.");
+        }
+
+        if (node.IfChanged is not null && !node.IfChanged.Any(trigger => host.Read(trigger).Changed))
+            return SetChange(host, node.Output, false);
+
+        var children = host.RootSession.Descendants().ToArray();
+
+        ITargetSession replacement;
+        try
+        {
+            replacement = await host.ControlSession.RebootAsync(node.Timeout, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (TimeoutException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new StepException("REBOOT_TIMEOUT", "The reboot did not complete and verify a new boot identity before the deadline.");
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new StepException("REBOOT_FAILED", "Could not reboot the target and verify a new boot identity.");
+        }
+
+        try
+        {
+            if (host.Target.Elevate && !await replacement.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
+                throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation after reboot.");
+        }
+        catch
+        {
+            await DisposeAfterReboot(replacement).ConfigureAwait(false);
+            throw;
+        }
+        // Publish the verified root before reopening children so cleanup can always reach it.
+        host.RootSession.Session = replacement;
+
+        // Transports can dispose children with the old root. Close the old shells even
+        // when the transport does not own them, then recreate every live session under the root.
+        for (var i = children.Length - 1; i >= 0; i--)
+            await DisposeAfterReboot(children[i].Session).ConfigureAwait(false);
+        foreach (var child in children)
+            child.Session = await child.Parent!.Session.OpenChildSessionAsync(child.Name!, child.ShellKind, cancellationToken)
+                .ConfigureAwait(false);
+
+        return SetChange(host, node.Output, true);
+    }
+
+    private static async Task DisposeAfterReboot(ITargetSession session)
+    {
+        try
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or SshException or ObjectDisposedException or TimeoutException
+            or System.Net.Sockets.SocketException)
+        {
+            // Ignore transient cleanup errors so they cannot mask the reboot or elevation result.
+        }
     }
 
     private async Task<OperationResult> FileOperation(HostContext host, ValueRef<ChangeResult> output, string path,
@@ -528,7 +636,7 @@ internal sealed partial class PipelineRun
 
     private async Task<ITargetSession> OpenRecoverySession(HostContext host, CancellationToken token)
     {
-        var session = await transport.OpenSessionAsync(host.ControlSession.Target, token).ConfigureAwait(false);
+        var session = await transport.OpenSessionAsync(host.Target, token).ConfigureAwait(false);
         try
         {
             if (session.Target.Elevate && !await session.CheckElevationAsync(token).ConfigureAwait(false))
@@ -603,6 +711,11 @@ internal sealed partial class PipelineRun
                 MarkService(ensure.Service.Select(host.Os), ensure.DesiredState == ServiceState.Stopped ||
                     ensure.RestartOnChange.Count > 0);
                 break;
+            case RebootNode reboot when potentiallyChanged && RebootDisposition(host, reboot) != PlanDisposition.NoChange:
+                host.Plan.Mutations++;
+                host.Plan.UnknownEffects = true;
+                host.Plan.PendingReboot = true;
+                break;
             case ExecWriteNode:
                 host.Plan.Mutations++;
                 host.Plan.UnknownEffects = true;
@@ -661,6 +774,7 @@ internal sealed partial class PipelineRun
         WriteSecretFileNode secret => secret.Output,
         ServiceEnsureNode ensure => ensure.Output,
         ServiceActionNode action => action.Output,
+        RebootNode reboot => reboot.Output,
         ArtifactInstallNode artifact => artifact.Output,
         ExecWriteNode exec => exec.Output,
         _ => null
