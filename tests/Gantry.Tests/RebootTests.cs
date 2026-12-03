@@ -2,6 +2,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Engine;
 using Gantry.Engine.Testing;
 using Gantry.Secrets;
@@ -68,31 +69,79 @@ public sealed class RebootTests
         Assert.True(Assert.Single(fixture.Host.Sessions).IsDisposed);
     }
 
-    [Fact]
-    public async Task PlanDefersReadExecAfterPlannedRebootWithoutExecutingIt()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanAndApplyPreflightSkipReadIoOnlyAfterPotentialReboot(bool rebootChanges)
     {
         var fixture = new Fixture();
-        var calls = new List<string>();
-        fixture.Host.CommandHandler = (_, command, _) =>
+        var bootIdentity = fixture.Host.BootIdentity;
+        var reads = new List<(InMemoryTargetSession Session, string Read)>();
+        fixture.Host.FileRead = (session, path) => reads.Add((session, path));
+        fixture.Host.CommandHandler = (session, command, _) =>
         {
-            calls.Add(command.Script);
+            if (command.Environment?.GetValueOrDefault("GANTRY_ENGINE_OPERATION") == "service-read")
+            {
+                reads.Add((session, command.Environment["GANTRY_ENGINE_SERVICE"]));
+                return ValueTask.FromResult<CommandResult?>(null);
+            }
+            reads.Add((session, command.Script));
             return ValueTask.FromResult<CommandResult?>(new CommandResult(0, "", ""));
         };
+
         var request = fixture.Request(graph =>
         {
-            graph.ReadExec(new ShellCommand("before"), name: "Before reboot");
-            graph.Reboot(name: "Reboot target");
-            graph.ReadExec(new ShellCommand("after"), name: "After reboot");
+            void Read(StepBuilder steps, string label)
+            {
+                steps.ReadFile(steps.Platform.Linux($"/{label}"), name: $"File {label}");
+                steps.ReadService(steps.Platform.Linux(new SystemdServiceSpec($"service-{label}")), name: $"Service {label}");
+                steps.ReadExec(new ShellCommand($"exec-{label}"), name: $"Exec {label}");
+            }
+
+            Read(graph, "before");
+            graph.Scope(new AllTargets(), scope =>
+                scope.When(true, then => then.Reboot(ifChanged: rebootChanges ? null : [], name: "Reboot target")));
+            Read(graph, "after");
         });
 
+        string[] before = ["/before", "service-before", "exec-before"];
+        string[] all = [.. before, "/after", "service-after", "exec-after"];
+        var expectedPreflight = rebootChanges ? before : all;
         var plan = await fixture.Engine.PlanAsync(request);
 
         Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
-        Assert.Equal(PlanDisposition.NoChange, PlanStep(plan, "Before reboot").Disposition);
-        Assert.Equal(PlanDisposition.Change, PlanStep(plan, "Reboot target").Disposition);
-        Assert.Equal(PlanDisposition.Deferred, PlanStep(plan, "After reboot").Disposition);
-        Assert.Equal(new[] { "before" }, calls);
+        Assert.Equal(rebootChanges ? PlanDisposition.Change : PlanDisposition.NoChange, PlanStep(plan, "Reboot target").Disposition);
+        foreach (var read in new[] { "File", "Service", "Exec" })
+        {
+            Assert.Equal(PlanDisposition.NoChange, PlanStep(plan, $"{read} before").Disposition);
+            Assert.Equal(rebootChanges ? PlanDisposition.Deferred : PlanDisposition.NoChange,
+                PlanStep(plan, $"{read} after").Disposition);
+        }
+        Assert.Equal(expectedPreflight, reads.Select(read => read.Read));
         Assert.Null(fixture.Host.LastRebootTimeout);
+
+        reads.Clear();
+        var apply = await fixture.Engine.ApplyAsync(request);
+
+        Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
+        var preflight = fixture.Host.Sessions[1];
+        var original = fixture.Host.Sessions[2];
+        var current = fixture.Host.Sessions[^1];
+        Assert.Equal(expectedPreflight, reads.Where(read => read.Session == preflight).Select(read => read.Read));
+        Assert.Equal(all, reads.Where(read => read.Session != preflight).Select(read => read.Read));
+        Assert.Equal(rebootChanges ? before : all, reads.Where(read => read.Session == original).Select(read => read.Read));
+        if (rebootChanges)
+        {
+            Assert.NotEqual(bootIdentity, current.BootIdentity);
+            Assert.Equal(all.Skip(before.Length), reads.Where(read => read.Session == current).Select(read => read.Read));
+        }
+        else
+        {
+            Assert.Equal(bootIdentity, current.BootIdentity);
+            Assert.Same(original, current);
+            Assert.Null(fixture.Host.LastRebootTimeout);
+        }
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
     }
 
     [Theory]
@@ -203,8 +252,10 @@ public sealed class RebootTests
             });
     }
 
-    [Fact]
-    public async Task ApplyConditionalRebootUsesChangedOutputAndReopensNestedSessions()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ApplyNamedSessionsBeforeAndAfterRebootUseTheirOwnShells(bool forkedReboot)
     {
         var fixture = new Fixture();
         var bootIdentity = fixture.Host.BootIdentity;
@@ -212,39 +263,52 @@ public sealed class RebootTests
         fixture.Host.CommandHandler = (session, command, _) =>
         {
             calls.Add((command.Script, session.Name));
-            if (command.Script == "remember")
+            Assert.Equal(session.Name == "before" ? bootIdentity : fixture.Host.BootIdentity, session.BootIdentity);
+            Assert.False(session.IsDisposed);
+            switch (command.Script)
             {
-                Assert.Equal(bootIdentity, session.BootIdentity);
-                session.State["remembered"] = true;
+                case "init":
+                    Assert.Empty(session.State);
+                    session.State["initialized"] = true;
+                    break;
+                case "body":
+                case "rescue":
+                    Assert.Equal(true, session.State["initialized"]);
+                    break;
+                case "fail":
+                    return ValueTask.FromResult<CommandResult?>(new CommandResult(1, "", ""));
+                case "root":
+                    Assert.Null(session.Name);
+                    Assert.Empty(session.State);
+                    Assert.NotEqual(bootIdentity, session.BootIdentity);
+                    break;
             }
-            else
-            {
-                Assert.NotEqual(bootIdentity, session.BootIdentity);
-                Assert.Empty(session.State);
-                Assert.False(session.IsDisposed);
-            }
-
             return ValueTask.FromResult<CommandResult?>(new CommandResult(0, "", ""));
         };
 
         var timeout = TimeSpan.FromSeconds(42);
         var request = fixture.Request(graph =>
         {
-            graph.ExecWrite(new ShellCommand("remember"));
-            graph.Session("outer", _ => { }, outer =>
-            {
-                outer.Exec("remember");
-                outer.Session("inner", _ => { }, inner =>
+            void NamedSession(string name) =>
+                graph.Session(name, init => init.Exec("init"), body =>
                 {
-                    inner.Exec("remember");
-                    var write = inner.WriteFile(inner.Platform.Linux("/config"), "new"u8.ToArray());
-                    var reboot = inner.Reboot(ifChanged: [write], timeout: timeout, name: "Reboot target");
-                    inner.Assert(inner.Compute(reboot, change => change.Changed));
-                    inner.Exec("after inner");
-                });
-                outer.Exec("after outer");
-            });
-            graph.ExecWrite(new ShellCommand("after root"));
+                    body.Exec("body");
+                    body.Exec("fail");
+                }, onFailure: StepBuilder.Rescue(rescue => rescue.ExecWrite(new ShellCommand("rescue")), RescueReport.Recovered));
+
+            NamedSession("before");
+            var write = graph.WriteFile(graph.Platform.Linux("/config"), "new"u8.ToArray());
+            void Reboot(StepBuilder steps)
+            {
+                var reboot = steps.Reboot(ifChanged: [write], timeout: timeout, name: "Reboot target");
+                steps.Assert(steps.Compute(reboot, change => change.Changed));
+            }
+            if (forkedReboot)
+                graph.Scope(new AllTargets(), scope => scope.When(true, then => Reboot(then)));
+            else
+                Reboot(graph);
+            NamedSession("after");
+            graph.ExecWrite(new ShellCommand("root"));
         });
 
         var apply = await fixture.Engine.ApplyAsync(request);
@@ -252,78 +316,65 @@ public sealed class RebootTests
         Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
         Assert.Equal(StepOutcome.Changed, ApplyStep(apply, "Reboot target").Outcome);
         Assert.Equal(timeout, fixture.Host.LastRebootTimeout);
+        Assert.NotEqual(bootIdentity, fixture.Host.BootIdentity);
         Assert.Equal(new (string, string?)[]
         {
-            ("remember", null), ("remember", "outer"), ("remember", "inner"),
-            ("after inner", "inner"), ("after outer", "outer"), ("after root", null)
+            ("init", "before"), ("body", "before"), ("fail", "before"), ("rescue", "before"),
+            ("init", "after"), ("body", "after"), ("fail", "after"), ("rescue", "after"),
+            ("root", null)
         }, calls);
-        Assert.Equal(9, fixture.Host.Sessions.Count); // Three preflight sessions, three old, three replacements.
-        Assert.All(fixture.Host.Sessions, session =>
-        {
-            Assert.True(session.IsDisposed);
-            Assert.Empty(session.State);
-        });
+        Assert.Equal(2, fixture.Host.Sessions.Count(session => session.Name == "before"));
+        Assert.Equal(2, fixture.Host.Sessions.Count(session => session.Name == "after"));
+        Assert.All(fixture.Host.Sessions.Where(session => session.Name == "before"),
+            session => Assert.Equal(bootIdentity, session.BootIdentity));
+        Assert.Single(fixture.Host.Sessions, session => session.Name == "after" && session.BootIdentity == fixture.Host.BootIdentity);
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ApplyRebootThroughRootReentryReopensEnclosingSessions(bool inSiblingSession)
+    [Fact]
+    public async Task CheckRejectsRebootAnywhereInsideNamedSessionWithoutOpeningSessions()
     {
         var fixture = new Fixture();
-        var host = fixture.Host;
         var outside = fixture.Transport.AddHost(new TargetHost("outside", "outside", TargetOs.Linux));
-        var bootIdentity = host.BootIdentity;
-        var calls = new List<(string Script, string? Session)>();
-        host.CommandHandler = (session, command, _) =>
-        {
-            calls.Add((command.Script, session.Name));
-            Assert.NotEqual(bootIdentity, session.BootIdentity);
-            Assert.False(session.IsDisposed);
-            return ValueTask.FromResult<CommandResult?>(new CommandResult(0, "", ""));
-        };
-        void RebootAndExec(StepBuilder scope)
-        {
-            scope.Reboot(name: "Reboot target");
-            scope.ExecWrite(new ShellCommand("after reentry"));
-        }
-
-        var pipeline = PipelineBuilder.Build("reentry", graph =>
-            graph.Scope(new HostSelector(host.Target.Id), scope =>
-            {
-                scope.Session("outer", _ => { }, outer =>
+        var pipeline = PipelineBuilder.Build("lexical", graph =>
+            graph.Scope(new HostSelector(fixture.Host.Target.Id), scope =>
+                scope.Session("session", init => init.Reboot(name: "init-reboot"), body =>
                 {
-                    outer.Session("closed", _ => { }, _ => { });
-                    outer.Session("inner", _ => { }, inner =>
-                    {
-                        inner.Scope(new HostSelector(outside.Target.Id), disjoint =>
-                            disjoint.Scope(new HostSelector(host.Target.Id), reentry =>
-                            {
-                                if (inSiblingSession)
-                                    reentry.Session("sibling", _ => { }, RebootAndExec);
-                                else
-                                    RebootAndExec(reentry);
-                            }));
-                        inner.Exec("after inner");
-                    });
-                    outer.Exec("after outer");
-                });
-                scope.ExecWrite(new ShellCommand("after root"));
-            }));
-        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [host.Target, outside.Target] });
+                    body.Reboot(ifChanged: [], name: "body-reboot");
+                    body.When(true, then => then.Reboot(name: "then-reboot"),
+                        otherwise => otherwise.Reboot(name: "otherwise-reboot"), name: "branch");
+                    body.Scope(new HostSelector(outside.Target.Id), disjoint =>
+                        disjoint.Scope(new HostSelector(fixture.Host.Target.Id), reentry =>
+                            reentry.Reboot(name: "reentry-reboot"), name: "reentry"),
+                        name: "disjoint", onFailure: StepBuilder.Rescue(rescue => rescue.Reboot(name: "scope-rescue-reboot")));
+                    body.Session("inner", _ => { }, inner => inner.Reboot(name: "inner-reboot"));
+                }, onFailure: StepBuilder.Rescue(rescue => rescue.Reboot(name: "session-rescue-reboot"))),
+                name: "outer"));
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [fixture.Host.Target, outside.Target] });
+        string[] expectedPaths =
+        [
+            "session / Init / init-reboot",
+            "session / body-reboot",
+            "session / branch / Then / then-reboot",
+            "session / branch / Otherwise / otherwise-reboot",
+            "session / disjoint / reentry / reentry-reboot",
+            "session / disjoint / Rescue / scope-rescue-reboot",
+            "session / inner / inner-reboot",
+            "session / Rescue / session-rescue-reboot"
+        ];
 
-        var apply = await fixture.Engine.ApplyAsync(request);
+        var check = await fixture.Engine.CheckAsync(request);
 
-        Assert.True(apply.Succeeded, Describe(apply.Diagnostics));
-        Assert.Equal(StepOutcome.Changed, ApplyStep(apply, "Reboot target").Outcome);
-        Assert.Equal(new (string, string?)[]
-        {
-            ("after reentry", inSiblingSession ? "sibling" : null),
-            ("after inner", "inner"), ("after outer", "outer"), ("after root", null)
-        }, calls);
-        Assert.Equal(inSiblingSession ? 4 : 3, host.Sessions.Count(session => session.BootIdentity == host.BootIdentity));
-        Assert.DoesNotContain(host.Sessions, session => session.Name == "closed" && session.BootIdentity == host.BootIdentity);
-        Assert.All(host.Sessions.Concat(outside.Sessions), session => Assert.True(session.IsDisposed));
+        Assert.False(check.Succeeded);
+        Assert.Equal(expectedPaths.Length, check.Diagnostics.Count);
+        foreach (var path in expectedPaths)
+            Assert.Single(check.Diagnostics, diagnostic => diagnostic.Code == "REBOOT_IN_SESSION" &&
+                diagnostic.Message.Contains(path, StringComparison.Ordinal) &&
+                diagnostic.Message.Contains("outside the session", StringComparison.Ordinal));
+        Assert.False((await fixture.Engine.PlanAsync(request)).Succeeded);
+        Assert.False((await fixture.Engine.ApplyAsync(request)).Succeeded);
+        Assert.Empty(fixture.Host.Sessions);
+        Assert.Empty(outside.Sessions);
     }
 
     [Theory]
@@ -415,6 +466,29 @@ public sealed class RebootTests
         Assert.False(check.Succeeded);
         Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "VALUE_UNDEFINED");
         Assert.Empty(fixture.Host.Sessions);
+    }
+
+    [Fact]
+    public async Task RebootRequiresRootWithNoOpenChildSessions()
+    {
+        var fixture = new Fixture();
+        var bootIdentity = fixture.Host.BootIdentity;
+        await using var root = await fixture.Transport.OpenSessionAsync(fixture.Host.Target);
+        await using var child = await root.OpenChildSessionAsync("child");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => child.RebootAsync(TimeSpan.FromMinutes(5)).AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => root.RebootAsync(TimeSpan.FromMinutes(5)).AsTask());
+
+        Assert.Null(fixture.Host.LastRebootTimeout);
+        Assert.Equal(bootIdentity, fixture.Host.BootIdentity);
+        Assert.False(Assert.IsType<InMemoryTargetSession>(root).IsDisposed);
+        Assert.False(Assert.IsType<InMemoryTargetSession>(child).IsDisposed);
+
+        await child.DisposeAsync();
+        await using var replacement = await root.RebootAsync(TimeSpan.FromMinutes(5));
+
+        Assert.NotEqual(bootIdentity, Assert.IsType<InMemoryTargetSession>(replacement).BootIdentity);
+        Assert.True(Assert.IsType<InMemoryTargetSession>(root).IsDisposed);
     }
 
     [Fact]

@@ -25,16 +25,14 @@ public sealed class SshRebootTests
     {
         var rootStream = new ScriptedStream(Result(OriginalBoot),
             disconnect ? nonce => $"\u001e{nonce}:out\u001f" : Result());
-        var childStreams = new List<ScriptedStream>();
         var early = new ScriptedStream(Result(OriginalBoot.ToUpperInvariant()));
         var invalid = new ScriptedStream(Result("not a boot identity"));
-        var fresh = new ScriptedStream(Result(NewBoot), Result("ready"));
+        var fresh = new ScriptedStream(Result(NewBoot), Result(), Result("ready"));
         var replacement = Session(Linux, fresh);
         var attempts = 0;
         await using var root = Session(Linux, rootStream, reopen: _ =>
         {
             Assert.True(rootStream.IsDisposed);
-            Assert.All(childStreams, stream => Assert.True(stream.IsDisposed));
             return ++attempts switch
             {
                 1 => throw new SocketException((int)SocketError.ConnectionRefused),
@@ -43,14 +41,7 @@ public sealed class SshRebootTests
                 4 => ValueTask.FromResult<ITargetSession>(replacement),
                 _ => throw new InvalidOperationException("Unexpected reconnect.")
             };
-        }, openChild: (kind, _) =>
-        {
-            var stream = new ScriptedStream();
-            childStreams.Add(stream);
-            return ValueTask.FromResult(new PersistentShellChannel(stream, kind));
         });
-        var child = await root.OpenChildSessionAsync("child");
-        await child.OpenChildSessionAsync("nested");
 
         await using var verified = await root.RebootAsync(TimeSpan.FromSeconds(15));
 
@@ -59,7 +50,12 @@ public sealed class SshRebootTests
         Assert.Equal(4, attempts);
         Assert.True(early.IsDisposed);
         Assert.True(invalid.IsDisposed);
+        Assert.Single(early.Commands);
+        Assert.Single(invalid.Commands);
         Assert.False(fresh.IsDisposed);
+        Assert.Collection(fresh.Commands,
+            command => Assert.Contains("/proc/sys/kernel/random/boot_id", command, StringComparison.Ordinal),
+            command => Assert.Contains("id -u", command, StringComparison.Ordinal));
         Assert.Equal("ready", (await verified.ExecuteAsync(new ShellCommand("true"))).StandardOutput);
         Assert.Collection(rootStream.Commands,
             command => Assert.Contains("/proc/sys/kernel/random/boot_id", command, StringComparison.Ordinal),
@@ -74,7 +70,7 @@ public sealed class SshRebootTests
     public async Task WindowsUsesLastBootUpTimeAndForcedRestart()
     {
         var rootStream = new ScriptedStream(Result("638950000000000000"), Result());
-        var fresh = new ScriptedStream(Result("638950000600000000"));
+        var fresh = new ScriptedStream(Result("638950000600000000"), Result("True"));
         await using var root = Session(Windows, rootStream,
             reopen: _ => ValueTask.FromResult<ITargetSession>(Session(Windows, fresh)));
 
@@ -89,7 +85,51 @@ public sealed class SshRebootTests
                 Assert.Contains("LastBootUpTime", command, StringComparison.Ordinal);
             },
             command => Assert.Contains("Restart-Computer -Force -ErrorAction Stop", command, StringComparison.Ordinal));
-        Assert.Contains("LastBootUpTime", Assert.Single(fresh.Commands), StringComparison.Ordinal);
+        Assert.Collection(fresh.Commands,
+            command => Assert.Contains("LastBootUpTime", command, StringComparison.Ordinal),
+            command => Assert.Contains("WindowsBuiltInRole", command, StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingRequiredElevationDisposesCandidateWithoutRetry(bool windows)
+    {
+        var target = windows ? Windows : Linux;
+        var rootStream = new ScriptedStream(Result(windows ? "638950000000000000" : OriginalBoot), Result());
+        var candidate = new ScriptedStream(Result(windows ? "638950000600000000" : NewBoot),
+            windows ? Result("False") : Result(exit: 1));
+        var attempts = 0;
+        await using var root = Session(target, rootStream, reopen: _ =>
+        {
+            attempts++;
+            return ValueTask.FromResult<ITargetSession>(Session(target, candidate));
+        });
+
+        var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(async () =>
+            await root.RebootAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Contains("required elevation", error.Message, StringComparison.Ordinal);
+        Assert.True(rootStream.IsDisposed);
+        Assert.True(candidate.IsDisposed);
+        Assert.Equal(2, candidate.Commands.Count);
+        Assert.Equal(1, attempts);
+    }
+
+    [Fact]
+    public async Task NonElevatedTargetDoesNotRequireElevationCheck()
+    {
+        var target = Linux with { Elevate = false };
+        var rootStream = new ScriptedStream(Result(OriginalBoot), Result());
+        var fresh = new ScriptedStream(Result(NewBoot));
+        await using var root = Session(target, rootStream,
+            reopen: _ => ValueTask.FromResult<ITargetSession>(Session(target, fresh)));
+
+        await using var verified = await root.RebootAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(rootStream.IsDisposed);
+        Assert.False(fresh.IsDisposed);
+        Assert.Single(fresh.Commands);
     }
 
     [Fact]
@@ -97,7 +137,7 @@ public sealed class SshRebootTests
     {
         var stream = new ScriptedStream(Result(OriginalBoot),
             _ => throw new SshConnectionException("Connection lost", DisconnectReason.ConnectionLost));
-        var fresh = new ScriptedStream(Result(NewBoot));
+        var fresh = new ScriptedStream(Result(NewBoot), Result());
         await using var root = Session(Linux, stream,
             reopen: _ => ValueTask.FromResult<ITargetSession>(Session(Linux, fresh)));
 
@@ -106,7 +146,7 @@ public sealed class SshRebootTests
         Assert.True(stream.IsDisposed);
         Assert.False(fresh.IsDisposed);
         Assert.Equal(2, stream.Commands.Count);
-        Assert.Single(fresh.Commands);
+        Assert.Equal(2, fresh.Commands.Count);
     }
 
     [Fact]
@@ -227,7 +267,7 @@ public sealed class SshRebootTests
         var stream = new ScriptedStream(Result(OriginalBoot), _ => throw (sshTimeout
             ? new SshOperationTimeoutException("No reply")
             : new OperationCanceledException("Command timeout")));
-        var fresh = new ScriptedStream(Result(NewBoot));
+        var fresh = new ScriptedStream(Result(NewBoot), Result());
         var attempts = 0;
         await using var root = Session(Linux, stream, reopen: _ =>
         {
@@ -240,7 +280,7 @@ public sealed class SshRebootTests
         Assert.Equal(1, attempts);
         Assert.Equal(2, stream.Commands.Count);
         Assert.True(stream.IsDisposed);
-        Assert.Single(fresh.Commands);
+        Assert.Equal(2, fresh.Commands.Count);
     }
 
     [Theory]
@@ -387,6 +427,44 @@ public sealed class SshRebootTests
         Assert.True(candidate.IsDisposed);
     }
 
+    [Fact]
+    public async Task NoncooperativeElevationCheckTimesOutAndDisposesCandidateWithoutRetry()
+    {
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var rootStream = new ScriptedStream(Result(OriginalBoot), Result());
+        var candidate = new ScriptedStream(Result(NewBoot), nonce =>
+        {
+            entered.SetResult();
+            release.Wait();
+            return Result()(nonce);
+        });
+        var attempts = 0;
+        await using var root = Session(Linux, rootStream, reopen: _ =>
+        {
+            Interlocked.Increment(ref attempts);
+            return ValueTask.FromResult<ITargetSession>(Session(Linux, candidate));
+        });
+        var reboot = root.RebootAsync(TimeSpan.FromSeconds(2)).AsTask();
+
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var error = await Assert.ThrowsAsync<TimeoutException>(() => reboot).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("required elevation", error.Message, StringComparison.Ordinal);
+            Assert.Equal(1, attempts);
+            Assert.Equal(2, candidate.Commands.Count);
+        }
+        finally
+        {
+            release.Set();
+        }
+
+        await candidate.DisposalCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(candidate.IsDisposed);
+        Assert.Equal(1, attempts);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -445,7 +523,7 @@ public sealed class SshRebootTests
         };
         var rootStream = new ScriptedStream(Result(OriginalBoot), Result()) { OnDispose = () => throw CleanupFailure() };
         var oldBoot = new ScriptedStream(Result(OriginalBoot)) { OnDispose = () => throw CleanupFailure() };
-        var fresh = new ScriptedStream(Result(NewBoot));
+        var fresh = new ScriptedStream(Result(NewBoot), Result());
         var attempts = 0;
         await using var root = Session(Linux, rootStream, reopen: _ => ValueTask.FromResult<ITargetSession>(
             Session(Linux, ++attempts == 1 ? oldBoot : fresh)));
@@ -519,6 +597,40 @@ public sealed class SshRebootTests
         Assert.Empty(childStream.Commands);
         Assert.False(rootStream.IsDisposed);
         Assert.False(childStream.IsDisposed);
+    }
+
+    [Fact]
+    public async Task RootWithActiveChildCannotRebootButDisposedChildIsAllowed()
+    {
+        var rootStream = new ScriptedStream(Result(OriginalBoot), Result());
+        var childStream = new ScriptedStream();
+        var fresh = new ScriptedStream(Result(NewBoot), Result());
+        var attempts = 0;
+        await using var root = Session(Linux, rootStream, reopen: _ =>
+        {
+            attempts++;
+            return ValueTask.FromResult<ITargetSession>(Session(Linux, fresh));
+        }, openChild: (kind, _) => ValueTask.FromResult(new PersistentShellChannel(childStream, kind)));
+        await using var child = await root.OpenChildSessionAsync("child");
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await root.RebootAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Contains("active child sessions", error.Message, StringComparison.Ordinal);
+        Assert.Empty(rootStream.Commands);
+        Assert.Empty(childStream.Commands);
+        Assert.False(rootStream.IsDisposed);
+        Assert.False(childStream.IsDisposed);
+        Assert.Equal(0, attempts);
+
+        await child.DisposeAsync();
+        await using var verified = await root.RebootAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(1, attempts);
+        Assert.True(rootStream.IsDisposed);
+        Assert.True(childStream.IsDisposed);
+        Assert.Equal(1, childStream.DisposeCount);
+        Assert.False(fresh.IsDisposed);
     }
 
     private static SshTargetSession Session(TargetHost target, ScriptedStream stream,

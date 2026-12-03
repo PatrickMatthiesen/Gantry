@@ -27,10 +27,23 @@ public sealed partial class SshTargetSession
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         var token = deadline.Token;
-        var phase = "reading the initial boot identity";
+        var phase = "checking for active child sessions";
         Exception? lastReconnectError = null;
         try
         {
+            await _lifetime.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                ThrowIfDisposed();
+                if (_children.Values.Any(child => Volatile.Read(ref child._disposed) == 0))
+                    throw new InvalidOperationException("Reboot requires a root SSH session without active child sessions.");
+            }
+            finally
+            {
+                _lifetime.Release();
+            }
+
+            phase = "reading the initial boot identity";
             string before;
             using (var probeDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -101,7 +114,7 @@ public sealed partial class SshTargetSession
             if (dispatchResult is { ExitCode: not 0 })
                 throw new InvalidOperationException($"The reboot command failed with exit code {dispatchResult.ExitCode}: {dispatchResult.StandardError.Trim()}");
 
-            phase = "reconnecting and verifying a new boot identity";
+            phase = "reconnecting and verifying a new boot identity and required elevation";
             var delay = InitialReconnectDelay;
             while (true)
             {
@@ -182,7 +195,7 @@ public sealed partial class SshTargetSession
     private async Task<ITargetSession> ReconnectBeforeDeadlineAsync(string before, CancellationToken deadline)
     {
         // Run the entire attempt off the caller thread, including channel creation,
-        // the boot probe, and disposal. A canceled wait abandons the attempt, never
+        // the boot probe, elevation check, and disposal. A canceled wait abandons the attempt, never
         // starts another, and transfers ownership of any late result to cleanup.
         var attempt = RunRebootWorker(token => ReconnectOnceAsync(before, token), deadline);
         try
@@ -232,6 +245,14 @@ public sealed partial class SshTargetSession
             token.ThrowIfCancellationRequested();
             if (before == after)
                 throw new BootIdentityException("The target still reports its original boot identity.");
+
+            if (Target.Elevate)
+            {
+                var elevated = await candidate.CheckElevationAsync(token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (!elevated)
+                    throw new UnauthorizedAccessException($"Could not verify required elevation on SSH target '{Target.Id}' after reboot.");
+            }
 
             var verified = candidate;
             candidate = null;

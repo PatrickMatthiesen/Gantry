@@ -218,8 +218,7 @@ internal sealed partial class PipelineRun(
             {
                 var shell = await parent.Session.OpenChildSessionAsync(session.Name, session.Shell, cancellationToken)
                     .ConfigureAwait(false);
-                var child = new SessionHolder(shell, parent.ActiveSession, session.Name, session.Shell);
-                parent.ActiveSession.Children.Add(child);
+                var child = new SessionHolder(shell);
                 opened[parent.Id] = parent.Fork(child);
             }, "SESSION_OPEN", "Could not open the child session.").ConfigureAwait(false);
             var children = parents.Where(parent => opened.ContainsKey(parent.Id))
@@ -426,10 +425,6 @@ internal sealed partial class PipelineRun(
             {
                 return new Failure(host.Id, path, "SESSION_CLOSE", "Could not close the target session.");
             }
-            finally
-            {
-                host.ActiveSession.Parent?.Children.Remove(host.ActiveSession);
-            }
         })).ConfigureAwait(false);
         foreach (var failure in failures)
         {
@@ -538,25 +533,10 @@ internal sealed partial class PipelineRun(
         public int Mutations { get; set; }
     }
 
-    private sealed class SessionHolder(
-        ITargetSession session, SessionHolder? parent = null, string? name = null, ShellKind? shell = null)
+    private sealed class SessionHolder(ITargetSession session)
     {
         public ITargetSession Session { get; set; } = session;
-        public SessionHolder? Parent { get; } = parent;
-        public List<SessionHolder> Children { get; } = [];
-        public string? Name { get; } = name;
-        public ShellKind? ShellKind { get; } = shell;
         public ShellState State { get; } = new();
-
-        public IEnumerable<SessionHolder> Descendants()
-        {
-            foreach (var child in Children)
-            {
-                yield return child;
-                foreach (var descendant in child.Descendants())
-                    yield return descendant;
-            }
-        }
     }
 
     private sealed class HostContext(

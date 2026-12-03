@@ -58,6 +58,8 @@ internal sealed partial class PipelineRun
                 host.Set(compute.Output, compute.Evaluate(host));
                 return OperationResult.NoChange;
             case ReadFileNode read:
+                if (Planning && host.Plan.PendingReboot)
+                    throw new DeferredValueException();
                 var path = read.Path.Resolve(host.Os, host);
                 var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Files.Contains(path) || host.Plan.StoppedService || host.Plan.UnknownEffects))
@@ -65,6 +67,8 @@ internal sealed partial class PipelineRun
                 host.Set(read.Output, content);
                 return OperationResult.NoChange;
             case ReadServiceNode read:
+                if (Planning && host.Plan.PendingReboot)
+                    throw new DeferredValueException();
                 var service = read.Service.Select(host.Os);
                 var state = await ReadService(host, service).ConfigureAwait(false);
                 if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
@@ -215,8 +219,6 @@ internal sealed partial class PipelineRun
         if (node.IfChanged is not null && !node.IfChanged.Any(trigger => host.Read(trigger).Changed))
             return SetChange(host, node.Output, false);
 
-        var children = host.RootSession.Descendants().ToArray();
-
         ITargetSession replacement;
         try
         {
@@ -227,46 +229,17 @@ internal sealed partial class PipelineRun
         {
             throw new StepException("REBOOT_TIMEOUT", "The reboot did not complete and verify a new boot identity before the deadline.");
         }
+        catch (UnauthorizedAccessException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation after reboot.");
+        }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             throw new StepException("REBOOT_FAILED", "Could not reboot the target and verify a new boot identity.");
         }
 
-        try
-        {
-            if (host.Target.Elevate && !await replacement.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
-                throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation after reboot.");
-        }
-        catch
-        {
-            await DisposeAfterReboot(replacement).ConfigureAwait(false);
-            throw;
-        }
-        // Publish the verified root before reopening children so cleanup can always reach it.
         host.RootSession.Session = replacement;
-
-        // Transports can dispose children with the old root. Close the old shells even
-        // when the transport does not own them, then recreate every live session under the root.
-        for (var i = children.Length - 1; i >= 0; i--)
-            await DisposeAfterReboot(children[i].Session).ConfigureAwait(false);
-        foreach (var child in children)
-            child.Session = await child.Parent!.Session.OpenChildSessionAsync(child.Name!, child.ShellKind, cancellationToken)
-                .ConfigureAwait(false);
-
         return SetChange(host, node.Output, true);
-    }
-
-    private static async Task DisposeAfterReboot(ITargetSession session)
-    {
-        try
-        {
-            await session.DisposeAsync().ConfigureAwait(false);
-        }
-        catch (Exception error) when (error is IOException or SshException or ObjectDisposedException or TimeoutException
-            or System.Net.Sockets.SocketException)
-        {
-            // Ignore transient cleanup errors so they cannot mask the reboot or elevation result.
-        }
     }
 
     private async Task<OperationResult> FileOperation(HostContext host, ValueRef<ChangeResult> output, string path,

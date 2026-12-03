@@ -78,6 +78,8 @@ public sealed class InMemoryTarget
     /// <summary>Runs when a service goes from running to stopped, before the action returns.</summary>
     public Func<InMemoryTarget, string, CancellationToken, ValueTask>? ServiceStopped { get; set; }
 
+    /// <summary>Runs when a regular file read reaches the simulated target.</summary>
+    public Action<InMemoryTargetSession, string>? FileRead { get; set; }
     public Func<string, CancellationToken, ValueTask<ZeroingBuffer?>>? SecretFileReader { get; set; }
     public Func<string, CancellationToken, ValueTask>? AfterFileStaging { get; set; }
     public Func<string, CancellationToken, ValueTask>? BeforeFilePublication { get; set; }
@@ -122,6 +124,7 @@ public sealed class InMemoryTargetSession : ITargetSession
     public ValueTask<ReadOnlyMemory<byte>?> ReadFileAsync(string path, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
+        Host.FileRead?.Invoke(this, path);
         ReadOnlyMemory<byte>? result = Host.Files.TryGetValue(path, out var bytes)
             ? new ReadOnlyMemory<byte>(bytes.ToArray()) : (ReadOnlyMemory<byte>?)null;
         return ValueTask.FromResult(result);
@@ -426,8 +429,8 @@ public sealed class InMemoryTargetSession : ITargetSession
         Check(cancellationToken);
         if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
             throw new ArgumentOutOfRangeException(nameof(timeout));
-        if (Name is not null)
-            throw new InvalidOperationException("Reboot requires the root session.");
+        if (Name is not null || Host.Sessions.Any(session => session.Name is not null && !session.IsDisposed))
+            throw new InvalidOperationException("Reboot requires a root session without open child sessions.");
 
         Host.LastRebootTimeout = timeout;
         foreach (var session in Host.Sessions.Where(session => !session.IsDisposed))
@@ -445,13 +448,26 @@ public sealed class InMemoryTargetSession : ITargetSession
             Host.Elevated = false;
 
         var replacement = new InMemoryTargetSession(Host, Target, name: null, Shell);
-        if (replacement.BootIdentity == BootIdentity)
+        try
         {
-            await replacement.DisposeAsync().ConfigureAwait(false);
-            throw new TimeoutException("The target did not report a different boot identity before the reboot deadline.");
+            if (replacement.BootIdentity == BootIdentity)
+                throw new TimeoutException("The target did not report a different boot identity before the reboot deadline.");
+            if (Target.Elevate && !await replacement.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
+                throw new UnauthorizedAccessException("The target session could not verify elevation after reboot.");
+            return replacement;
         }
-
-        return replacement;
+        catch
+        {
+            try
+            {
+                await replacement.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Cleanup must not replace the reboot verification failure.
+            }
+            throw;
+        }
     }
 
     public ValueTask DisposeAsync()

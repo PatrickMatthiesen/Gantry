@@ -55,8 +55,10 @@ public interface ITargetSession : IAsyncDisposable
         ShellKind? shell = null,
         CancellationToken cancellationToken = default);
 
-    /// <summary>Reboots the target, disposes this root session, and returns a verified fresh root session.</summary>
-    /// <remarks>The old session may be disposed if reboot fails.</remarks>
+    /// <summary>Reboots the target, disposes this root session, and returns a fresh root session with a changed boot identity.</summary>
+    /// <remarks>Requires a root session with no open child sessions. The timeout includes reconnect and required elevation verification.
+    /// The old session may be disposed if reboot fails. A replacement without required elevation must be disposed before throwing
+    /// <see cref="UnauthorizedAccessException"/>.</remarks>
     ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default) =>
         ValueTask.FromException<ITargetSession>(new NotSupportedException("The target session does not support reboot."));
 

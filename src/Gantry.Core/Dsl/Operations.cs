@@ -109,6 +109,7 @@ public abstract partial class StepBuilder
             output => new ServiceActionNode(output.Name, service, action, output));
 
     /// <summary>Reboots the target if any supplied trigger changed, or unconditionally when no trigger list is supplied.</summary>
+    /// <remarks>Use outside named sessions. Reboot invalidates the root shell state.</remarks>
     public ValueRef<ChangeResult> Reboot(
         IEnumerable<ValueRef<ChangeResult>>? ifChanged = null,
         TimeSpan? timeout = null,
