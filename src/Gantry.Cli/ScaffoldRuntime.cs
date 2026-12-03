@@ -141,10 +141,12 @@ internal sealed partial class ScaffoldRuntime
         if (manifest is not null)
         {
             var resolution = ResolveManifestHost(manifest, directory);
-            if (resolution.NonFileHost is { } nonFileHost)
+            if (resolution.NonFileHostPath is { } nonFileHostPath)
             {
+                var commandPath = Path.GetRelativePath(current, nonFileHostPath);
+                var quoted = commandPath.Any(char.IsWhiteSpace) ? $"\"{commandPath}\"" : commandPath;
                 throw new InvalidOperationException(
-                    $"Host '{nonFileHost}' is not a file-based .cs host. Use 'dotnet add {nonFileHost} package {package}' instead.");
+                    $"Host '{resolution.Display}' is not a file-based .cs host. Use 'dotnet add {quoted} package {package}' instead.");
             }
 
             path = resolution.HostPath!;
@@ -374,8 +376,8 @@ internal sealed partial class ScaffoldRuntime
         if (host is not null)
         {
             return HasExtension(host.FullPath, ".cs")
-                ? new HostResolution(host.FullPath, host.Declared, IsExplicit: true, NonFileHost: null)
-                : new HostResolution(null, host.Declared, IsExplicit: true, NonFileHost: host.Declared);
+                ? new HostResolution(host.FullPath, host.Declared, IsExplicit: true, NonFileHostPath: null)
+                : new HostResolution(null, host.Declared, IsExplicit: true, NonFileHostPath: host.FullPath);
         }
 
         var csprojEntries = entries.Where(project => HasExtension(project.FullPath, ".csproj")).ToArray();
@@ -383,17 +385,17 @@ internal sealed partial class ScaffoldRuntime
         {
             var launchable = csprojEntries.FirstOrDefault(project =>
                 File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath));
-            var declared = (launchable ?? csprojEntries[0]).Declared;
-            return new HostResolution(null, declared, IsExplicit: false, NonFileHost: declared);
+            var entry = launchable ?? csprojEntries[0];
+            return new HostResolution(null, entry.Declared, IsExplicit: false, NonFileHostPath: entry.FullPath);
         }
 
         var defaultHost = Path.Combine(directory, HostFileName);
-        return new HostResolution(defaultHost, HostFileName, IsExplicit: false, NonFileHost: null);
+        return new HostResolution(defaultHost, HostFileName, IsExplicit: false, NonFileHostPath: null);
     }
 
     private static bool HasExtension(string path, string extension) =>
         Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
 
-    private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHost);
+    private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHostPath);
     private sealed record FileEdit(string Path, string Content, bool Overwrite);
 }

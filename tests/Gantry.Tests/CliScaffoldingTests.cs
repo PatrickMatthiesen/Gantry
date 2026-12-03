@@ -203,14 +203,15 @@ public sealed class CliScaffoldingTests
         Assert.Equal(0, handler.Calls);
     }
 
-    [Fact]
-    public async Task NewProjectFailsWhenPipelineNameIsAlreadyBoundToAnotherProject()
+    [Theory]
+    [InlineData(""".AddPipeline("billing", ExampleProject.Build, project: "example")""")]
+    [InlineData(""".AddPipeline("billing", Legacy.BillingProject.Build, project: "billing")""")]
+    public async Task NewProjectFailsWhenPipelineNameIsAlreadyBoundToDifferentRegistration(string existingRegistration)
     {
         using var solution = new ScaffoldedSolution();
         using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
         var hostBefore = File.ReadAllText(solution.Host)
-            .Replace(""".AddPipeline("example", ExampleProject.Build, project: "example")""",
-                """.AddPipeline("billing", ExampleProject.Build, project: "example")""");
+            .Replace(""".AddPipeline("example", ExampleProject.Build, project: "example")""", existingRegistration);
         File.WriteAllText(solution.Host, hostBefore);
         var manifestBefore = File.ReadAllText(solution.Manifest);
 
@@ -222,6 +223,22 @@ public sealed class CliScaffoldingTests
         Assert.False(Directory.Exists(solution.PathFor("projects/billing")));
         Assert.Equal(hostBefore, File.ReadAllText(solution.Host));
         Assert.Equal(manifestBefore, File.ReadAllText(solution.Manifest));
+    }
+
+    [Fact]
+    public async Task NewProjectMatchesPipelineNameCaseSensitively()
+    {
+        using var solution = new ScaffoldedSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
+        var hostBefore = File.ReadAllText(solution.Host)
+            .Replace(""".AddPipeline("example", ExampleProject.Build, project: "example")""",
+                """.AddPipeline("BILLING", BillingProject.Build, project: "billing")""");
+        File.WriteAllText(solution.Host, hostBefore);
+
+        using var created = await RunJsonAsync(solution.Root, "new", "project", "billing");
+        var hostAfter = File.ReadAllText(solution.Host);
+        Assert.Contains(""".AddPipeline("BILLING", BillingProject.Build, project: "billing")""", hostAfter);
+        Assert.Contains(""".AddPipeline("billing", BillingProject.Build, project: "billing")""", hostAfter);
     }
 
     [Fact]
@@ -255,12 +272,19 @@ public sealed class CliScaffoldingTests
         File.WriteAllText(solution.Host, "// leftover gantry.cs\nreturn 0;\n");
         File.WriteAllText(solution.Manifest, "name: test\nhost: src/Ops.csproj\n");
 
+        var expectedFromRoot = Path.Combine("src", "Ops.csproj");
         var result = await RunFromAsync(solution.Root, ["add", "Demo.Package", "--version", "2.0.0", "--json"]);
         Assert.Equal(1, result.ExitCode);
         using var json = JsonDocument.Parse(result.Output);
         Assert.False(json.RootElement.GetProperty("success").GetBoolean());
-        Assert.Contains("dotnet add src/Ops.csproj package Demo.Package", json.RootElement.GetProperty("error").GetString()!);
+        Assert.Contains($"dotnet add {expectedFromRoot} package Demo.Package", json.RootElement.GetProperty("error").GetString()!);
         Assert.Equal("// leftover gantry.cs\nreturn 0;\n", File.ReadAllText(solution.Host));
+
+        var expectedFromParent = Path.Combine("starter solution", "src", "Ops.csproj");
+        var fromParent = await RunFromAsync(solution.Parent, ["add", "Demo.Package", "--version", "2.0.0", "--solution", solution.Manifest, "--json"]);
+        Assert.Equal(1, fromParent.ExitCode);
+        using var parentJson = JsonDocument.Parse(fromParent.Output);
+        Assert.Contains($"dotnet add \"{expectedFromParent}\" package Demo.Package", parentJson.RootElement.GetProperty("error").GetString()!);
     }
 
     private static async Task<JsonDocument> AddAsync(ScaffoldedSolution solution, HttpClient http, string package,

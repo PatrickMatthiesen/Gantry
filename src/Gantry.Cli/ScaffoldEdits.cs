@@ -121,8 +121,7 @@ internal static partial class ScaffoldEdits
             return false;
 
         var buildText = buildArg.Expression.WithoutTrivia().ToString();
-        return string.Equals(buildText, builder, StringComparison.Ordinal) ||
-            buildText.EndsWith("." + builder, StringComparison.Ordinal);
+        return string.Equals(buildText, builder, StringComparison.Ordinal);
     }
 
     private static bool TryGetStringArgument(ArgumentListSyntax arguments, string parameterName, int position, out string value)
