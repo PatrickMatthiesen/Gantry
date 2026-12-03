@@ -39,6 +39,33 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         Summary("Check", result.Succeeded, $"{result.Diagnostics.Count} diagnostic(s)", elapsed);
     }
 
+    internal void RenderCheckAll(IReadOnlyList<CheckAllEntry> entries, TimeSpan elapsed)
+    {
+        var table = new Table().SimpleBorder().AddColumns("Pipeline", "Environment", "Status", "Diagnostics");
+        foreach (var entry in entries)
+        {
+            var diagnostics = entry.Result.Diagnostics.Select(item =>
+            {
+                var (severity, color) = item.Severity switch
+                {
+                    DiagnosticSeverity.Error => ("error", "red"),
+                    DiagnosticSeverity.Warning => ("warning", "yellow"),
+                    _ => ("info", "grey")
+                };
+                var location = item.FilePath is null ? "" : $"{Escape(item.FilePath)}{(item.Line is { } line ? $":{line}" : "")} ";
+                var suggestion = item.Suggestion is null ? "" : $"\n[grey]{Escape(item.Suggestion)}[/]";
+                return $"{location}[{color}]{severity}[/] {Escape(item.Code)} {Escape(item.Message)}{suggestion}";
+            });
+            table.AddRow(Escape(entry.Pipeline), Escape(entry.Environment),
+                entry.Result.Succeeded ? "[green]ok[/]" : "[red]failed[/]",
+                entry.Result.Diagnostics.Count == 0 ? "[grey]none[/]" : string.Join("\n", diagnostics));
+        }
+        console.Write(table);
+
+        var passed = entries.Count(entry => entry.Result.Succeeded);
+        Summary("Check all", passed == entries.Count, $"{passed} passed, {entries.Count - passed} failed", elapsed);
+    }
+
     public void Render(PlanResult result, TimeSpan elapsed)
     {
         RenderTree("Plan", result.Steps, step => step.Path, step => step.TargetId, step =>

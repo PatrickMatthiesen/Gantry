@@ -42,6 +42,22 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
     public void Render(CheckResult result, TimeSpan elapsed, bool explain) =>
         Summary("check", result.Succeeded, result.Diagnostics, elapsed, provenance: explain ? result.Provenance : null);
 
+    internal void RenderCheckAll(IReadOnlyList<CheckAllEntry> entries, TimeSpan elapsed) => Write(new
+    {
+        SchemaVersion,
+        type = "summary",
+        phase = "check",
+        succeeded = entries.All(entry => entry.Result.Succeeded),
+        durationMs = elapsed.TotalMilliseconds,
+        results = entries.Select(entry => new
+        {
+            entry.Pipeline,
+            entry.Environment,
+            entry.Result.Succeeded,
+            entry.Result.Diagnostics
+        })
+    });
+
     public void Render(PlanResult result, TimeSpan elapsed) =>
         Summary("plan", result.Succeeded, result.Diagnostics, elapsed, result.Steps);
 
