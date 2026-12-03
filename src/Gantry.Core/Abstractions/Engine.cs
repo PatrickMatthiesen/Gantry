@@ -91,7 +91,11 @@ public enum StepOutcome
 }
 
 /// <summary>Contains sanitized display text only.</summary>
-public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, PlanDisposition Disposition, string? Summary = null);
+public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, PlanDisposition Disposition, string? Summary = null)
+{
+    /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
+    public string? Diff { get; init; }
+}
 
 /// <summary>Contains sanitized display text only.</summary>
 public sealed record AppliedStep(string TargetId, IReadOnlyList<string> Path, StepOutcome Outcome, TimeSpan Duration)
@@ -130,4 +134,7 @@ public sealed record ExecutionEvent(
     PlanDisposition? Disposition = null)
 {
     public string? Summary { get; init; }
+
+    /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
+    public string? Diff { get; init; }
 }

@@ -22,7 +22,7 @@ internal sealed partial class PipelineRun
             if (Planning)
             {
                 MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange);
-                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started));
+                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff);
             }
             else
             {
@@ -183,9 +183,14 @@ internal sealed partial class PipelineRun
                     ? "Provisional file change. A prior operation can change the file."
                     : "Provisional file comparison. A prior operation can change the file.");
 
-            return new OperationResult(changed ? PlanDisposition.Change : PlanDisposition.NoChange, !sameContent
-                ? $"File content changes from {current?.Length ?? 0} to {desired.Length} bytes."
-                : !sameAccess ? "File permissions change." : null);
+            if (!sameContent)
+            {
+                var (summary, diff) = FilePlanDiff.Describe(path, current, desired, _redactor);
+                return new OperationResult(PlanDisposition.Change, summary, diff);
+            }
+
+            return new OperationResult(changed ? PlanDisposition.Change : PlanDisposition.NoChange,
+                !sameAccess ? "File permissions change." : null);
         }
 
         if (changed)
@@ -670,7 +675,7 @@ internal sealed partial class PipelineRun
         Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary);
     }
 
-    private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null)
+    private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null)
     {
         public static OperationResult Change => new(PlanDisposition.Change);
         public static OperationResult NoChange => new(PlanDisposition.NoChange);

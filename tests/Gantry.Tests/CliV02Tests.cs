@@ -2,10 +2,14 @@ using System.Text.Json;
 using Gantry.Cli;
 using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Engine;
 using Gantry.Engine.Testing;
+using Gantry.Host;
+using Gantry.Secrets;
 using Spectre.Console;
 using Xunit;
 
@@ -285,6 +289,113 @@ public sealed class CliV02Tests
         Assert.Equal(0, result.ExitCode);
         Assert.StartsWith("env: home (inferred from 'metrics01', protected)", result.Terminal);
         Assert.DoesNotContain(Assert.IsType<EngineRequest>(factory.Request).Environment.Targets, target => target.Id == "metrics01");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanRendersRedactedFileDiffsInGitHubActions(bool json)
+    {
+        const string secret = "resolved-private-first\nresolved-private-last";
+        const string token = "ghp_exampletargettoken1234567890";
+        var directory = Directory.CreateTempSubdirectory("gantry-cli-diff-");
+        var previous = Environment.GetEnvironmentVariable("GITHUB_ACTIONS");
+        try
+        {
+            Environment.SetEnvironmentVariable("GITHUB_ACTIONS", "true");
+            var manifest = Path.Combine(directory.FullName, "gantry.solution.yaml");
+            File.WriteAllText(manifest, "name: test\nenvironments: [home.yaml]");
+            File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
+                secretProviders: [{id: fixture, kind: env}]
+                targets: [{id: node, address: node.example.com, os: linux}]
+                """);
+            var transport = new InMemoryTargetTransport();
+            var host = transport.AddHost(new TargetHost("node", "node.example.com", TargetOs.Linux));
+            host.Files["/secret"] = "old secret file contents"u8.ToArray();
+            host.Files["/config"] = System.Text.Encoding.UTF8.GetBytes($"old [config] {secret}\nold {token}\nold ##[sample] :: text\n");
+            host.Files["/same"] = "same\n"u8.ToArray();
+            var provider = new InMemorySecretProvider("fixture", new Dictionary<string, string> { ["secret"] = secret });
+            var factory = new InMemoryServiceFactory(transport, new CompositeSecretResolver([provider]));
+            using var terminal = new StringWriter();
+            using var output = new StringWriter();
+            var console = AnsiConsole.Create(new AnsiConsoleSettings
+            {
+                Ansi = AnsiSupport.No,
+                ColorSystem = ColorSystemSupport.NoColors,
+                Out = new AnsiConsoleOutput(terminal),
+                Interactive = InteractionSupport.No
+            });
+            console.Profile.Width = 120;
+            string[] args = ["plan", "diffs", "--solution", manifest, "--env", "home"];
+
+            var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
+                .AddPipeline("diffs", () => PipelineBuilder.Build("diffs", graph =>
+                {
+                    graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("fixture", "secret"),
+                        graph.Platform.Linux<FileAccessSpec>(new PosixFileAccess(null, null, UnixFileMode.UserRead)),
+                        "Secret");
+                    graph.WriteFile(graph.Platform.Linux("/config"),
+                        System.Text.Encoding.UTF8.GetBytes($"new [config] {secret}\nnew {token}\nnew ##[sample] :: text\n"), name: "Update");
+                    graph.WriteFile(graph.Platform.Linux("/same"), "same\n"u8.ToArray(), name: "Same");
+                }))
+                .RunAsync(console, output, serviceFactory: factory);
+
+            var content = json ? output.ToString() : terminal.ToString();
+            Assert.True(exit == 0, content);
+            Assert.DoesNotContain("resolved-private-first", content);
+            Assert.DoesNotContain("resolved-private-last", content);
+            Assert.DoesNotContain(token, content);
+            Assert.DoesNotContain("old secret file contents", content);
+            Assert.DoesNotContain("##[", content);
+            Assert.Contains("File content changes", content);
+            if (json)
+            {
+                Assert.Empty(terminal.ToString());
+                var lines = content.Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                var completed = new Dictionary<string, JsonElement>();
+                foreach (var line in lines)
+                {
+                    using var document = JsonDocument.Parse(line);
+                    var root = document.RootElement;
+                    if (root.GetProperty("type").GetString() == "event" &&
+                        root.GetProperty("kind").GetString() == "stepCompleted")
+                        completed.Add(root.GetProperty("path").EnumerateArray().Last().GetString()!, root.Clone());
+                }
+                using var summary = JsonDocument.Parse(lines[^1]);
+                var steps = summary.RootElement.GetProperty("steps").EnumerateArray()
+                    .ToDictionary(step => step.GetProperty("path").EnumerateArray().Last().GetString()!);
+                var diff = steps["Update"].GetProperty("diff").GetString();
+                Assert.Contains("-old [config] [REDACTED]", diff);
+                Assert.Contains("+new [config] [REDACTED]", diff);
+                Assert.Contains("-old [redacted]", diff);
+                Assert.Contains("+new [redacted]", diff);
+                Assert.Contains("-old ##[sample] :: text", diff);
+                Assert.Contains("+new ##[sample] :: text", diff);
+                Assert.Equal(diff, completed["Update"].GetProperty("diff").GetString());
+                Assert.Equal(steps["Update"].GetProperty("summary").GetString(),
+                    completed["Update"].GetProperty("summary").GetString());
+                foreach (var name in new[] { "Secret", "Same" })
+                {
+                    Assert.False(steps[name].TryGetProperty("diff", out _));
+                    Assert.False(completed[name].TryGetProperty("diff", out _));
+                }
+            }
+            else
+            {
+                Assert.Empty(output.ToString());
+                Assert.Contains("-old [config] [REDACTED]", content);
+                Assert.Contains("+new [config] [REDACTED]", content);
+                Assert.Contains("-old [redacted]", content);
+                Assert.Contains("+new [redacted]", content);
+                Assert.Contains("-old ##\\u005Bsample] :\\u003A text", content);
+                Assert.Contains("+new ##\\u005Bsample] :\\u003A text", content);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GITHUB_ACTIONS", previous);
+            directory.Delete(recursive: true);
+        }
     }
 
     private sealed class FlatSolution : IDisposable

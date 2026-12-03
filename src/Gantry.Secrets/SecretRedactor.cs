@@ -7,6 +7,8 @@ namespace Gantry.Secrets;
 
 public sealed class SecretRedactor
 {
+    private const int MaxFileTextMatches = 65_536;
+    private const long MaxFileTextScan = 64 * 1024 * 1024;
     private static readonly Regex[] SecretPatterns =
     [
         Pattern("""-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"""),
@@ -38,7 +40,12 @@ public sealed class SecretRedactor
         }
     }
 
-    public string Redact(string diagnostic)
+    public string Redact(string diagnostic) => Redact(diagnostic, preserveLineBreaks: false, int.MaxValue, long.MaxValue) ?? "[redacted]";
+
+    /// <summary>Redacts complete file text and preserves line boundaries. Returns null if redaction exceeds its work limits.</summary>
+    public string? RedactFileText(string text) => Redact(text, preserveLineBreaks: true, MaxFileTextMatches, MaxFileTextScan);
+
+    private string? Redact(string diagnostic, bool preserveLineBreaks, int maxMatches, long remainingScan)
     {
         ArgumentNullException.ThrowIfNull(diagnostic);
         List<(int Start, int End, bool Exact)> matches = [];
@@ -51,19 +58,28 @@ public sealed class SecretRedactor
                     var value = match.Groups["value"];
                     var secret = value.Success ? value : match;
                     if (secret.Length > 0)
+                    {
+                        if (matches.Count >= maxMatches)
+                            return null;
                         matches.Add((secret.Index, secret.Index + secret.Length, false));
+                    }
                 }
             }
         }
         catch (RegexMatchTimeoutException)
         {
-            return "[redacted]";
+            return null;
         }
 
         lock (_gate)
         {
             foreach (var registration in _registrations)
-                FindMatches(diagnostic, registration.Lease.Bytes.Span, matches);
+            {
+                var bytes = registration.Lease.Bytes.Span;
+                remainingScan -= (long)diagnostic.Length + bytes.Length;
+                if (remainingScan < 0 || !FindMatches(diagnostic, bytes, matches, maxMatches))
+                    return null;
+            }
         }
 
         if (matches.Count == 0)
@@ -72,48 +88,99 @@ public sealed class SecretRedactor
         matches.Sort();
         var result = new StringBuilder();
         var position = 0;
-        var matchEnd = 0;
-        foreach (var (start, end, exact) in matches)
+        var (matchStart, matchEnd, matchExact) = matches[0];
+        foreach (var (start, end, exact) in matches.Skip(1))
         {
-            if (start >= matchEnd)
+            if (start < matchEnd)
             {
-                result.Append(diagnostic.AsSpan(position, start - position));
-                result.Append(exact ? "[REDACTED]" : "[redacted]");
+                matchEnd = Math.Max(matchEnd, end);
+                continue;
             }
-            matchEnd = Math.Max(matchEnd, end);
+
+            AppendMatch();
+            (matchStart, matchEnd, matchExact) = (start, end, exact);
+        }
+        AppendMatch();
+        return result.Append(diagnostic.AsSpan(position)).ToString();
+
+        void AppendMatch()
+        {
+            result.Append(diagnostic.AsSpan(position, matchStart - position));
+            AppendReplacement(result, diagnostic.AsSpan(matchStart, matchEnd - matchStart), matchExact, preserveLineBreaks);
             position = matchEnd;
         }
-        return result.Append(diagnostic.AsSpan(position)).ToString();
+    }
+
+    private static void AppendReplacement(StringBuilder result, ReadOnlySpan<char> value, bool exact, bool preserveLineBreaks)
+    {
+        var marker = exact ? "[REDACTED]" : "[redacted]";
+        result.Append(marker);
+        if (preserveLineBreaks)
+        {
+            for (var i = 0; i < value.Length; i++)
+            {
+                if (value[i] != '\n')
+                    continue;
+                if (i > 0 && value[i - 1] == '\r')
+                    result.Append('\r');
+                result.Append('\n');
+                if (i + 1 < value.Length)
+                    result.Append(marker);
+            }
+        }
     }
 
     private static Regex Pattern(string expression, RegexOptions options = RegexOptions.None) =>
         new(expression, options | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking, TimeSpan.FromMilliseconds(200));
 
-    private static void FindMatches(string diagnostic, ReadOnlySpan<byte> secret, List<(int Start, int End, bool Exact)> matches)
+    private static bool FindMatches(string diagnostic, ReadOnlySpan<byte> secret, List<(int Start, int End, bool Exact)> matches,
+        int maxMatches)
     {
         if (secret.IsEmpty)
-            return;
+            return true;
 
-        var buffer = ArrayPool<char>.Shared.Rent(Encoding.UTF8.GetCharCount(secret));
+        var characterCount = Encoding.UTF8.GetCharCount(secret);
+        if (characterCount > diagnostic.Length)
+            return true;
+        var buffer = ArrayPool<char>.Shared.Rent(characterCount);
+        var prefixes = ArrayPool<int>.Shared.Rent(characterCount);
         try
         {
             var length = Encoding.UTF8.GetChars(secret, buffer);
             var value = buffer.AsSpan(0, length);
-            var offset = 0;
-            while (offset < diagnostic.Length)
+            // Build the prefix table once, then find all overlapping matches in one pass.
+            prefixes[0] = 0;
+            var matched = 0;
+            for (var i = 1; i < length; i++)
             {
-                var index = diagnostic.AsSpan(offset).IndexOf(value, StringComparison.Ordinal);
-                if (index < 0)
-                    break;
-
-                var start = offset + index;
-                matches.Add((start, start + length, true));
-                offset = start + 1;
+                while (matched > 0 && value[i] != value[matched])
+                    matched = prefixes[matched - 1];
+                if (value[i] == value[matched])
+                    matched++;
+                prefixes[i] = matched;
             }
+
+            matched = 0;
+            for (var i = 0; i < diagnostic.Length; i++)
+            {
+                while (matched > 0 && diagnostic[i] != value[matched])
+                    matched = prefixes[matched - 1];
+                if (diagnostic[i] == value[matched])
+                    matched++;
+                if (matched != length)
+                    continue;
+
+                if (matches.Count >= maxMatches)
+                    return false;
+                matches.Add((i - length + 1, i + 1, true));
+                matched = prefixes[matched - 1];
+            }
+            return true;
         }
         finally
         {
             ArrayPool<char>.Shared.Return(buffer, clearArray: true);
+            ArrayPool<int>.Shared.Return(prefixes, clearArray: true);
         }
     }
 

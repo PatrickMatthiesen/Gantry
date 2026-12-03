@@ -296,7 +296,8 @@ public sealed class CliTests
         renderer.Render(new CheckResult([new Diagnostic("ENVIRONMENT_UNKNOWN", DiagnosticSeverity.Error,
             "Unknown environment [hoem]", "home.yaml", 3, "Did you mean 'home'?")]), TimeSpan.FromMilliseconds(12));
         renderer.Render(new PlanResult(
-            [new PlannedStep("node01", ["Rollout", "batch 1", "Update"], PlanDisposition.Change, "- old\n+ new"),
+            [new PlannedStep("node01", ["Rollout", "batch 1", "Update"], PlanDisposition.Change, "File content changes.")
+                { Diff = "- [old]\n+ [new]" },
              new PlannedStep("node01", ["Rollout", "batch 1", "Credentials"], PlanDisposition.Deferred, "redacted")],
             []), TimeSpan.FromMilliseconds(2));
         renderer.Report(new ExecutionEvent(DateTimeOffset.UtcNow, ExecutionPhase.Apply, ExecutionEventKind.ScopeCompleted,
@@ -314,8 +315,9 @@ public sealed class CliTests
         Assert.Contains("└── [node01]", result);
         Assert.Contains("Update provisional", result);
         Assert.Contains("Credentials pending", result);
-        Assert.Contains("- old", result);
-        Assert.Contains("+ new", result);
+        Assert.Contains("File content changes.", result);
+        Assert.Contains("- [old]", result);
+        Assert.Contains("+ [new]", result);
         Assert.Contains("✓ changed scope: Update Pelican Panel [panel01] 15 ms", result);
         Assert.Contains("Verify ✓ ok 7 ms", result);
     }

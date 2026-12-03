@@ -71,7 +71,11 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                 _ => "[grey]ok[/]"
             };
             return $"{Escape(StepName(step.Path))} {label}";
-        }, (node, step) => RenderStepSummary(node, step.Summary));
+        }, (node, step) =>
+        {
+            RenderStepSummary(node, step.Summary);
+            RenderStepSummary(node, step.Diff);
+        });
 
         Diagnostics(result.Diagnostics);
         Summary("Plan", result.Succeeded,
@@ -282,7 +286,16 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
 
     private static string StepName(IReadOnlyList<string> path) => path.Count == 0 ? "(run)" : path[^1];
 
-    private static string Escape(string value) => Markup.Escape(string.Concat(value.Where(character => !char.IsControl(character))));
+    private static string Escape(string value)
+    {
+        value = string.Concat(value.Where(character => !char.IsControl(character)));
+        // Actions can interpret its legacy command prefix anywhere in an output line or
+        // its current command prefix at the start of a wrapped continuation line.
+        if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
+            value = value.Replace("##[", "##\\u005B", StringComparison.Ordinal)
+                .Replace("::", ":\\u003A", StringComparison.Ordinal);
+        return Markup.Escape(value);
+    }
 
     private static string Milliseconds(TimeSpan duration) => FormattableString.Invariant($"{duration.TotalMilliseconds:0} ms");
 

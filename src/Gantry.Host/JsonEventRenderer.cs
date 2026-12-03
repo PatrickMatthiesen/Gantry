@@ -34,7 +34,8 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         durationMs = value.Duration?.TotalMilliseconds,
         value.Diagnostic,
         value.Disposition,
-        value.Summary
+        value.Summary,
+        value.Diff
     });
 
     public void Render(CheckResult result, TimeSpan elapsed) => Render(result, elapsed, explain: false);
@@ -129,7 +130,11 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
     {
         lock (_sync)
         {
-            output.WriteLine(JsonSerializer.Serialize(value, Options));
+            var line = JsonSerializer.Serialize(value, Options);
+            // Escape the legacy Actions command prefix without changing the decoded JSON value.
+            if (string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
+                line = line.Replace("##[", "##\\u005B", StringComparison.Ordinal);
+            output.WriteLine(line);
             output.Flush();
         }
     }
