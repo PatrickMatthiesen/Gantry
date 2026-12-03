@@ -31,6 +31,7 @@ public sealed class TargetFixture
     }
 
     public TargetHost Target => _host.Target;
+    internal int UnhandledCommandCount => _host.UnhandledCommandCount;
 
     /// <summary>A snapshot of all commands executed so far, including built-in simulation and plan probes.</summary>
     public IReadOnlyList<ShellCommand> Commands => Array.AsReadOnly(_commands.ToArray());

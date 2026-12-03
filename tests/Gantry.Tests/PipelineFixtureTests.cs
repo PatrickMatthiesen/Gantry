@@ -108,10 +108,12 @@ public sealed class PipelineFixtureTests
 
         var plan = await fixture.PlanAsync(pipeline);
         Assert.False(plan.Succeeded);
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
         Assert.Throws<InvalidOperationException>(() => plan.AssertSucceeded());
 
         var apply = await fixture.ApplyAsync(pipeline);
         Assert.False(apply.Succeeded);
+        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
         Assert.Throws<InvalidOperationException>(() => apply.AssertSucceeded());
         fixture.Target("a").AssertCommandInvoked(script, count: 2);
     }
@@ -147,6 +149,50 @@ public sealed class PipelineFixtureTests
 
         Assert.Contains("Reload config", error.Message);
         fixture.Target("a").AssertCommandInvoked(script, count: 2);
+    }
+
+    [Fact]
+    public async Task StrictModeRejectsAnUnhandledCommandEvenWhenThePipelineRecovers()
+    {
+        const string script = "metrics-agent --reload";
+        var fixture = new PipelineFixture().WithTarget(Linux("a", "metrics"));
+        var pipeline = PipelineBuilder.Build("reload", graph =>
+            graph.Scope(new AllTargets(),
+                scope => scope.ExecWrite(new ShellCommand(script), name: "Reload config"),
+                onFailure: StepBuilder.Rescue(rescue => rescue.Assert(true), RescueReport.Recovered)));
+
+        var unhandled = await fixture.ApplyAsync(pipeline);
+
+        Assert.Contains(unhandled.Steps, step => step.Outcome == StepOutcome.Recovered);
+        Assert.Contains(unhandled.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
+        Assert.Throws<InvalidOperationException>(() => unhandled.AssertSucceeded());
+
+        fixture.Target("a").WithCommandResponse(script, new CommandResult(1, "", "reload failed"));
+        var configuredFailure = await fixture.ApplyAsync(pipeline);
+
+        configuredFailure.AssertSucceeded();
+        Assert.Contains(configuredFailure.Steps, step => step.Outcome == StepOutcome.Recovered);
+        Assert.DoesNotContain(configuredFailure.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
+    }
+
+    [Fact]
+    public async Task IdempotencyHelperRebuildsTheFactoryForEachApply()
+    {
+        var fixture = new PipelineFixture().WithTarget(Linux("a", "metrics"));
+        var builds = 0;
+        Pipeline Build(IReadOnlyDictionary<string, object?> inputs)
+        {
+            var content = System.Text.Encoding.UTF8.GetBytes($"build {++builds}");
+            return PipelineBuilder.Build("changing factory", graph =>
+                graph.Scope(new AllTargets(), scope => scope.WriteFile(
+                    scope.Platform.Linux(ConfigurationPath), content, name: "Write configuration")));
+        }
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.AssertIdempotentAsync(Build));
+
+        Assert.Contains("Write configuration", error.Message);
+        Assert.Equal(2, builds);
+        fixture.Target("a").AssertFile(ConfigurationPath, "build 2");
     }
 
     [Fact]

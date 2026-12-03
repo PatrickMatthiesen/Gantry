@@ -9,7 +9,7 @@ using Gantry.Secrets;
 
 namespace Gantry.Testing;
 
-/// <summary>Runs pipelines against persistent in-memory targets without accessing external systems.</summary>
+/// <summary>Runs pipelines sequentially against persistent in-memory targets without accessing external systems.</summary>
 public sealed class PipelineFixture
 {
     private readonly EnvironmentConfig _environment;
@@ -65,21 +65,25 @@ public sealed class PipelineFixture
     public Task<PlanResult> PlanAsync(Pipeline pipeline, CancellationToken cancellationToken = default) =>
         PlanAsync(_ => pipeline, cancellationToken);
 
-    public Task<PlanResult> PlanAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
+    public async Task<PlanResult> PlanAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
         CancellationToken cancellationToken = default)
     {
         var (engine, request) = CreateRun(factory, cancellationToken);
-        return engine.PlanAsync(request, cancellationToken: cancellationToken);
+        var before = SnapshotUnhandledCommands();
+        var result = await engine.PlanAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
     }
 
     public Task<ApplyResult> ApplyAsync(Pipeline pipeline, CancellationToken cancellationToken = default) =>
         ApplyAsync(_ => pipeline, cancellationToken);
 
-    public Task<ApplyResult> ApplyAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
+    public async Task<ApplyResult> ApplyAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
         CancellationToken cancellationToken = default)
     {
         var (engine, request) = CreateRun(factory, cancellationToken);
-        return engine.ApplyAsync(request, cancellationToken: cancellationToken);
+        var before = SnapshotUnhandledCommands();
+        var result = await engine.ApplyAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
     }
 
     /// <summary>Applies twice to the same target state and requires no changes, failures, or recoveries on the second apply.</summary>
@@ -89,9 +93,8 @@ public sealed class PipelineFixture
     public async Task<ApplyResult> AssertIdempotentAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
         CancellationToken cancellationToken = default)
     {
-        var (engine, request) = CreateRun(factory, cancellationToken);
-        (await engine.ApplyAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false)).AssertSucceeded();
-        var second = (await engine.ApplyAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false)).AssertSucceeded();
+        (await ApplyAsync(factory, cancellationToken).ConfigureAwait(false)).AssertSucceeded();
+        var second = (await ApplyAsync(factory, cancellationToken).ConfigureAwait(false)).AssertSucceeded();
         var unexpected = second.Steps.FirstOrDefault(step =>
             step.Outcome is StepOutcome.Changed or StepOutcome.Failed or StepOutcome.Recovered);
         if (unexpected is not null)
@@ -99,6 +102,23 @@ public sealed class PipelineFixture
                 $"The second apply was not idempotent. Target '{unexpected.TargetId}', step '{string.Join(" / ", unexpected.Path)}' had outcome {unexpected.Outcome}.");
 
         return second;
+    }
+
+    private Dictionary<string, int> SnapshotUnhandledCommands() =>
+        _targets.ToDictionary(entry => entry.Key, entry => entry.Value.UnhandledCommandCount, StringComparer.Ordinal);
+
+    private IReadOnlyList<Diagnostic> IncludeUnhandledCommands(IReadOnlyList<Diagnostic> diagnostics,
+        Dictionary<string, int> before)
+    {
+        List<Diagnostic> combined = [.. diagnostics];
+        foreach (var (id, count) in before)
+        {
+            var missing = _targets[id].UnhandledCommandCount - count;
+            if (missing > 0)
+                combined.Add(new Diagnostic("UNHANDLED_COMMAND", DiagnosticSeverity.Error,
+                    $"Target '{id}' received {missing} unhandled command(s). Configure responses with WithCommandResponse."));
+        }
+        return combined;
     }
 
     private (GantryEngine Engine, EngineRequest Request) CreateRun(

@@ -144,7 +144,7 @@ Add these source references to `PipelineTests/PipelineTests.csproj` so tests com
 
 ```xml
 <ItemGroup>
-  <Compile Include="../projects/**/pipeline.cs" />
+  <Compile Include="../projects/**/*.cs" />
   <Compile Include="../modules/**/*.cs" />
 </ItemGroup>
 ```
@@ -184,14 +184,14 @@ public class ExampleTests
 Run the tests without any live targets:
 
 ```sh
-GITHUB_ACTIONS=true dotnet test PipelineTests
+dotnet test PipelineTests
 ```
 
 For factories that accept an input dictionary, set values with `WithInput` and pass the factory itself to `PlanAsync` or `ApplyAsync`. Seed an individual target with `WithFile`, `WithService`, and `WithCommandResponse`. Supply fake secret values with `WithSecret` and the matching `SecretRef`, including its version.
 
-Plan runs read-only probes without changing fixture state. Assert intended changes with `plan.AssertChanged(targetId, stepName)`, then assert actual files and services with `fixture.Target(targetId).AssertFile(path, content)` and `AssertService(name, state)` after apply. `AssertIdempotentAsync(pipeline)` applies the same pipeline twice and fails if the second run reports changes. Targets retain their state and command history between runs. Apply includes a preflight plan, so read-only probes can execute twice per apply.
+Plan runs read-only probes without changing fixture state. Assert intended changes with `plan.AssertChanged(targetId, stepName)`, then assert actual files and services with `fixture.Target(targetId).AssertFile(path, content)` and `AssertService(name, state)` after apply. `AssertIdempotentAsync(pipeline)` applies twice and fails if the second run reports changes, failures, or recoveries. If you pass a factory, the helper rebuilds the pipeline for each apply. Run a fixture sequentially. Targets retain their state and command history between runs. Apply includes a preflight plan, so read-only probes can execute twice per apply.
 
-Commands not handled by the fixture's built-in behavior or an explicit `WithCommandResponse` cause the run to fail. Call `AssertSucceeded()` on each result so an unexpected command fails the test. The fixture does not execute arbitrary shell scripts.
+Commands not handled by the fixture's built-in behavior or an explicit `WithCommandResponse` cause the run to fail, even if a pipeline rescue block recovers. Call `AssertSucceeded()` on each result so an unexpected command fails the test. The fixture does not execute arbitrary shell scripts.
 
 ## Project interfaces
 
