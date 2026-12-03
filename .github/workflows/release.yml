@@ -64,7 +64,7 @@ jobs:
       - name: Pack NuGet packages
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        run: dotnet pack -c Release -p:Version="$VERSION" -o artifacts/packages
+        run: dotnet pack Gantry.slnx -c Release -p:Version="$VERSION" -o artifacts/packages
 
       - name: Build release archives
         env:
