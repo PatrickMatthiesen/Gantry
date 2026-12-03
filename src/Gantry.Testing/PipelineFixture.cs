@@ -49,6 +49,12 @@ public sealed class PipelineFixture
     {
         ArgumentNullException.ThrowIfNull(reference);
         ArgumentNullException.ThrowIfNull(value);
+        if (_providerConfigs.Any(provider =>
+                string.Equals(provider.Id, reference.Provider, StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(provider.Id, reference.Provider, StringComparison.Ordinal)))
+        {
+            throw new ArgumentException("Secret provider IDs must use consistent casing.", nameof(reference));
+        }
         if (!_secrets.TryGetValue(reference.Provider, out var values))
             _secrets.Add(reference.Provider, values = new());
         values[(reference.Key, reference.Version)] = Encoding.UTF8.GetBytes(value);

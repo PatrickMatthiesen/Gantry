@@ -196,6 +196,21 @@ public sealed class PipelineFixtureTests
     }
 
     [Fact]
+    public async Task SecretFixtureRejectsProviderIdsThatDifferOnlyByCase()
+    {
+        var fixture = CreateFixture();
+
+        Assert.Throws<ArgumentException>(() =>
+            fixture.WithSecret(new SecretRef("Vault", "metrics", "v2"), "wrong value"));
+
+        var apply = await fixture.ApplyAsync(MetricsProject.Build);
+
+        apply.AssertSucceeded();
+        fixture.Target("metrics-01").AssertFile(CredentialsPath, "fake-version-2");
+        fixture.Target("metrics-02").AssertFile(CredentialsPath, "fake-version-2");
+    }
+
+    [Fact]
     public async Task AssertionsRejectIncorrectStepAndTargetExpectations()
     {
         var fixture = CreateFixture();
