@@ -255,7 +255,7 @@ public sealed partial class SshTargetSession : ITargetSession
         if (((int)mode & ~0xFFF) != 0)
             throw new ArgumentOutOfRangeException(nameof(mode));
 
-        await RequireFileCommandAsync(new ShellCommand($"chmod {Convert.ToString((int)mode, 8)} -- {LinuxPath(path)}"),
+        await RequireFileCommandAsync(new ShellCommand($"chmod {Convert.ToString((int)mode, 8).PadLeft(5, '0')} -- {LinuxPath(path)}"),
             cancellationToken).ConfigureAwait(false);
     }
 

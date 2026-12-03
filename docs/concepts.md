@@ -113,6 +113,24 @@ Environment and target schemas can allow extra keys owned by a project or pipeli
 
 Plan and apply display a short summary of `ReadExec` output. Gantry scrubs resolved secret values and common credential patterns such as authorization headers, private keys, and access tokens. Use `redacted: true` on probes that can return sensitive output, such as secrets already on the target.
 
+## Filesystem operations
+
+`EnsureDirectory` creates missing directories and reconciles the optional access specification. `EnsureSymlink` creates a symbolic link or, on Linux, corrects its target. Windows refuses to replace an existing link that points to a different target. Neither operation replaces a regular file or directory of the wrong kind. Both report whether a change is needed in plan and skip changes when the target already matches during apply. The link's parent must exist or be created by an earlier step.
+
+Linux filesystem changes require trusted parent directories. Gantry rejects symbolic-link ancestors and ancestors owned by accounts other than root or the executing account. Group- or world-writable parents must have the sticky bit set. Gantry does not allow explicit directory owner changes directly under a shared writable parent. Windows rejects reparse-point ancestors.
+
+`WriteFile` and `TransformFile` accept `validateCommand` and `backup` as optional named arguments. For example, on a Linux target:
+
+```csharp
+scope.EnsureDirectory(scope.Platform.Linux("/etc/myapp"));
+scope.WriteFile(scope.Platform.Linux("/etc/myapp/config.json"), configBytes,
+    validateCommand: "jq -e . %s", backup: true);
+scope.EnsureSymlink(scope.Platform.Linux("/etc/myapp/current.json"),
+    scope.Platform.Linux("config.json"));
+```
+
+Use a trusted, read-only, single-line validator command for the target shell, with one unquoted standalone `%s` argument. Gantry supplies the staged file path, checks the command exit status, and verifies the staged bytes still match the desired content before publication. A failed validation leaves the live file unchanged. With `backup: true`, Gantry saves the preceding regular file at `<path>.bak` before publishing and replaces that backup on the next changed write. A missing destination needs no backup. Gantry refuses backup publication if the backup path names a different kind of filesystem object or if it cannot safely preserve the existing file and its access metadata. Plan does not run the validator or write a backup, and an unchanged apply does neither.
+
 ## CLI defaults and guardrails
 
 - With no `--solution`, Gantry looks for `gantry.solution.yaml` or `gantry.solution.yml` in the current directory and its parents.

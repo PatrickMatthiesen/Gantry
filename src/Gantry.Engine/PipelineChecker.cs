@@ -314,13 +314,25 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Profile(write.Path);
                         Profile(write.Access);
                         Operand(write.Content);
+                        Validator(write.ValidateCommand);
                         Define(write.Output);
                         break;
                     case TransformFileNode transform:
                         Profile(transform.Path);
                         Profile(transform.Access);
                         Dependencies(transform.Dependencies);
+                        Validator(transform.ValidateCommand);
                         Define(transform.Output);
+                        break;
+                    case EnsureDirectoryNode directory:
+                        PathProfile(directory.Path);
+                        Profile(directory.Access);
+                        Define(directory.Output);
+                        break;
+                    case EnsureSymlinkNode symlink:
+                        PathProfile(symlink.Path);
+                        PathProfile(symlink.Target);
+                        Define(symlink.Output);
                         break;
                     case WriteSecretFileNode secret:
                         Profile(secret.Path);
@@ -394,6 +406,24 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 {
                     if (!defined.Add(reference))
                         Error("VALUE_DUPLICATE", $"{path} defines output '{reference.Name}' more than once.");
+                }
+
+                void Validator(string? template)
+                {
+                    if (template is not null)
+                        foreach (var os in OperatingSystems())
+                            if (!FileValidationTemplate.IsValid(template, os))
+                                Error("FILE_VALIDATION", $"{path} requires a {os} validation command with exactly one unquoted, whitespace-delimited %s argument.");
+                }
+
+                void PathProfile(PlatformProfile<string> profile)
+                {
+                    Profile(profile);
+                    foreach (var os in OperatingSystems())
+                    {
+                        if (profile.TrySelect(os, out var value) && string.IsNullOrWhiteSpace(value))
+                            Error("FILE_PATH", $"{path} requires a nonblank {os} path.");
+                    }
                 }
 
                 void Dependencies(IEnumerable<ValueRef> references)

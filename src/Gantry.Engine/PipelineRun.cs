@@ -526,6 +526,8 @@ internal sealed partial class PipelineRun(
     private sealed class PlanState(StringComparer comparer)
     {
         public HashSet<string> Files { get; } = new(comparer);
+        public HashSet<string> FileTrees { get; } = new(comparer);
+        public HashSet<string> CreatedDirectories { get; } = new(comparer);
         public HashSet<string> Services { get; } = new(comparer);
         public bool StoppedService { get; set; }
         public bool UnknownEffects { get; set; }

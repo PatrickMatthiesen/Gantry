@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Formats.Tar;
+using System.Globalization;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
@@ -43,8 +44,10 @@ public sealed class InMemoryTarget
     public InMemoryTarget(TargetHost target)
     {
         Target = target;
-        var paths = target.Os == TargetOs.Windows ? new WindowsPathComparer() : (IEqualityComparer<string>)StringComparer.Ordinal;
+        var paths = new TargetPathComparer(target.Os);
         Files = new ConcurrentDictionary<string, byte[]>(paths);
+        Directories = new ConcurrentDictionary<string, byte>(paths);
+        Symlinks = new ConcurrentDictionary<string, string>(paths);
         Modes = new ConcurrentDictionary<string, UnixFileMode>(paths);
         Ownership = new ConcurrentDictionary<string, (string Owner, string Group)>(paths);
         AccessRules = new ConcurrentDictionary<string, string>(paths);
@@ -59,6 +62,8 @@ public sealed class InMemoryTarget
     /// <summary>Number of commands rejected in strict mode, even if the pipeline recovered.</summary>
     public int UnhandledCommandCount => Volatile.Read(ref _unhandledCommandCount);
     public ConcurrentDictionary<string, byte[]> Files { get; }
+    public ConcurrentDictionary<string, byte> Directories { get; }
+    public ConcurrentDictionary<string, string> Symlinks { get; }
     public ConcurrentDictionary<string, UnixFileMode> Modes { get; }
     public ConcurrentDictionary<string, (string Owner, string Group)> Ownership { get; }
     public ConcurrentDictionary<string, string> AccessRules { get; }
@@ -90,12 +95,34 @@ public sealed class InMemoryTarget
     internal void Opened(InMemoryTargetSession session) => _sessions.Enqueue(session);
     internal void RejectUnhandledCommand() => Interlocked.Increment(ref _unhandledCommandCount);
 
-    private sealed class WindowsPathComparer : IEqualityComparer<string>
+    internal static string NormalizePath(string path, TargetOs os)
     {
-        public bool Equals(string? left, string? right) =>
-            StringComparer.OrdinalIgnoreCase.Equals(left?.Replace('/', '\\'), right?.Replace('/', '\\'));
+        if (os == TargetOs.Windows)
+        {
+            path = path.Replace('\\', '/');
+            // OpenSSH also accepts a leading slash before a Windows drive.
+            if (path.Length >= 4 && path[0] == '/' && char.IsAsciiLetter(path[1]) && path[2] == ':' && path[3] == '/')
+                path = path[1..];
+        }
 
-        public int GetHashCode(string path) => StringComparer.OrdinalIgnoreCase.GetHashCode(path.Replace('/', '\\'));
+        var normalized = string.Join('/', path.Split('/').Where(component => component is not ("" or ".")));
+        if (path.StartsWith('/'))
+            normalized = "/" + normalized;
+        if (os == TargetOs.Windows && normalized.Length == 2 && normalized[1] == ':' &&
+            path.Length > 2 && path[2] == '/')
+            normalized += "/";
+        return normalized.Length == 0 ? "." : normalized;
+    }
+
+    private sealed class TargetPathComparer(TargetOs os) : IEqualityComparer<string>
+    {
+        private readonly StringComparer _comparer = os == TargetOs.Windows
+            ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+
+        public bool Equals(string? left, string? right) =>
+            _comparer.Equals(left is null ? null : NormalizePath(left, os), right is null ? null : NormalizePath(right, os));
+
+        public int GetHashCode(string path) => _comparer.GetHashCode(NormalizePath(path, os));
     }
 }
 
@@ -125,14 +152,20 @@ public sealed class InMemoryTargetSession : ITargetSession
     {
         Check(cancellationToken);
         Host.FileRead?.Invoke(this, path);
-        ReadOnlyMemory<byte>? result = Host.Files.TryGetValue(path, out var bytes)
-            ? new ReadOnlyMemory<byte>(bytes.ToArray()) : (ReadOnlyMemory<byte>?)null;
-        return ValueTask.FromResult(result);
+        lock (Host.FileLock)
+        {
+            RequireRegularFileOrMissing(path);
+            ReadOnlyMemory<byte>? result = Host.Files.TryGetValue(path, out var bytes)
+                ? new ReadOnlyMemory<byte>(bytes.ToArray()) : (ReadOnlyMemory<byte>?)null;
+            return ValueTask.FromResult(result);
+        }
     }
 
     public async ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
+        lock (Host.FileLock)
+            RequireRegularFileOrMissing(path);
         if (Host.SecretFileReader is { } read)
             return await read(path, cancellationToken).ConfigureAwait(false);
         return Host.Files.TryGetValue(path, out var content) ? new ZeroingBuffer(content.ToArray()) : null;
@@ -150,27 +183,50 @@ public sealed class InMemoryTargetSession : ITargetSession
         Check(cancellationToken);
         lock (Host.FileLock)
         {
+            RequireRegularFileOrMissing(stage);
             if (!Host.Files.TryAdd(stage, content.ToArray()))
                 throw new IOException("The stage already exists.");
-            Host.Modes[stage] = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            if (Target.Os == TargetOs.Linux)
+                Host.Modes[stage] = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         }
         if (Host.AfterFileStaging is { } after)
             await after(stage, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected, bool preserveStagedAccess = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool backup = false)
     {
         if (Host.BeforeFilePublication is { } before)
             await before(destinationPath, cancellationToken).ConfigureAwait(false);
         lock (Host.FileLock)
         {
             Check(cancellationToken);
+            RequireRegularFileOrMissing(stagedPath);
+            RequireRegularFileOrMissing(destinationPath);
+            if (!Host.Files.ContainsKey(stagedPath))
+                throw new FileNotFoundException("The staged file does not exist.", stagedPath);
             if (expected is not null)
             {
                 var digest = Host.Files.TryGetValue(destinationPath, out var bytes) ? Convert.ToHexString(SHA256.HashData(bytes)) : null;
                 if (!string.Equals(digest, expected.Sha256, StringComparison.OrdinalIgnoreCase))
                     return false;
+            }
+            if (backup && Host.Files.TryGetValue(destinationPath, out var prior))
+            {
+                var backupPath = destinationPath + ".bak";
+                RequireRegularFileOrMissing(backupPath);
+                Host.Files[backupPath] = prior.ToArray();
+                CopyMetadata(Host.Modes);
+                CopyMetadata(Host.Ownership);
+                CopyMetadata(Host.AccessRules);
+
+                void CopyMetadata<T>(ConcurrentDictionary<string, T> metadata)
+                {
+                    if (metadata.TryGetValue(destinationPath, out var value))
+                        metadata[backupPath] = value;
+                    else
+                        metadata.TryRemove(backupPath, out _);
+                }
             }
             AtomicReplaceAsync(stagedPath, destinationPath, cancellationToken).GetAwaiter().GetResult();
             return true;
@@ -185,6 +241,7 @@ public sealed class InMemoryTargetSession : ITargetSession
         Check(cancellationToken);
         lock (Host.FileLock)
         {
+            RequireRegularFileOrMissing(path);
             Host.Files[path] = content.ToArray();
             if (Target.Os == TargetOs.Linux)
                 Host.Modes.TryAdd(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
@@ -195,11 +252,217 @@ public sealed class InMemoryTargetSession : ITargetSession
     public ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default)
     {
         Check(cancellationToken);
-        RemoteFileStat? result = Host.Files.TryGetValue(path, out var bytes)
-            ? new RemoteFileStat(RemoteFileKind.File, bytes.LongLength, DateTimeOffset.UnixEpoch,
-                Host.Modes.TryGetValue(path, out var mode) ? mode : null)
-            : null;
-        return ValueTask.FromResult(result);
+        lock (Host.FileLock)
+        {
+            RequireDirectoryAncestors(path);
+            var kind = Kind(path);
+            if (kind is null)
+                return ValueTask.FromResult<RemoteFileStat?>(null);
+            if (kind == RemoteFileKind.Directory)
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
+            var size = Host.Files.TryGetValue(path, out var bytes) ? bytes.LongLength : 0;
+            UnixFileMode? mode = Host.Modes.TryGetValue(path, out var storedMode) ? storedMode :
+                kind == RemoteFileKind.Directory && Target.Os == TargetOs.Linux ? DefaultDirectoryMode : null;
+            return ValueTask.FromResult<RemoteFileStat?>(new RemoteFileStat(kind.Value, size, DateTimeOffset.UnixEpoch, mode));
+        }
+    }
+
+    private const UnixFileMode DefaultDirectoryMode = UnixFileMode.UserRead | UnixFileMode.UserWrite |
+        UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
+        UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+
+    public ValueTask<bool> EnsureDirectoryAsync(string path, bool apply, CancellationToken cancellationToken = default,
+        FileAccessSpec? access = null)
+    {
+        Check(cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        lock (Host.FileLock)
+        {
+            path = NormalizeEnsurePath(path, symlink: false);
+            RequireDirectoryAncestors(path);
+            RequireTrustedAncestors(path);
+            if (Target.Os == TargetOs.Linux && Parent(path) is { } parent && SharedWritable(parent) &&
+                access is PosixFileAccess { Owner: not null })
+                throw new IOException("Explicit directory ownership under a shared writable parent is not supported.");
+            var kind = Kind(path);
+            if (kind == RemoteFileKind.Directory)
+            {
+                RequireTrustedLeaf(path);
+                return ValueTask.FromResult(false);
+            }
+            if (kind is not null)
+                throw new IOException("The target path must name a directory.");
+            if (apply)
+            {
+                foreach (var directory in Ancestors(path).Reverse().Append(path))
+                {
+                    if (Kind(directory) is not null)
+                        continue;
+                    Host.Directories[directory] = 0;
+                    if (Target.Os == TargetOs.Linux)
+                        Host.Modes[directory] = DefaultDirectoryMode;
+                }
+            }
+            return ValueTask.FromResult(true);
+        }
+    }
+
+    public ValueTask<bool> EnsureSymlinkAsync(string path, string target, bool apply,
+        CancellationToken cancellationToken = default, bool allowMissingParent = false)
+    {
+        Check(cancellationToken);
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentException.ThrowIfNullOrWhiteSpace(target);
+        lock (Host.FileLock)
+        {
+            path = NormalizeEnsurePath(path, symlink: true);
+            RequireDirectoryAncestors(path);
+            RequireTrustedAncestors(path);
+            if (Ancestors(path).Any(parent => Kind(parent) is null))
+            {
+                if (apply || !allowMissingParent)
+                    throw new IOException("The link parent must exist.");
+                return ValueTask.FromResult(true);
+            }
+            var kind = Kind(path);
+            if (kind is not null and not RemoteFileKind.SymbolicLink)
+                throw new IOException("The target path must name a symbolic link.");
+            if (Target.Os == TargetOs.Windows)
+                target = target.Replace('/', '\\');
+            if (Host.Symlinks.TryGetValue(path, out var existing))
+            {
+                if (string.Equals(existing, target, StringComparison.Ordinal))
+                    return ValueTask.FromResult(false);
+                if (Target.Os == TargetOs.Windows)
+                    throw new IOException("Retargeting an existing Windows symbolic link is not supported.");
+                RequireTrustedLeaf(path);
+            }
+            if (apply)
+                Host.Symlinks[path] = target;
+            return ValueTask.FromResult(true);
+        }
+    }
+
+    public ValueTask<CommandResult> ValidateStagedFileAsync(string stagedPath, string validateCommand,
+        CancellationToken cancellationToken = default)
+    {
+        Check(cancellationToken);
+        if (!FileValidationTemplate.IsValid(validateCommand, Target.Os))
+            throw new ArgumentException("Expected a standalone %s file argument.", nameof(validateCommand));
+        if ((Target.Os == TargetOs.Linux && stagedPath.Any(char.IsControl)) || stagedPath.Contains('\0'))
+            throw new ArgumentException("A staged path cannot contain invalid control characters.", nameof(stagedPath));
+        if (Target.Os == TargetOs.Windows && ComparablePath(stagedPath).Split('/').Contains(".."))
+            throw new IOException("Parent path traversal is not supported.");
+        lock (Host.FileLock)
+        {
+            RequireRegularFileOrMissing(stagedPath);
+            if (!Host.Files.ContainsKey(stagedPath))
+                throw new FileNotFoundException("The staged file does not exist.", stagedPath);
+        }
+        const string variable = "GANTRY_VALIDATION_PATH";
+        var argument = Target.Os == TargetOs.Linux ? "\"$" + variable + "\"" : "$env:" + variable;
+        var command = new ShellCommand(validateCommand.Replace("%s", argument, StringComparison.Ordinal),
+            new Dictionary<string, string> { [variable] = stagedPath });
+        return ExecuteAsync(command, cancellationToken);
+    }
+
+    private string ComparablePath(string path) => Target.Os == TargetOs.Windows ? path.Replace('\\', '/') : path;
+
+    private string NormalizeEnsurePath(string path, bool symlink)
+    {
+        if (path.Any(char.IsControl))
+            throw new ArgumentException("A filesystem path cannot contain control characters.", nameof(path));
+        var comparable = ComparablePath(path);
+        var components = comparable.Split('/');
+        if (symlink && components[^1] is "" or "." or "..")
+            throw new ArgumentException("The path must name a symbolic link.", nameof(path));
+        if (components.Contains(".."))
+            throw new IOException("Parent traversal is not supported.");
+        return InMemoryTarget.NormalizePath(path, Target.Os);
+    }
+
+    private string? Parent(string path)
+    {
+        var comparable = ComparablePath(path);
+        var separator = comparable.LastIndexOf('/');
+        if (separator == -1)
+            return null;
+        if (separator == 0 || Target.Os == TargetOs.Windows && separator == 2 && comparable[1] == ':')
+            return path[..(separator + 1)];
+        return path[..separator];
+    }
+
+    private bool SharedWritable(string path) =>
+        Host.Modes.TryGetValue(path, out var mode) &&
+        (mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0;
+
+    private bool TrustedOwner(string path) =>
+        !Host.Ownership.TryGetValue(path, out var ownership) ||
+        ownership.Owner == "root" || TargetCommands.TryPosixId(ownership.Owner, out var id) && id == 0 ||
+        !Target.Elevate && ownership.Owner == Target.User;
+
+    private void RequireTrustedAncestors(string path)
+    {
+        if (Target.Os != TargetOs.Linux)
+            return;
+        foreach (var ancestor in Ancestors(path))
+        {
+            if (!TrustedOwner(ancestor) || SharedWritable(ancestor) &&
+                (Host.Modes[ancestor] & UnixFileMode.StickyBit) == 0)
+                throw new IOException("The parent directory is not trusted.");
+        }
+    }
+
+    private void RequireTrustedLeaf(string path)
+    {
+        if (Target.Os == TargetOs.Linux && Parent(path) is { } parent && SharedWritable(parent) &&
+            !TrustedOwner(path))
+            throw new IOException("The entry in the shared writable directory is not trusted.");
+    }
+
+    private IEnumerable<string> Ancestors(string path)
+    {
+        var comparable = InMemoryTarget.NormalizePath(path, Target.Os);
+        for (var separator = comparable.LastIndexOf('/'); separator > 0;
+             separator = comparable.LastIndexOf('/', separator - 1))
+        {
+            if (Target.Os == TargetOs.Windows && separator == 2 && comparable[1] == ':')
+                yield break;
+            yield return comparable[..separator];
+        }
+    }
+
+    private RemoteFileKind? Kind(string path)
+    {
+        path = InMemoryTarget.NormalizePath(path, Target.Os);
+        if (Host.Files.ContainsKey(path))
+            return RemoteFileKind.File;
+        if (Host.Symlinks.ContainsKey(path))
+            return RemoteFileKind.SymbolicLink;
+        if (Host.Directories.ContainsKey(path))
+            return RemoteFileKind.Directory;
+        // Tests may seed files without declaring their parent directories.
+        if (path == "/" || Target.Os == TargetOs.Windows && path.Length == 3 && path[1..] == ":/")
+            return RemoteFileKind.Directory;
+        var prefix = path.TrimEnd('/') + "/";
+        var comparison = Target.Os == TargetOs.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return Host.Files.Keys.Concat(Host.Directories.Keys).Concat(Host.Symlinks.Keys)
+            .Any(candidate => InMemoryTarget.NormalizePath(candidate, Target.Os).StartsWith(prefix, comparison))
+            ? RemoteFileKind.Directory : null;
+    }
+
+    private void RequireDirectoryAncestors(string path)
+    {
+        foreach (var ancestor in Ancestors(path))
+            if (Kind(ancestor) is RemoteFileKind.File or RemoteFileKind.SymbolicLink)
+                throw new IOException("The parent path must name a directory.");
+    }
+
+    private void RequireRegularFileOrMissing(string path)
+    {
+        RequireDirectoryAncestors(path);
+        if (Kind(path) is RemoteFileKind.Directory or RemoteFileKind.SymbolicLink)
+            throw new IOException("The target path must name a regular file.");
     }
 
     public ValueTask AtomicReplaceAsync(string stagedPath, string destinationPath, CancellationToken cancellationToken = default)
@@ -207,6 +470,8 @@ public sealed class InMemoryTargetSession : ITargetSession
         Check(cancellationToken);
         lock (Host.FileLock)
         {
+            RequireRegularFileOrMissing(stagedPath);
+            RequireRegularFileOrMissing(destinationPath);
             if (!Host.Files.TryGetValue(stagedPath, out var content))
                 throw new FileNotFoundException("The staged file does not exist.", stagedPath);
 
@@ -232,7 +497,11 @@ public sealed class InMemoryTargetSession : ITargetSession
         Check(cancellationToken);
         lock (Host.FileLock)
         {
+            RequireDirectoryAncestors(path);
+            if (Kind(path) == RemoteFileKind.Directory)
+                throw new IOException("The path names a directory.");
             Host.Files.TryRemove(path, out _);
+            Host.Symlinks.TryRemove(path, out _);
             Host.Modes.TryRemove(path, out _);
             Host.Ownership.TryRemove(path, out _);
             Host.AccessRules.TryRemove(path, out _);
@@ -247,8 +516,12 @@ public sealed class InMemoryTargetSession : ITargetSession
             throw new PlatformNotSupportedException("Windows targets have ACLs.");
         lock (Host.FileLock)
         {
-            if (!Host.Files.ContainsKey(path))
-                throw new FileNotFoundException("The file does not exist.", path);
+            RequireDirectoryAncestors(path);
+            var kind = Kind(path);
+            if (kind is not (RemoteFileKind.File or RemoteFileKind.Directory))
+                throw new FileNotFoundException("The file or directory does not exist.", path);
+            if (kind == RemoteFileKind.Directory)
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
             Host.Modes[path] = mode;
         }
         return ValueTask.CompletedTask;
@@ -304,17 +577,24 @@ public sealed class InMemoryTargetSession : ITargetSession
                     Host.Services[name] = ServiceState.Running;
                 return Success();
             case "posix-read":
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
                 var ownership = Host.Ownership.GetValueOrDefault(path, ("root", "root"));
-                return Success($"{ownership.Item1}\n{ownership.Item2}\n");
+                var ownerIdentity = SimulatedPosixIdentity(ownership.Item1);
+                var groupIdentity = SimulatedPosixIdentity(ownership.Item2);
+                return Success($"{ownerIdentity.Name}\n{groupIdentity.Name}\n{ownerIdentity.Id}\n{groupIdentity.Id}\n");
             case "posix-set":
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
                 var oldOwner = Host.Ownership.GetValueOrDefault(path, ("root", "root"));
                 var group = Arg(TargetCommands.GroupKey);
-                Host.Ownership[path] = (argument.Length > 0 ? argument : oldOwner.Item1, group.Length > 0 ? group : oldOwner.Item2);
+                Host.Ownership[path] = (argument.Length > 0 ? CanonicalPosixIdentity(argument) : oldOwner.Item1,
+                    group.Length > 0 ? CanonicalPosixIdentity(group) : oldOwner.Item2);
                 return Success();
             case "ntfs-set":
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
                 Host.AccessRules[path] = argument;
                 return Success();
             case "ntfs-read":
+                path = InMemoryTarget.NormalizePath(path, Target.Os);
                 return Success(Host.AccessRules.GetValueOrDefault(path) == argument ? "1" : "0");
             case "digest":
                 return Success(Host.Files.TryGetValue(path, out var data) ? Convert.ToHexString(SHA256.HashData(data)) : "");
@@ -352,6 +632,19 @@ public sealed class InMemoryTargetSession : ITargetSession
         ServiceSpec DeserializeService() => Target.Os == TargetOs.Windows
             ? JsonSerializer.Deserialize<WindowsServiceSpec>(argument)!
             : JsonSerializer.Deserialize<SystemdServiceSpec>(argument)!;
+    }
+
+    private static string CanonicalPosixIdentity(string identity) =>
+        TargetCommands.TryPosixId(identity, out var id) ? id.ToString(CultureInfo.InvariantCulture) : identity;
+
+    private static (string Name, string Id) SimulatedPosixIdentity(string identity)
+    {
+        if (identity == "root")
+            return ("root", "0");
+        // The simulator has no account database, other than the well-known root account.
+        if (TargetCommands.TryPosixId(identity, out var id))
+            return (id == 0 ? "root" : "UNKNOWN", id.ToString(CultureInfo.InvariantCulture));
+        return (identity, "-");
     }
 
     private void Extract(string path, string directory, string format, string digest)

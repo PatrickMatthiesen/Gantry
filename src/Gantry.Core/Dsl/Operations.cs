@@ -28,43 +28,57 @@ public abstract partial class StepBuilder
     public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null, bool redacted = false) =>
         ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name, redacted);
 
+    /// <summary>Writes changed content or access. A validator uses exactly one whitespace-delimited, unquoted %s argument
+    /// for the staged path. Backup preserves the previous live file at path + ".bak" on publication.</summary>
     public ValueRef<ChangeResult> WriteFile(
         PlatformProfile<string> path,
         Operand<ReadOnlyMemory<byte>> content,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null) =>
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false) =>
         AddOutput<ChangeResult>(name, Describe("Write file", path, value => value),
-            output => new WriteFileNode(output.Name, path, content, access, output));
+            output => new WriteFileNode(output.Name, path, content, access, output)
+            { ValidateCommand = validateCommand, Backup = backup });
 
     public ValueRef<ChangeResult> WriteFile(
         PlatformProfile<string> path,
         ReadOnlyMemory<byte> content,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null) =>
-        WriteFile(path, new Operand<ReadOnlyMemory<byte>>.Literal(content.ToArray()), access, name);
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false) =>
+        WriteFile(path, new Operand<ReadOnlyMemory<byte>>.Literal(content.ToArray()), access, name, validateCommand, backup);
 
     public ValueRef<ChangeResult> WriteFile(
         ValueRef<string> path,
         Operand<ReadOnlyMemory<byte>> content,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null) =>
-        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name);
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false) =>
+        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name, validateCommand, backup);
 
     public ValueRef<ChangeResult> WriteFile(
         ValueRef<string> path,
         ReadOnlyMemory<byte> content,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null) =>
-        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name);
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false) =>
+        WriteFile(PlatformProfile<string>.FromValue(path), content, access, name, validateCommand, backup);
 
+    /// <summary>Transforms the current file. Validation and backup use the same contract as WriteFile.</summary>
     public ValueRef<ChangeResult> TransformFile(
         PlatformProfile<string> path,
         Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> transform,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null)
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false)
     {
         ArgumentNullException.ThrowIfNull(transform);
-        return AddTransform(path, (current, _) => transform(current), [], access, name);
+        return AddTransform(path, (current, _) => transform(current), [], access, name, validateCommand, backup);
     }
 
     public ValueRef<ChangeResult> TransformFile<T>(
@@ -72,12 +86,42 @@ public abstract partial class StepBuilder
         ValueRef<T> input,
         Func<ReadOnlyMemory<byte>?, T, ReadOnlyMemory<byte>> transform,
         PlatformProfile<FileAccessSpec>? access = null,
-        string? name = null)
+        string? name = null,
+        string? validateCommand = null,
+        bool backup = false)
     {
         ArgumentNullException.ThrowIfNull(input);
         ArgumentNullException.ThrowIfNull(transform);
-        return AddTransform(path, (current, values) => transform(current, values.Read(input)), [input], access, name);
+        return AddTransform(path, (current, values) => transform(current, values.Read(input)), [input], access, name,
+            validateCommand, backup);
     }
+
+    public ValueRef<ChangeResult> EnsureDirectory(
+        PlatformProfile<string> path,
+        PlatformProfile<FileAccessSpec>? access = null,
+        string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe("Ensure directory", path, value => value),
+            output => new EnsureDirectoryNode(output.Name, path, access, output));
+
+    public ValueRef<ChangeResult> EnsureDirectory(ValueRef<string> path,
+        PlatformProfile<FileAccessSpec>? access = null, string? name = null) =>
+        EnsureDirectory(PlatformProfile<string>.FromValue(path), access, name);
+
+    public ValueRef<ChangeResult> EnsureSymlink(
+        PlatformProfile<string> path,
+        PlatformProfile<string> target,
+        string? name = null) =>
+        AddOutput<ChangeResult>(name, Describe("Ensure symlink", path, value => value),
+            output => new EnsureSymlinkNode(output.Name, path, target, output));
+
+    public ValueRef<ChangeResult> EnsureSymlink(ValueRef<string> path, PlatformProfile<string> target, string? name = null) =>
+        EnsureSymlink(PlatformProfile<string>.FromValue(path), target, name);
+
+    public ValueRef<ChangeResult> EnsureSymlink(PlatformProfile<string> path, ValueRef<string> target, string? name = null) =>
+        EnsureSymlink(path, PlatformProfile<string>.FromValue(target), name);
+
+    public ValueRef<ChangeResult> EnsureSymlink(ValueRef<string> path, ValueRef<string> target, string? name = null) =>
+        EnsureSymlink(PlatformProfile<string>.FromValue(path), PlatformProfile<string>.FromValue(target), name);
 
     public ValueRef<ChangeResult> WriteSecretFile(
         PlatformProfile<string> path,
@@ -142,9 +186,12 @@ public abstract partial class StepBuilder
         Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> transform,
         ImmutableArray<ValueRef> dependencies,
         PlatformProfile<FileAccessSpec>? access,
-        string? name) =>
+        string? name,
+        string? validateCommand,
+        bool backup) =>
         AddOutput<ChangeResult>(name, Describe("Transform file", path, value => value),
-            output => new TransformFileNode(output.Name, path, transform, dependencies, access, output));
+            output => new TransformFileNode(output.Name, path, transform, dependencies, access, output)
+            { ValidateCommand = validateCommand, Backup = backup });
 
     private ValueRef<T> AddOutput<T>(string? name, string defaultName, Func<ValueRef<T>, IrNode> createNode)
     {

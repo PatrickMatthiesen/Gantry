@@ -22,7 +22,8 @@ internal sealed partial class PipelineRun
             if (Planning)
             {
                 RecordPlannedChange(node, host, result.Disposition);
-                MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange);
+                MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange,
+                    knownDirectory: node is EnsureDirectoryNode && result.Disposition == PlanDisposition.Change);
                 RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff);
             }
             else
@@ -61,9 +62,9 @@ internal sealed partial class PipelineRun
                 if (Planning && host.Plan.PendingReboot)
                     throw new DeferredValueException();
                 var path = read.Path.Resolve(host.Os, host);
-                var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
-                if (Planning && (host.Plan.Files.Contains(path) || host.Plan.StoppedService || host.Plan.UnknownEffects))
+                if (Planning && IsProvisional(host, path))
                     throw new DeferredValueException();
+                var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
                 host.Set(read.Output, content);
                 return OperationResult.NoChange;
             case ReadServiceNode read:
@@ -90,12 +91,16 @@ internal sealed partial class PipelineRun
                 host.Set(read.Output, command);
                 return new OperationResult(PlanDisposition.NoChange, summary);
             case WriteFileNode write:
-                return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Select(host.Os),
-                    _ => write.Content.Resolve(host), transform: false).ConfigureAwait(false);
+                return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
+                    _ => write.Content.Resolve(host), transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
-                return await FileOperation(host, transform.Output, transform.Path.Select(host.Os), transform.Access?.Select(host.Os),
-                    current => transform.Transform(current, host), transform: true).ConfigureAwait(false);
+                return await FileOperation(host, transform.Output, transform.Path.Resolve(host.Os, host), transform.Access?.Resolve(host.Os, host),
+                    current => transform.Transform(current, host), transform: true, transform.ValidateCommand, transform.Backup).ConfigureAwait(false);
+            case EnsureDirectoryNode directory:
+                return await EnsureDirectory(host, directory).ConfigureAwait(false);
+            case EnsureSymlinkNode symlink:
+                return await EnsureSymlink(host, symlink).ConfigureAwait(false);
             case WriteSecretFileNode write:
                 return await SecretFile(host, write).ConfigureAwait(false);
             case ServiceEnsureNode ensure:
@@ -243,9 +248,10 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<OperationResult> FileOperation(HostContext host, ValueRef<ChangeResult> output, string path,
-        FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> getDesired, bool transform)
+        FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> getDesired, bool transform,
+        string? validateCommand, bool backup)
     {
-        if (Planning && transform && IsProvisional(host, path))
+        if (Planning && IsProvisional(host, path))
         {
             host.Defer(output);
             return new OperationResult(PlanDisposition.Deferred, "Provisional file comparison. A prior operation can change the file.");
@@ -258,12 +264,16 @@ internal sealed partial class PipelineRun
         var changed = !sameContent || !sameAccess;
         if (Planning)
         {
+            if (changed && current.HasValue && backup)
+            {
+                var backupPath = path + ".bak";
+                if (IsProvisional(host, backupPath))
+                    throw new DeferredValueException();
+                if (await host.ControlSession.StatAsync(backupPath, cancellationToken).ConfigureAwait(false) is
+                    { Kind: not RemoteFileKind.File })
+                    throw new StepException("FILE_BACKUP", "The backup path must name a regular file or be missing.");
+            }
             host.Defer(output);
-            if (IsProvisional(host, path))
-                return new OperationResult(PlanDisposition.Deferred, changed
-                    ? "Provisional file change. A prior operation can change the file."
-                    : "Provisional file comparison. A prior operation can change the file.");
-
             if (!sameContent)
             {
                 var (summary, diff) = FilePlanDiff.Describe(path, current, desired, _redactor);
@@ -275,9 +285,52 @@ internal sealed partial class PipelineRun
         }
 
         if (changed)
-            await ReplaceFile(host, path, desired, access, verifyCurrent: transform, current).ConfigureAwait(false);
+            await ReplaceFile(host, path, desired, access, verifyCurrent: transform, current, validateCommand, backup)
+                .ConfigureAwait(false);
         return SetChange(host, output, changed);
     }
+
+    private async Task<OperationResult> EnsureDirectory(HostContext host, EnsureDirectoryNode node)
+    {
+        var path = RequirePath(node.Path.Resolve(host.Os, host));
+        var access = node.Access?.Resolve(host.Os, host);
+        if (Planning && IsProvisional(host, path))
+            throw new DeferredValueException();
+
+        var created = await host.ControlSession.EnsureDirectoryAsync(path, apply: !Planning, cancellationToken, access)
+            .ConfigureAwait(false);
+        var accessChanged = access is not null && (created ||
+            !await AccessMatches(host, path, access, exists: true).ConfigureAwait(false));
+        if (!Planning && accessChanged)
+            await ApplyAccess(host, path, access!, ownershipFirst: true).ConfigureAwait(false);
+        if (Planning)
+        {
+            // Recursive creation can also create the ancestors. Explicit access changes
+            // can affect descendants even when the directory did not previously exist.
+            if (created)
+                await MarkCreatedDirectories(host, path).ConfigureAwait(false);
+            if (accessChanged)
+                host.Plan.FileTrees.Add(PlanPath(host, path));
+        }
+        return SetChange(host, node.Output, created || accessChanged);
+    }
+
+    private async Task<OperationResult> EnsureSymlink(HostContext host, EnsureSymlinkNode node)
+    {
+        var path = RequirePath(node.Path.Resolve(host.Os, host));
+        var target = RequirePath(node.Target.Resolve(host.Os, host));
+        if (Planning && IsProvisional(host, path))
+            throw new DeferredValueException();
+
+        var parent = PlanParent(host, PlanPath(host, path));
+        var allowMissingParent = Planning && parent is not null && host.Plan.CreatedDirectories.Contains(parent);
+        return SetChange(host, node.Output, await host.ControlSession.EnsureSymlinkAsync(path, target, apply: !Planning,
+            cancellationToken, allowMissingParent)
+            .ConfigureAwait(false));
+    }
+
+    private static string RequirePath(string path) =>
+        string.IsNullOrWhiteSpace(path) ? throw new StepException("FILE_PATH", "Expected a nonblank path.") : path;
 
     private async Task<OperationResult> SecretFile(HostContext host, WriteSecretFileNode node)
     {
@@ -295,6 +348,15 @@ internal sealed partial class PipelineRun
 
         var path = node.Path.Select(host.Os);
         var access = node.Access.Select(host.Os);
+        if (Planning && IsProvisional(host, path))
+        {
+            // Resolve the secret even when the file comparison must wait, so plan still
+            // checks the provider and registers the value for redaction.
+            var deferredLease = await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
+            _activeSecrets.Enqueue((deferredLease, _redactor.Register(deferredLease)));
+            host.Defer(node.Output);
+            return new OperationResult(PlanDisposition.Deferred, "Provisional secret file comparison.");
+        }
         using var current = await host.ControlSession.ReadSecretFileAsync(path, cancellationToken).ConfigureAwait(false);
         var accessMatches = await AccessMatches(host, path, access, current is not null).ConfigureAwait(false);
         var lease = await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
@@ -303,10 +365,8 @@ internal sealed partial class PipelineRun
         if (Planning)
         {
             host.Defer(node.Output);
-            return IsProvisional(host, path)
-                ? new OperationResult(PlanDisposition.Deferred, "Provisional secret file comparison.")
-                : new OperationResult(changed ? PlanDisposition.Change : PlanDisposition.NoChange,
-                    changed ? "Secret file or its permissions need updating." : null);
+            return new OperationResult(changed ? PlanDisposition.Change : PlanDisposition.NoChange,
+                changed ? "Secret file or its permissions need updating." : null);
         }
 
         if (changed)
@@ -315,7 +375,7 @@ internal sealed partial class PipelineRun
     }
 
     private async Task ReplaceFile(HostContext host, string path, ReadOnlyMemory<byte> desired, FileAccessSpec? access,
-        bool verifyCurrent = false, ReadOnlyMemory<byte>? current = null)
+        bool verifyCurrent = false, ReadOnlyMemory<byte>? current = null, string? validateCommand = null, bool backup = false)
     {
         var session = host.ControlSession;
         if (access is PosixFileAccess posix && (posix.Owner is not null || posix.Group is not null) &&
@@ -327,6 +387,15 @@ internal sealed partial class PipelineRun
         try
         {
             await session.StageFileAsync(stage, desired, cancellationToken).ConfigureAwait(false);
+            if (validateCommand is not null)
+            {
+                var validation = await session.ValidateStagedFileAsync(stage, validateCommand, cancellationToken).ConfigureAwait(false);
+                if (validation.ExitCode != 0)
+                    throw new StepException("FILE_VALIDATION", "The staged file validator returned a nonzero exit code.");
+                var validatedContent = await session.ReadFileAsync(stage, cancellationToken).ConfigureAwait(false);
+                if (validatedContent is not { } bytes || !bytes.Span.SequenceEqual(desired.Span))
+                    throw new StepException("FILE_VALIDATION", "The staged file validator removed or modified the requested content.");
+            }
             if (access is not null)
                 await ApplyAccess(host, stage, access).ConfigureAwait(false);
             else if (host.Os == TargetOs.Linux &&
@@ -341,7 +410,7 @@ internal sealed partial class PipelineRun
                 ? new FileRevision(current.HasValue ? Convert.ToHexString(SHA256.HashData(current.Value.Span)) : null)
                 : null;
             published = await session.PublishStagedFileAsync(stage, path, expected, preserveStagedAccess: access is NtfsFileAccess,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken, backup).ConfigureAwait(false);
             if (!published)
                 throw new StepException("FILE_CHANGED", "The target file changed while the transform was staged.");
         }
@@ -392,8 +461,7 @@ internal sealed partial class PipelineRun
                 var identity = await RunCommand(host, TargetCommands.PosixIdentity(path), "FILE_ACCESS",
                     "Could not read file ownership.").ConfigureAwait(false);
                 var lines = TableLines(identity.StandardOutput);
-                return lines.Length == 2 && (posix.Owner is null || posix.Owner == lines[0]) &&
-                    (posix.Group is null || posix.Group == lines[1]);
+                return TargetCommands.PosixIdentityMatches(lines, posix);
             case NtfsFileAccess ntfs:
                 var result = await RunCommand(host, TargetCommands.CheckNtfs(path, ntfs), "FILE_ACCESS",
                     "Could not read file permissions.").ConfigureAwait(false);
@@ -403,15 +471,18 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task ApplyAccess(HostContext host, string path, FileAccessSpec access)
+    private async Task ApplyAccess(HostContext host, string path, FileAccessSpec access, bool ownershipFirst = false)
     {
         switch (access)
         {
             case PosixFileAccess posix:
-                await host.ControlSession.ChmodAsync(path, posix.Mode, cancellationToken).ConfigureAwait(false);
+                if (!ownershipFirst)
+                    await host.ControlSession.ChmodAsync(path, posix.Mode, cancellationToken).ConfigureAwait(false);
                 if (posix.Owner is not null || posix.Group is not null)
                     await RunCommand(host, TargetCommands.SetPosixIdentity(path, posix), "FILE_ACCESS",
                         "Could not set file ownership.").ConfigureAwait(false);
+                if (ownershipFirst)
+                    await host.ControlSession.ChmodAsync(path, posix.Mode, cancellationToken).ConfigureAwait(false);
                 break;
             case NtfsFileAccess ntfs:
                 await RunCommand(host, TargetCommands.SetNtfs(path, ntfs), "FILE_ACCESS",
@@ -659,15 +730,21 @@ internal sealed partial class PipelineRun
         return changed ? OperationResult.Change : OperationResult.NoChange;
     }
 
-    private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true)
+    private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true, bool knownDirectory = false)
     {
         switch (node)
         {
             case WriteFileNode write:
-                MarkFileProfile(write.Path);
+                MarkFileProfile(write.Path, backup: write.Backup);
                 break;
             case TransformFileNode transform:
-                MarkFile(transform.Path.Select(host.Os));
+                MarkFileProfile(transform.Path, backup: transform.Backup);
+                break;
+            case EnsureDirectoryNode directory:
+                MarkFileProfile(directory.Path, preserveCreatedDirectory: knownDirectory, possibleParents: !knownDirectory);
+                break;
+            case EnsureSymlinkNode symlink:
+                MarkFileProfile(symlink.Path, changesTree: true);
                 break;
             case WriteSecretFileNode secret:
                 MarkFile(secret.Path.Select(host.Os));
@@ -696,7 +773,8 @@ internal sealed partial class PipelineRun
                 break;
         }
 
-        void MarkFileProfile(PlatformProfile<string> path)
+        void MarkFileProfile(PlatformProfile<string> path, bool backup = false, bool changesTree = false,
+            bool preserveCreatedDirectory = false, bool possibleParents = false)
         {
             if (!potentiallyChanged || path.Reference is { } reference && !host.CanRead(reference))
             {
@@ -705,14 +783,40 @@ internal sealed partial class PipelineRun
                 return;
             }
 
-            MarkFile(path.Resolve(host.Os, host));
+            var resolved = path.Resolve(host.Os, host);
+            MarkFile(resolved, preserveCreatedDirectory);
+            if (possibleParents)
+            {
+                // A deferred recursive directory operation may create any missing ancestor.
+                // Do not inspect the target while recording a deferred block.
+                for (var parent = PlanParent(host, PlanPath(host, resolved)); parent is not null;
+                     parent = PlanParent(host, parent))
+                {
+                    if (host.Plan.CreatedDirectories.Contains(parent))
+                        break;
+                    host.Plan.Files.Add(parent);
+                }
+            }
+            if (backup)
+            {
+                var backupPath = PlanPath(host, resolved + ".bak");
+                host.Plan.Files.Add(backupPath);
+                host.Plan.CreatedDirectories.Remove(backupPath);
+            }
+            if (changesTree)
+                host.Plan.FileTrees.Add(PlanPath(host, resolved));
         }
 
-        void MarkFile(string path)
+        void MarkFile(string path, bool preserveCreatedDirectory = false)
         {
             host.Plan.Mutations++;
             if (potentiallyChanged)
-                host.Plan.Files.Add(path);
+            {
+                var plannedPath = PlanPath(host, path);
+                host.Plan.Files.Add(plannedPath);
+                if (!preserveCreatedDirectory)
+                    host.Plan.CreatedDirectories.Remove(plannedPath);
+            }
         }
 
         void MarkService(ServiceSpec service, bool stops)
@@ -727,7 +831,58 @@ internal sealed partial class PipelineRun
     }
 
     private static bool IsProvisional(HostContext host, string path) =>
-        host.Plan.StoppedService || host.Plan.UnknownEffects || host.Plan.Files.Contains(path);
+        host.Plan.StoppedService || host.Plan.UnknownEffects || IsPathProvisional(host, path);
+
+    private static bool IsPathProvisional(HostContext host, string path)
+    {
+        path = PlanPath(host, path);
+        var comparison = host.Os == TargetOs.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return host.Plan.Files.Contains(path) ||
+            host.Plan.FileTrees.Any(IsAncestor) ||
+            host.Plan.Files.Any(file => !host.Plan.CreatedDirectories.Contains(file) && IsAncestor(file));
+
+        bool IsAncestor(string candidate) => path.StartsWith(candidate.TrimEnd('/') + "/", comparison);
+    }
+
+    private static string PlanPath(HostContext host, string path)
+    {
+        if (host.Os == TargetOs.Windows)
+        {
+            path = path.Replace('\\', '/');
+            // Windows transport accepts both drive-qualified and SFTP drive paths.
+            if (path.Length >= 4 && path[0] == '/' && char.IsAsciiLetter(path[1]) && path[2..4] == ":/")
+                path = path[1..];
+        }
+        var absolute = path.StartsWith('/');
+        var normalized = string.Join('/', path.Split('/').Where(component => component is not ("" or ".")));
+        if (host.Os == TargetOs.Windows && normalized.Length == 2 && normalized[1] == ':' &&
+            path.Length >= 3 && path[2] == '/')
+            return normalized + "/";
+        return absolute ? "/" + normalized : normalized.Length == 0 ? "." : normalized;
+    }
+
+    private static string? PlanParent(HostContext host, string path)
+    {
+        var separator = path.LastIndexOf('/');
+        if (separator <= 0 || host.Os == TargetOs.Windows && separator == 2 && path[1] == ':')
+            return null; // The current directory or a filesystem root is not a planned creation.
+        return path[..separator];
+    }
+
+    private async Task MarkCreatedDirectories(HostContext host, string path)
+    {
+        path = PlanPath(host, path);
+        var missing = new List<string> { path };
+        for (var parent = PlanParent(host, path); parent is not null; parent = PlanParent(host, parent))
+        {
+            if (host.Plan.CreatedDirectories.Contains(parent) ||
+                await host.ControlSession.StatAsync(parent, cancellationToken).ConfigureAwait(false) is not null)
+                break;
+            missing.Add(parent);
+        }
+        host.Plan.CreatedDirectories.UnionWith(missing);
+        host.Plan.Files.UnionWith(missing);
+    }
 
     private static string[] TableLines(string text) =>
         text.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
@@ -744,6 +899,8 @@ internal sealed partial class PipelineRun
         ReadExecNode read => read.Output,
         WriteFileNode write => write.Output,
         TransformFileNode transform => transform.Output,
+        EnsureDirectoryNode directory => directory.Output,
+        EnsureSymlinkNode symlink => symlink.Output,
         WriteSecretFileNode secret => secret.Output,
         ServiceEnsureNode ensure => ensure.Output,
         ServiceActionNode action => action.Output,

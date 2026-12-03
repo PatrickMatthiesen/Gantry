@@ -17,15 +17,16 @@ internal sealed partial class PipelineRun
         if (string.IsNullOrWhiteSpace(destination) || host.Os == TargetOs.Windows && destination.EndsWith(':'))
             throw new StepException("ARTIFACT_DESTINATION", "The artifact destination must name a file or directory below the root.");
 
-        var digest = artifact.Extract
-            ? await ReadReceipt(host, receipt).ConfigureAwait(false)
-            : await ReadDigest(host, destination).ConfigureAwait(false);
-        var changed = !DigestMatches(digest, artifact.Sha256);
         if (Planning && IsProvisional(host, destination))
         {
             host.Defer(output);
             return new OperationResult(PlanDisposition.Deferred, "Provisional artifact comparison.");
         }
+
+        var digest = artifact.Extract
+            ? await ReadReceipt(host, receipt).ConfigureAwait(false)
+            : await ReadDigest(host, destination).ConfigureAwait(false);
+        var changed = !DigestMatches(digest, artifact.Sha256);
         if (Planning || !changed)
             return SetChange(host, output, changed);
 
