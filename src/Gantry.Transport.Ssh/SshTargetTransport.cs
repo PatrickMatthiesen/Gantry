@@ -100,7 +100,11 @@ public sealed class SshTargetTransport : ITargetTransport
         }
         catch
         {
-            SshTargetSession.DisposeConnections(sftp, ssh, bastion, forward);
+            try { SshTargetSession.DisposeConnections(sftp, ssh, bastion, forward); }
+            catch (Exception error) when (SshTargetSession.IsExpectedCleanupFailure(error))
+            {
+                // Keep the original connection failure, including authentication and host-key errors.
+            }
             throw;
         }
     }
@@ -172,7 +176,11 @@ public sealed class SshTargetTransport : ITargetTransport
         }
         catch
         {
-            await channel.DisposeAsync().ConfigureAwait(false);
+            try { await channel.DisposeAsync().ConfigureAwait(false); }
+            catch (Exception error) when (SshTargetSession.IsExpectedCleanupFailure(error))
+            {
+                // Keep the original initialization failure.
+            }
             throw;
         }
     }

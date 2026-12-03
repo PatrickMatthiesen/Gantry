@@ -108,6 +108,21 @@ public abstract partial class StepBuilder
         AddOutput<ChangeResult>(name, Describe($"{action} service", service, spec => spec.Name),
             output => new ServiceActionNode(output.Name, service, action, output));
 
+    /// <summary>Reboots the target if any supplied trigger changed, or unconditionally when no trigger list is supplied.</summary>
+    /// <remarks>Use outside named sessions. Reboot invalidates the root shell state.</remarks>
+    public ValueRef<ChangeResult> Reboot(
+        IEnumerable<ValueRef<ChangeResult>>? ifChanged = null,
+        TimeSpan? timeout = null,
+        string? name = null)
+    {
+        var duration = timeout ?? TimeSpan.FromMinutes(5);
+        if (duration <= TimeSpan.Zero || duration > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Expected a positive timer-compatible timeout.");
+
+        return AddOutput<ChangeResult>(name, "Reboot",
+            output => new RebootNode(output.Name, ifChanged?.ToImmutableArray(), duration, output));
+    }
+
     public ValueRef<ChangeResult> ArtifactInstall(PlatformProfile<ArtifactSpec> artifact, string? name = null) =>
         AddOutput<ChangeResult>(name, Describe("Install artifact", artifact, spec => spec.Destination),
             output => new ArtifactInstallNode(output.Name, artifact, output));

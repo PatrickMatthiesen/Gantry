@@ -240,7 +240,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
-            HashSet<ValueRef> defined, string scope, TargetSelection selection)
+            HashSet<ValueRef> defined, string scope, TargetSelection selection, bool inSession = false)
         {
             foreach (var node in nodes)
             {
@@ -269,8 +269,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
                         var inherited = selected.All(target => targets.Any(parent => parent.Id == target.Id))
                             ? defined : [];
-                        Block(nested.Body, selected, new HashSet<ValueRef>(inherited), path, selection);
-                        Rescue(nested.OnFailure, selected, inherited, path, selection);
+                        Block(nested.Body, selected, new HashSet<ValueRef>(inherited), path, selection, inSession);
+                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession);
                         break;
                     case SessionNode session:
                         if (session.Shell is { } shell)
@@ -282,14 +282,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             }
                         }
                         var sessionValues = new HashSet<ValueRef>(defined);
-                        Block(session.Init, targets, sessionValues, $"{path} / Init", selection);
-                        Block(session.Body, targets, sessionValues, path, selection);
-                        Rescue(session.OnFailure, targets, defined, path, selection);
+                        Block(session.Init, targets, sessionValues, $"{path} / Init", selection, inSession: true);
+                        Block(session.Body, targets, sessionValues, path, selection, inSession: true);
+                        Rescue(session.OnFailure, targets, defined, path, selection, inSession: true);
                         break;
                     case WhenNode conditional:
                         Operand(conditional.Condition);
-                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection);
-                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection);
+                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection, inSession);
+                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection, inSession);
                         break;
                     case AssertNode assertion:
                         Operand(assertion.Condition);
@@ -340,6 +340,15 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case ServiceActionNode action:
                         Profile(action.Service);
                         Define(action.Output);
+                        break;
+                    case RebootNode reboot:
+                        if (inSession)
+                            Error("REBOOT_IN_SESSION", $"{path} cannot reboot inside a named session. Move the reboot outside the session.");
+                        if (reboot.IfChanged is not null)
+                            Dependencies(reboot.IfChanged);
+                        if (reboot.Timeout <= TimeSpan.Zero || reboot.Timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+                            Error("REBOOT_TIMEOUT", $"{path} requires a positive timer-compatible timeout.");
+                        Define(reboot.Output);
                         break;
                     case ArtifactInstallNode install:
                         Profile(install.Artifact);
@@ -427,10 +436,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Rescue(FailurePolicy failure, IReadOnlyList<TargetHost> targets, HashSet<ValueRef> defined,
-            string scope, TargetSelection selection)
+            string scope, TargetSelection selection, bool inSession)
         {
             if (failure is FailurePolicy.Rescue rescue)
-                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection);
+                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection, inSession);
         }
 
         private void CheckSecret(SecretRef? reference, string context, ConfigOrigin? origin)

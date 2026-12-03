@@ -94,6 +94,12 @@ public sealed record ServiceActionNode(
     ServiceAction Action,
     ValueRef<ChangeResult> Output) : IrNode(Name);
 
+public sealed record RebootNode(
+    string Name,
+    IReadOnlyList<ValueRef<ChangeResult>>? IfChanged,
+    TimeSpan Timeout,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
 /// <summary>Installs a user-specified artifact with a pinned SHA-256 digest.</summary>
 public sealed record ArtifactSpec(Uri Source, string Sha256, string Destination, bool Extract = false);
 
