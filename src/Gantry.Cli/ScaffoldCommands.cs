@@ -20,7 +20,7 @@ internal static class ScaffoldCommands
             branch.AddCommand<NewProjectCommand>("project").WithDescription("Create and register a project.").WithData(runtime);
             branch.AddCommand<NewModuleCommand>("module").WithDescription("Create a reusable module.").WithData(runtime);
         });
-        config.AddCommand<AddPackageCommand>("add").WithDescription("Add or update a NuGet package in gantry.cs.")
+        config.AddCommand<AddPackageCommand>("add").WithDescription("Add or update a NuGet package in the solution host.")
             .WithData(runtime);
 
         if (args is ["init" or "new" or "add", ..] && args.Contains("--json", StringComparer.Ordinal))

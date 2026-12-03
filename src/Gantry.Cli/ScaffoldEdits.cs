@@ -67,16 +67,24 @@ internal static partial class ScaffoldEdits
         throw new InvalidOperationException("Could not locate the 'projects' list in the manifest.");
     }
 
-    public static string? RegisterPipeline(string host, string name, string registration)
+    public static string? RegisterPipeline(string host, string name, string builder, string registration,
+        string hostDisplayName = "gantry.cs")
     {
         var root = CSharpSyntaxTree.ParseText(host, HostParseOptions).GetCompilationUnitRoot();
-        if (root.DescendantNodes().OfType<InvocationExpressionSyntax>().Any(call =>
-            call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "AddPipeline" } &&
-            call.ArgumentList.Arguments.Any(argument =>
-                (argument.NameColon?.Name.Identifier.ValueText == "name" ||
-                 argument == call.ArgumentList.Arguments[0] && argument.NameColon is null) &&
-                argument.Expression is LiteralExpressionSyntax literal && literal.Token.ValueText == name)))
-            return host;
+        var matching = root.DescendantNodes().OfType<InvocationExpressionSyntax>()
+            .Where(call =>
+                call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "AddPipeline" } &&
+                TryGetStringArgument(call.ArgumentList, "name", 0, out var existingName) &&
+                string.Equals(existingName, name, StringComparison.Ordinal))
+            .ToArray();
+        if (matching.Length > 0)
+        {
+            if (matching.Length == 1 && IsMatchingRegistration(matching[0].ArgumentList, name, builder))
+                return host;
+
+            throw new InvalidOperationException(
+                $"Pipeline '{name}' is already registered in '{hostDisplayName}' for a different builder or project. Remove or rename the existing registration first.");
+        }
 
         var entryPoints = root.Members.OfType<GlobalStatementSyntax>()
             .Select(global => global.Statement switch
@@ -100,6 +108,46 @@ internal static partial class ScaffoldEdits
         var indent = host[lineStart..position];
         var insertion = indent.All(char.IsWhiteSpace) ? registration + NewLine(host) + indent : registration;
         return host.Insert(position, insertion);
+    }
+
+    private static bool IsMatchingRegistration(ArgumentListSyntax arguments, string name, string builder)
+    {
+        if (!TryGetStringArgument(arguments, "project", 2, out var existingProject) ||
+            !string.Equals(existingProject, name, StringComparison.Ordinal))
+            return false;
+
+        var buildArg = FindArgument(arguments, "build", 1);
+        if (buildArg is null)
+            return false;
+
+        var buildText = buildArg.Expression.WithoutTrivia().ToString();
+        return string.Equals(buildText, builder, StringComparison.Ordinal);
+    }
+
+    private static bool TryGetStringArgument(ArgumentListSyntax arguments, string parameterName, int position, out string value)
+    {
+        if (FindArgument(arguments, parameterName, position)?.Expression is LiteralExpressionSyntax literal &&
+            literal.IsKind(SyntaxKind.StringLiteralExpression))
+        {
+            value = literal.Token.ValueText;
+            return true;
+        }
+
+        value = "";
+        return false;
+    }
+
+    private static ArgumentSyntax? FindArgument(ArgumentListSyntax arguments, string parameterName, int position)
+    {
+        foreach (var argument in arguments.Arguments)
+        {
+            if (argument.NameColon?.Name.Identifier.ValueText == parameterName)
+                return argument;
+        }
+
+        return position < arguments.Arguments.Count && arguments.Arguments[position].NameColon is null
+            ? arguments.Arguments[position]
+            : null;
     }
 
     private static bool IsHostBuilder(ExpressionSyntax expression, CompilationUnitSyntax root)
