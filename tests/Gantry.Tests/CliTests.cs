@@ -268,6 +268,27 @@ public sealed class CliTests
     }
 
     [Fact]
+    public void CheckAllSpectreOutputEscapesDynamicTextAndKeepsWarningsSuccessful()
+    {
+        using var output = new StringWriter();
+        var console = ConsoleFor(output);
+        console.Profile.Width = 200;
+        var renderer = new SpectreRenderer(console);
+        renderer.RenderCheckAll([new CheckAllEntry("pipe[one]", "env[two]", new CheckResult([
+            new Diagnostic("WARN", DiagnosticSeverity.Warning, "Unexpected [value]\u001b", Suggestion: "Use [other]."),
+            new Diagnostic("INFO", DiagnosticSeverity.Info, "More details.")]))], TimeSpan.Zero, null);
+
+        var result = output.ToString();
+        Assert.Contains("pipe[one]", result);
+        Assert.Contains("env[two]", result);
+        Assert.Contains("warning WARN Unexpected [value]", result);
+        Assert.Contains("Use [other].", result);
+        Assert.Contains("info INFO More details.", result);
+        Assert.False(result.Contains('\u001b'));
+        Assert.Contains("1 passed, 0 failed", result);
+    }
+
+    [Fact]
     public void SpectreOutputIncludesDiagnosticsDiffsHostsAndStreamingDurations()
     {
         using var output = new StringWriter();

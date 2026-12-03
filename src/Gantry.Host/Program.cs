@@ -75,7 +75,7 @@ public static class Program
                     return 1;
                 });
             }
-            config.AddCommand<CheckCommand>("check").WithDescription("Validate a pipeline locally.").WithData(runtime);
+            config.AddCommand<CheckCommand>("check").WithDescription("Validate a pipeline locally, or use --all to check every pipeline and environment.").WithData(runtime);
             config.AddCommand<ShowCommand>("show").WithDescription("Show the resolved pipeline and its targets.").WithData(runtime);
             config.AddCommand<PlanCommand>("plan").WithDescription("Preview pipeline changes.").WithData(runtime);
             config.AddCommand<ApplyCommand>("apply").WithDescription("Run a pipeline.").WithData(runtime);

@@ -39,6 +39,26 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         Summary("Check", result.Succeeded, $"{result.Diagnostics.Count} diagnostic(s)", elapsed);
     }
 
+    internal void RenderCheckAll(IReadOnlyList<CheckAllEntry> entries, TimeSpan elapsed, string? solutionDirectory)
+    {
+        var table = new Table().SimpleBorder().AddColumns("Pipeline", "Environment", "Status", "Diagnostics");
+        foreach (var entry in entries)
+        {
+            var diagnostics = entry.Result.Diagnostics.Select(item =>
+            {
+                var suggestion = item.Suggestion is null ? "" : $"\n[grey]{Escape(item.Suggestion)}[/]";
+                return FormatDiagnostic(item, solutionDirectory) + suggestion;
+            });
+            table.AddRow(Escape(entry.Pipeline), Escape(entry.Environment),
+                entry.Result.Succeeded ? "[green]ok[/]" : "[red]failed[/]",
+                entry.Result.Diagnostics.Count == 0 ? "[grey]none[/]" : string.Join("\n", diagnostics));
+        }
+        console.Write(table);
+
+        var passed = entries.Count(entry => entry.Result.Succeeded);
+        Summary("Check all", passed == entries.Count, $"{passed} passed, {entries.Count - passed} failed", elapsed);
+    }
+
     public void Render(PlanResult result, TimeSpan elapsed)
     {
         RenderTree("Plan", result.Steps, step => step.Path, step => step.TargetId, step =>
@@ -233,17 +253,25 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
     {
         foreach (var item in diagnostics)
         {
-            var (severity, color) = item.Severity switch
-            {
-                DiagnosticSeverity.Error => ("error", "red"),
-                DiagnosticSeverity.Warning => ("warning", "yellow"),
-                _ => ("info", "grey")
-            };
-            var location = item.FilePath is null ? "" : $"{Escape(item.FilePath)}{(item.Line is { } line ? $":{line}" : "")} ";
-            console.MarkupLine($"{location}[{color}]{severity}[/] {Escape(item.Code)} {Escape(item.Message)}");
+            console.MarkupLine(FormatDiagnostic(item));
             if (item.Suggestion is { } suggestion)
                 console.MarkupLine($"  [grey]{Escape(suggestion)}[/]");
         }
+    }
+
+    private static string FormatDiagnostic(Diagnostic item, string? solutionDirectory = null)
+    {
+        var (severity, color) = item.Severity switch
+        {
+            DiagnosticSeverity.Error => ("error", "red"),
+            DiagnosticSeverity.Warning => ("warning", "yellow"),
+            _ => ("info", "grey")
+        };
+        var path = item.FilePath;
+        if (path is not null && solutionDirectory is not null && Path.IsPathFullyQualified(path))
+            path = Path.GetRelativePath(solutionDirectory, path);
+        var location = path is null ? "" : $"{Escape(path)}{(item.Line is { } line ? $":{line}" : "")} ";
+        return $"{location}[{color}]{severity}[/] {Escape(item.Code)} {Escape(item.Message)}";
     }
 
     private void Summary(string title, bool succeeded, string status, TimeSpan elapsed) =>

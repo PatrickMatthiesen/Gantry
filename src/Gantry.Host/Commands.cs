@@ -40,6 +40,9 @@ internal sealed class ShowOptions : PipelineOptions;
 
 internal sealed class CheckOptions : PipelineOptions
 {
+    [CommandOption("--all")]
+    public bool All { get; init; }
+
     [CommandOption("--explain")]
     public bool Explain { get; init; }
 }
@@ -88,6 +91,8 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
 
 internal sealed record PipelineRegistration(
     string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
+
+internal sealed record CheckAllEntry(string Pipeline, string Environment, CheckResult Result);
 
 internal sealed class CommandRuntime(
     IGantryServiceFactory factory, GantryServiceFactory offlineFactory, IAnsiConsole console, TextWriter output,
@@ -145,9 +150,28 @@ internal sealed class CommandRuntime(
 
         try
         {
+            if (settings is CheckOptions { All: true } all)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (all.PipelineArgument is not null || all.Pipeline is not null || all.Target is not null || all.Explain)
+                    return RenderFailure(new Diagnostic("CHECK_ALL_CONFLICT", DiagnosticSeverity.Error,
+                        "--all cannot be combined with a pipeline argument, --pipeline, --target, or --explain.",
+                        Suggestion: "Remove those arguments to check all pipelines, or omit --all to check one pipeline."));
+            }
+
             var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
             solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
             var solution = _loader.Load(solutionPath);
+            if (settings is CheckOptions { All: true })
+            {
+                var entries = await CheckAllAsync(solution, solutionPath, settings.Environment, cancellationToken);
+                if (settings.Json)
+                    json.RenderCheckAll(entries, stopwatch.Elapsed);
+                else
+                    terminal.RenderCheckAll(entries, stopwatch.Elapsed, solutionDirectory);
+                return entries.All(entry => entry.Result.Succeeded) ? 0 : 1;
+            }
+
             var resolution = CliContextResolver.ResolveEnvironment(solution, solutionPath, settings.Environment,
                 Environment.GetEnvironmentVariable("GANTRY_ENV"), settings.Target);
             var environment = resolution.Environment;
@@ -169,26 +193,9 @@ internal sealed class CommandRuntime(
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
 
-            if (registration.Project is { } project)
-                environment = environment.ProjectConfigs.GetValueOrDefault(project) ?? environment;
-            if (registration.Schema is { } schema)
-            {
-                var validated = PipelineChecker.ValidateInputs(environment, schema);
-                if (!validated.IsValid)
-                    return RenderDiagnostics(validated.Diagnostics);
-            }
-            Pipeline pipeline;
-            try
-            {
-                pipeline = registration.Build(environment.Inputs);
-                if (registration.Schema is { } registeredSchema)
-                    pipeline = pipeline with { Inputs = registeredSchema };
-            }
-            catch (PipelineInputException exception)
-            {
-                return RenderFailure(PipelineChecker.InvalidInput(environment, exception.Input, exception.Message));
-            }
-            var request = new EngineRequest(pipeline, environment) { TargetFilter = settings.Target };
+            var request = PrepareRequest(registration, environment, settings.Target, out var diagnostics);
+            if (request is null)
+                return RenderDiagnostics(diagnostics);
             if (show)
             {
                 var check = offlineFactory.Check(request, cancellationToken);
@@ -204,7 +211,7 @@ internal sealed class CommandRuntime(
             }
 
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
-            var engine = factory.Create(environment, skipSecrets);
+            var engine = factory.Create(request.Environment, skipSecrets);
 
             switch (phase)
             {
@@ -242,7 +249,7 @@ internal sealed class CommandRuntime(
 
         int Render(CheckResult result)
         {
-            var explain = settings is CheckOptions { Explain: true };
+            var explain = settings is CheckOptions { Explain: true, All: false };
             if (show && settings.Json)
                 json.RenderShowFailure(result.Diagnostics, stopwatch.Elapsed);
             else if (show)
@@ -270,6 +277,86 @@ internal sealed class CommandRuntime(
             else
                 terminal.Render(result, stopwatch.Elapsed, includeSteps: !progress.RenderedStep);
             return result.Succeeded ? 0 : 1;
+        }
+    }
+
+    private async Task<IReadOnlyList<CheckAllEntry>> CheckAllAsync(SolutionManifest solution, string solutionPath,
+        string? explicitEnvironment, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        IReadOnlyList<EnvironmentConfig> environments = explicitEnvironment is null
+            ? solution.Environments
+            : [CliContextResolver.ResolveEnvironment(solution, solutionPath, explicitEnvironment, null, null).Environment];
+        if (environments.Count == 0)
+            throw new CliDiagnosticException(new Diagnostic("CHECK_ALL_NO_ENVIRONMENTS", DiagnosticSeverity.Error,
+                "The solution does not contain any environments.", solutionPath,
+                Suggestion: "Add an environment to the solution."));
+
+        var registry = PipelineFactories(solution);
+        if (registry.Count == 0)
+            throw new CliDiagnosticException(new Diagnostic("CHECK_ALL_NO_PIPELINES", DiagnosticSeverity.Error,
+                "The solution does not contain any registered pipelines.", solutionPath,
+                Suggestion: "Add a pipeline project or register a pipeline."));
+
+        var entries = new List<CheckAllEntry>();
+        foreach (var (name, registration) in registry.OrderBy(entry => entry.Key, StringComparer.Ordinal))
+        foreach (var environment in environments.OrderBy(environment => environment.Name, StringComparer.Ordinal))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            CheckResult result;
+            try
+            {
+                var request = PrepareRequest(registration, environment, null, out var diagnostics);
+                result = request is null
+                    ? new CheckResult(diagnostics)
+                    : await factory.Create(request.Environment, false).CheckAsync(request, cancellationToken);
+            }
+            catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
+            {
+                result = new CheckResult([exception is CliDiagnosticException cli
+                    ? cli.Diagnostic : ((SolutionLoadException)exception).Diagnostic]);
+            }
+            catch (Exception)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result = new CheckResult([new Diagnostic("RUN_FAILED", DiagnosticSeverity.Error,
+                    "Gantry could not complete the operation.")]);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            entries.Add(new CheckAllEntry(name, environment.Name, result));
+        }
+
+        return entries;
+    }
+
+    private static EngineRequest? PrepareRequest(PipelineRegistration registration, EnvironmentConfig environment,
+        string? targetFilter, out IReadOnlyList<Diagnostic> diagnostics)
+    {
+        if (registration.Project is { } project)
+            environment = environment.ProjectConfigs.GetValueOrDefault(project) ?? environment;
+        if (registration.Schema is { } schema)
+        {
+            var validated = PipelineChecker.ValidateInputs(environment, schema);
+            if (!validated.IsValid)
+            {
+                diagnostics = validated.Diagnostics;
+                return null;
+            }
+        }
+
+        try
+        {
+            var pipeline = registration.Build(environment.Inputs);
+            if (registration.Schema is { } registeredSchema)
+                pipeline = pipeline with { Inputs = registeredSchema };
+            diagnostics = [];
+            return new EngineRequest(pipeline, environment) { TargetFilter = targetFilter };
+        }
+        catch (PipelineInputException exception)
+        {
+            diagnostics = [PipelineChecker.InvalidInput(environment, exception.Input, exception.Message)];
+            return null;
         }
     }
 
