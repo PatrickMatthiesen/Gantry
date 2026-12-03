@@ -442,16 +442,21 @@ internal sealed partial class PipelineRun(
     }
 
     private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null)
+        TimeSpan? duration = null, string? diff = null)
     {
-        PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(host.Id), RedactPath(path), disposition, RedactText(summary)));
-        Report(ExecutionEventKind.StepCompleted, path, host.Id, duration: duration, disposition: disposition);
+        PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(host.Id), RedactPath(path), disposition, RedactText(summary))
+        {
+            Diff = diff
+        });
+        Report(ExecutionEventKind.StepCompleted, path, host.Id, duration: duration, disposition: disposition, summary: summary,
+            diff: diff);
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
-        TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null) =>
+        TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null,
+        string? diff = null) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
-            diagnostic, disposition) { Summary = RedactText(summary) });
+            diagnostic, disposition) { Summary = RedactText(summary), Diff = diff });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
 

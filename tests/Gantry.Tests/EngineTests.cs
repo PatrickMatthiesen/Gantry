@@ -166,6 +166,246 @@ public sealed class EngineTests
     }
 
     [Fact]
+    public async Task PlanReportsTextDiffsOnlyForNonProvisionalContentChanges()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Files["/update"] = Bytes("keep\nold\nkeep again\n");
+        host.Files["/same"] = Bytes("same\n");
+        host.Files["/permissions"] = Bytes("unchanged\n");
+        host.Modes["/permissions"] = UnixFileMode.UserRead;
+        host.Files["/transform"] = Bytes("before\n");
+        var pipeline = PipelineBuilder.Build("diffs", graph =>
+        {
+            graph.WriteFile(graph.Platform.Linux("/create"), Bytes("created\n"), name: "Create");
+            graph.WriteFile(graph.Platform.Linux("/update"), Bytes("keep\nnew\nkeep again\n"), name: "Update");
+            graph.WriteFile(graph.Platform.Linux("/same"), Bytes("same\n"), name: "Same");
+            graph.WriteFile(graph.Platform.Linux("/permissions"), Bytes("unchanged\n"),
+                graph.Platform.Linux(Private), name: "Permissions");
+            graph.TransformFile(graph.Platform.Linux("/transform"), _ => Bytes("after\n"), name: "Transform");
+            graph.WriteFile(graph.Platform.Linux("/create"), Bytes("later\n"), name: "Deferred write");
+            graph.TransformFile(graph.Platform.Linux("/create"), _ => Bytes("later still\n"), name: "Deferred transform");
+        });
+        var events = new RecordedEvents();
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        var steps = plan.Steps.ToDictionary(step => step.Path[^1]);
+        Assert.Equal(PlanDisposition.Change, steps["Create"].Disposition);
+        Assert.Equal("File content changes from 0 to 8 bytes.", steps["Create"].Summary);
+        Assert.StartsWith("--- /dev/null\n+++ /create\n@@ -0,0 +1 @@", steps["Create"].Diff);
+        Assert.Contains("+created", steps["Create"].Diff);
+        Assert.Equal(PlanDisposition.Change, steps["Update"].Disposition);
+        Assert.Equal("File content changes from 20 to 20 bytes.", steps["Update"].Summary);
+        Assert.StartsWith("--- /update\n+++ /update\n@@ -1,3 +1,3 @@", steps["Update"].Diff);
+        Assert.Contains("-old", steps["Update"].Diff);
+        Assert.Contains("+new", steps["Update"].Diff);
+        Assert.Contains(" keep", steps["Update"].Diff);
+        Assert.Contains("@@", steps["Update"].Diff);
+        Assert.Equal(PlanDisposition.Change, steps["Transform"].Disposition);
+        Assert.Contains("-before", steps["Transform"].Diff);
+        Assert.Contains("+after", steps["Transform"].Diff);
+        Assert.Equal(PlanDisposition.NoChange, steps["Same"].Disposition);
+        Assert.Equal(PlanDisposition.Change, steps["Permissions"].Disposition);
+        Assert.Equal("File permissions change.", steps["Permissions"].Summary);
+        Assert.Equal(PlanDisposition.Deferred, steps["Deferred write"].Disposition);
+        Assert.Equal(PlanDisposition.Deferred, steps["Deferred transform"].Disposition);
+        foreach (var name in new[] { "Same", "Permissions", "Deferred write", "Deferred transform" })
+            Assert.Null(steps[name].Diff);
+        foreach (var step in steps.Values)
+        {
+            var completed = Assert.Single(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted &&
+                item.Path[^1] == step.Path[^1]);
+            Assert.Equal(step.Diff, completed.Diff);
+            Assert.Equal(step.Summary, completed.Summary);
+        }
+        Assert.False(host.Files.ContainsKey("/create"));
+        Assert.Equal("keep\nold\nkeep again\n", FileText(host.Files["/update"]));
+        Assert.Equal("before\n", FileText(host.Files["/transform"]));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PlanOmitsDiffsForBinaryContentOnEitherSide(bool invalidUtf8, bool binaryDesired)
+    {
+        var fixture = new EngineFixture("a");
+        byte[] binary = invalidUtf8 ? [0xff, 0xfe] : [(byte)'a', 0];
+        byte[] text = Bytes("plain text\n");
+        var current = binaryDesired ? text : binary;
+        var desired = binaryDesired ? binary : text;
+        var host = fixture.Hosts[0];
+        host.Files["/binary"] = current;
+        host.Files["/transform-binary"] = current;
+        var pipeline = PipelineBuilder.Build("binary", graph =>
+        {
+            graph.WriteFile(graph.Platform.Linux("/binary"), desired, name: "Write");
+            graph.TransformFile(graph.Platform.Linux("/transform-binary"), _ => desired, name: "Transform");
+        });
+        var events = new RecordedEvents();
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.Equal(2, plan.Steps.Count);
+        foreach (var step in plan.Steps)
+        {
+            Assert.Equal(PlanDisposition.Change, step.Disposition);
+            Assert.Null(step.Diff);
+            Assert.Contains("binary", step.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains($"{current.Length} to {desired.Length} bytes", step.Summary);
+            var completed = Assert.Single(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted &&
+                item.Path[^1] == step.Path[^1]);
+            Assert.Null(completed.Diff);
+            Assert.Equal(step.Summary, completed.Summary);
+        }
+    }
+
+    [Fact]
+    public async Task PlanRedactsMultilineSecretsBeforeRenderingDiffsAndSuppressesSecretFileDiffs()
+    {
+        var fixture = new EngineFixture("a");
+        const string exact = "exact-private-first\nexact-private-last";
+        const string token = "ghp_exampletargettoken1234567890";
+        const string privateKey = "-----BEGIN PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----";
+        var unchanged = string.Concat(Enumerable.Range(1, 10).Select(index => $"keep {index}\n"));
+        fixture.Resolver.Content = exact;
+        var host = fixture.Hosts[0];
+        host.Files["/secret"] = Bytes("old secret file contents");
+        host.Files["/ordinary"] = Bytes($"old exact {exact}\nold token {token}\nold key {privateKey}\n{unchanged}old tail\n");
+        var pipeline = PipelineBuilder.Build("redaction", graph =>
+        {
+            graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("test", "key"),
+                graph.Platform.Linux(Private), "Secret");
+            graph.WriteFile(graph.Platform.Linux("/ordinary"),
+                Bytes($"new exact {exact}\nnew token {token}\nnew key {privateKey}\n{unchanged}new tail\n"), name: "Ordinary");
+        });
+        var events = new RecordedEvents();
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        var secret = Assert.Single(plan.Steps, step => step.Path[^1] == "Secret");
+        Assert.Equal(PlanDisposition.Change, secret.Disposition);
+        Assert.Null(secret.Diff);
+        var ordinary = Assert.Single(plan.Steps, step => step.Path[^1] == "Ordinary");
+        Assert.Contains("-old exact [REDACTED]", ordinary.Diff);
+        Assert.Contains("+new exact [REDACTED]", ordinary.Diff);
+        Assert.Contains("-old token [redacted]", ordinary.Diff);
+        Assert.Contains("+new token [redacted]", ordinary.Diff);
+        Assert.Contains("-old key [redacted]", ordinary.Diff);
+        Assert.Contains("+new key [redacted]", ordinary.Diff);
+        Assert.Contains("@@ -14,4 +14,4 @@\n keep 8\n keep 9\n keep 10\n-old tail\n+new tail", ordinary.Diff);
+        foreach (var step in plan.Steps)
+        {
+            var completed = Assert.Single(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted &&
+                item.Path[^1] == step.Path[^1]);
+            Assert.Equal(step.Diff, completed.Diff);
+        }
+        var serialized = JsonSerializer.Serialize(new { plan, events = events.Items });
+        foreach (var fragment in new[] { "exact-private-first", "exact-private-last", token, "private-key-body",
+                     "BEGIN PRIVATE KEY", "END PRIVATE KEY", "old secret file contents" })
+            Assert.DoesNotContain(fragment, serialized, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PlanDiffIncludesTruncationMarkerWithinLineAndUtf8ByteLimits(bool longLines)
+    {
+        var fixture = new EngineFixture("a");
+        var desired = longLines ? string.Concat(Enumerable.Repeat("🌲", 9000)) + "\n"
+            : string.Concat(Enumerable.Range(0, 400).Select(index => $"line {index}\n"));
+        var pipeline = PipelineBuilder.Build("large", graph =>
+            graph.WriteFile(graph.Platform.Linux("/large"), Bytes(desired), name: "Large"));
+        var events = new RecordedEvents();
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        var step = Assert.Single(plan.Steps);
+        var diff = Assert.IsType<string>(step.Diff);
+        Assert.Contains("truncat", diff, StringComparison.OrdinalIgnoreCase);
+        Assert.InRange(diff.Split('\n').Length, 1, 200);
+        Assert.InRange(new UTF8Encoding(false, true).GetByteCount(diff), 1, 16384);
+        Assert.Equal(diff, Assert.Single(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted).Diff);
+    }
+
+    [Fact]
+    public async Task PlanDiffUsesSeparateHunksAndMarksMissingFinalNewline()
+    {
+        var fixture = new EngineFixture("a");
+        var unchanged = string.Concat(Enumerable.Range(1, 10).Select(index => $"keep {index}\n"));
+        fixture.Hosts[0].Files["/config"] = Bytes("old\n" + unchanged + "last\n");
+        var pipeline = PipelineBuilder.Build("hunks", graph =>
+            graph.WriteFile(graph.Platform.Linux("/config"), Bytes("new\n" + unchanged + "last")));
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.Equal("--- /config\n+++ /config\n@@ -1,4 +1,4 @@\n-old\n+new\n keep 1\n keep 2\n keep 3\n" +
+            "@@ -9,4 +9,4 @@\n keep 8\n keep 9\n keep 10\n-last\n+last\n\\ No newline at end of file",
+            Assert.Single(plan.Steps).Diff);
+    }
+
+    [Fact]
+    public async Task PlanDiffOmitsTextAboveInputLimitRatherThanRedactingPartialContent()
+    {
+        var fixture = new EngineFixture("a");
+        var desired = Bytes(new string('x', 512 * 1024) + "token=not-for-display\n");
+        var pipeline = PipelineBuilder.Build("large", graph =>
+            graph.WriteFile(graph.Platform.Linux("/large"), desired));
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.Equal("--- /dev/null\n+++ /large\n... (diff truncated)", Assert.Single(plan.Steps).Diff);
+    }
+
+    [Fact]
+    public async Task PlanDiffDistinguishesEscapedControlCharactersFromLiteralBackslashes()
+    {
+        var fixture = new EngineFixture("a");
+        fixture.Hosts[0].Files["/config"] = Bytes("literal\\t\n");
+        var pipeline = PipelineBuilder.Build("controls", graph =>
+            graph.WriteFile(graph.Platform.Linux("/config"), Bytes("literal\t\n")));
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        Assert.EndsWith("-literal\\\\t\n+literal\\t", Assert.Single(plan.Steps).Diff);
+    }
+
+    [Fact]
+    public async Task PlanDiffOmitsContentWhenRedactionBudgetIsExceeded()
+    {
+        var fixture = new EngineFixture("a");
+        fixture.Resolver.Content = "z";
+        var desired = Bytes(string.Concat(Enumerable.Repeat("z\n", 40_000)));
+        var pipeline = PipelineBuilder.Build("bounded", graph =>
+        {
+            graph.WriteSecretFile(graph.Platform.Linux("/secret1"), new SecretRef("test", "key"), graph.Platform.Linux(Private));
+            graph.WriteSecretFile(graph.Platform.Linux("/secret2"), new SecretRef("test", "key"), graph.Platform.Linux(Private));
+            graph.WriteFile(graph.Platform.Linux("/config"), desired, name: "Update");
+        });
+        var events = new RecordedEvents();
+
+        var plan = await fixture.Engine.PlanAsync(fixture.Request(pipeline), events);
+
+        Assert.True(plan.Succeeded, Describe(plan.Diagnostics));
+        var step = Assert.Single(plan.Steps, step => step.Path[^1] == "Update");
+        Assert.Equal(PlanDisposition.Change, step.Disposition);
+        Assert.Null(step.Diff);
+        Assert.Contains("Diff omitted because redaction", step.Summary);
+        var completed = Assert.Single(events.Items, item => item.Kind == ExecutionEventKind.StepCompleted && item.Path[^1] == "Update");
+        Assert.Null(completed.Diff);
+        Assert.Equal(step.Summary, completed.Summary);
+    }
+
+    [Fact]
     public async Task ApplyAbortsWhenElevationOrAnAssertionFailsPreflight()
     {
         var elevated = new TargetHost("a", "a", TargetOs.Linux) { Elevate = true };

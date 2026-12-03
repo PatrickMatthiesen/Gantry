@@ -93,6 +93,8 @@ dotnet run --project ../../src/Gantry.Cli -- show metrics-service
 
 `check` validates the pipeline, custom environment/target schemas, and provenance locally. Configure reachable SSH targets, release artifacts, and credentials before running `plan` or `apply`. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
+`plan` shows bounded unified diffs for ordinary UTF-8 file content changes. Gantry redacts resolved secrets and recognized token patterns before rendering the diff. Binary files show sizes instead. Use `WriteSecretFile` for sensitive files whose contents must never appear in a plan.
+
 The homelab manifest declares a file-based host. The global settings live in [home.yaml](samples/homelab/environments/home.yaml) and [lab.yaml](samples/homelab/environments/lab.yaml). Each project has shared configuration and its own targets under [projects/](samples/homelab/projects/). Run `gantry show pelican-update` to inspect the inventory and execution tree offline. Artifact URLs and pinned SHA-256 digests have separate inputs.
 
 ## Using Gantry in your own repo with `Gantry.Host`

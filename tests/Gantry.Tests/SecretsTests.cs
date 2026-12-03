@@ -136,6 +136,45 @@ public sealed class SecretsTests
     }
 
     [Fact]
+    public void RedactorPreservesLineEndingsInMultilineMatchesWhenRequested()
+    {
+        var redactor = new SecretRedactor();
+        using var lease = new SecretLease("first\r\nsecond\n"u8.ToArray());
+        using var registration = redactor.Register(lease);
+        const string text = "prefix first\r\nsecond\n-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----\ntail";
+
+        Assert.Equal("prefix [REDACTED][redacted]\ntail", redactor.Redact(text));
+        Assert.Equal("prefix [REDACTED]\r\n[REDACTED]\n[redacted]\n[redacted]\n[redacted]\ntail",
+            redactor.RedactFileText(text));
+    }
+
+    [Fact]
+    public void RedactorBoundsFileTextMatchesAcrossDuplicateRegistrations()
+    {
+        var redactor = new SecretRedactor();
+        using var first = new SecretLease("z"u8.ToArray());
+        using var second = new SecretLease("z"u8.ToArray());
+        using var firstRegistration = redactor.Register(first);
+        var text = string.Concat(Enumerable.Repeat("z\n", 40_000));
+
+        var redacted = Assert.IsType<string>(redactor.RedactFileText(text));
+        Assert.DoesNotContain("z", redacted);
+        using var secondRegistration = redactor.Register(second);
+        Assert.Null(redactor.RedactFileText(text));
+    }
+
+    [Fact]
+    public void RedactorFindsLongOverlappingFileTextMatchesWithinWorkLimits()
+    {
+        var redactor = new SecretRedactor();
+        using var lease = new SecretLease(System.Text.Encoding.UTF8.GetBytes(new string('q', 150_000)));
+        using var registration = redactor.Register(lease);
+        var text = "before " + new string('q', 200_000) + " after";
+
+        Assert.Equal("before [REDACTED] after", redactor.RedactFileText(text));
+    }
+
+    [Fact]
     public void RedactorRemovesUnicodeRepeatsAndOverlappingActiveValues()
     {
         var redactor = new SecretRedactor();
