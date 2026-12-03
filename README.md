@@ -129,6 +129,70 @@ The `project` argument to `AddPipeline` selects overrides under the matching env
 
 Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID.
 
+## Unit test your pipelines with `Gantry.Testing`
+
+Use `Gantry.Testing` in a test project to run the real pipeline engine against in-memory targets. Tests need no SSH connection or secret provider.
+
+For a solution created by `gantry init`, create an xUnit project directly beneath the solution root:
+
+```sh
+dotnet new xunit --framework net11.0 -o PipelineTests
+dotnet add PipelineTests/PipelineTests.csproj package Gantry.Testing
+```
+
+Add these source references to `PipelineTests/PipelineTests.csproj` so tests compile the actual pipeline and module source files, including internal project classes:
+
+```xml
+<ItemGroup>
+  <Compile Include="../projects/**/*.cs" />
+  <Compile Include="../modules/**/*.cs" />
+</ItemGroup>
+```
+
+Do not include the file-based host `gantry.cs`. If you use a conventional pipeline project instead, add a project reference to it and expose the pipeline factory to your tests.
+
+The following test calls the scaffolded `ExampleProject.Build()` factory:
+
+```csharp
+using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Testing;
+using Xunit;
+
+public class ExampleTests
+{
+    [Fact]
+    public async Task HostnameProbeSucceeds()
+    {
+        var fixture = new PipelineFixture()
+            .WithTarget(new TargetHost("example-01", "192.0.2.10", TargetOs.Linux),
+                target => target.WithCommandResponse("hostname",
+                    new CommandResult(0, "example-01", "")));
+
+        var plan = await fixture.PlanAsync(ExampleProject.Build());
+        plan.AssertSucceeded()
+            .AssertStep("example-01", "Check hostname", PlanDisposition.NoChange);
+
+        var apply = await fixture.ApplyAsync(ExampleProject.Build());
+        apply.AssertSucceeded();
+        fixture.Target("example-01").AssertCommandInvoked("hostname", count: 3);
+    }
+}
+```
+
+Run the tests without any live targets:
+
+```sh
+dotnet test PipelineTests
+```
+
+For factories that accept an input dictionary, set values with `WithInput` and pass the factory itself to `PlanAsync` or `ApplyAsync`. Seed an individual target with `WithFile`, `WithService`, and `WithCommandResponse`. Supply fake secret values with `WithSecret` and the matching `SecretRef`, including its version.
+
+Plan runs read-only probes without changing fixture state. Assert intended changes with `plan.AssertChanged(targetId, stepName)`, then assert actual files and services with `fixture.Target(targetId).AssertFile(path, content)` and `AssertService(name, state)` after apply. `AssertIdempotentAsync(pipeline)` applies twice and fails if the second run reports changes, failures, or recoveries. If you pass a factory, the helper rebuilds the pipeline for each apply. Run a fixture sequentially. Targets retain their state and command history between runs. Apply includes a preflight plan, so read-only probes can execute twice per apply.
+
+Commands not handled by the fixture's built-in behavior or an explicit `WithCommandResponse` cause the run to fail, even if a pipeline rescue block recovers. Call `AssertSucceeded()` on each result so an unexpected command fails the test. The fixture does not execute arbitrary shell scripts.
+
 ## Project interfaces
 
 | Project | Core interfaces |

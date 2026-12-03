@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Test Gantry pipelines against in-memory targets and secrets.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
+    <ProjectReference Include="../Gantry.Engine/Gantry.Engine.csproj" />
+    <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
+  </ItemGroup>
+</Project>

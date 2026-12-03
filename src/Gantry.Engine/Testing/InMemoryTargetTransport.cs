@@ -38,6 +38,7 @@ public sealed class InMemoryTargetTransport
 public sealed class InMemoryTarget
 {
     private readonly ConcurrentQueue<InMemoryTargetSession> _sessions = new();
+    private int _unhandledCommandCount;
 
     public InMemoryTarget(TargetHost target)
     {
@@ -55,6 +56,8 @@ public sealed class InMemoryTarget
     public bool Elevated { get; set; } = true;
     /// <summary>Fails commands handled by neither the test nor the built-in simulation.</summary>
     public bool ThrowOnUnhandledCommand { get; set; }
+    /// <summary>Number of commands rejected in strict mode, even if the pipeline recovered.</summary>
+    public int UnhandledCommandCount => Volatile.Read(ref _unhandledCommandCount);
     public ConcurrentDictionary<string, byte[]> Files { get; }
     public ConcurrentDictionary<string, UnixFileMode> Modes { get; }
     public ConcurrentDictionary<string, (string Owner, string Group)> Ownership { get; }
@@ -77,6 +80,7 @@ public sealed class InMemoryTarget
     internal object FileLock { get; } = new();
 
     internal void Opened(InMemoryTargetSession session) => _sessions.Enqueue(session);
+    internal void RejectUnhandledCommand() => Interlocked.Increment(ref _unhandledCommandCount);
 
     private sealed class WindowsPathComparer : IEqualityComparer<string>
     {
@@ -327,7 +331,10 @@ public sealed class InMemoryTargetSession : ITargetSession
                 return Success();
             default:
                 if (Host.ThrowOnUnhandledCommand)
+                {
+                    Host.RejectUnhandledCommand();
                     throw new InvalidOperationException("The in-memory target has no handler for this command.");
+                }
                 return Success();
         }
 
