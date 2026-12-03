@@ -281,16 +281,19 @@ public sealed partial class SshTargetSession
             {{WindowsPathGuard}}
             $source = Get-GantryFullPath {{source}}
             $destination = Get-GantryFullPath {{destination}}
+            # A publication can also replace a sibling backup. Serialize all file
+            # publications in the same directory, including direct writes to .bak.
+            $parent = [IO.Path]::GetDirectoryName($destination)
             $sha = [Security.Cryptography.SHA256]::Create()
             try {
-                $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($destination.ToUpperInvariant())))
+                $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($parent.ToUpperInvariant())))
             } finally { $sha.Dispose() }
-            $mutex = [Threading.Mutex]::new($false, ('Global\Gantry.File.' + $key))
+            $mutex = [Threading.Mutex]::new($false, ('Global\Gantry.Directory.' + $key))
             $locked = $false
             try {
                 try { $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
                 catch [Threading.AbandonedMutexException] { $locked = $true }
-                if (!$locked) { throw 'Could not lock the destination.' }
+                if (!$locked) { throw 'Could not lock the destination directory.' }
                 $sourceItem = Get-Item -LiteralPath $source -Force
                 $target = $null
                 try { $target = Get-Item -LiteralPath $destination -Force }
@@ -306,7 +309,6 @@ public sealed partial class SshTargetSession
                 {{WindowsNativeFile}}
                 {{(preserveStagedAccess ? "" : """
                     # An empty sibling receives the destination directory's file inheritance.
-                    $parent = [IO.Path]::GetDirectoryName($destination)
                     $reference = [IO.Path]::Combine($parent, '.gantry-acl-' + [Guid]::NewGuid().ToString('N'))
                     $file = [IO.FileStream]::new($reference, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
                     try { [Gantry.AtomicFile]::SetInheritedDacl($source, $file.SafeFileHandle) }
@@ -330,7 +332,6 @@ public sealed partial class SshTargetSession
         }
         if ($null -ne $target) {
             {{WindowsDirectoryWalk}}
-            $parent = [IO.Path]::GetDirectoryName($destination)
             if (Walk-GantryDirectory $parent $false) { throw 'The backup parent must exist.' }
             $backup = $destination + '.bak'
             function Assert-GantryBackupPath([string] $path, [bool] $required) {

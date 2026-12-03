@@ -142,6 +142,11 @@ internal static class TargetCommands
             Identity = grant.Key.ToUpperInvariant(),
             Rights = string.Join(", ", grant.Value)
         }));
+        // The SSH transport accepts SFTP-style drive paths, but PowerShell ACL
+        // cmdlets require the corresponding native Windows path.
+        path = path.Replace('/', '\\');
+        if (path.Length >= 4 && path[0] == '\\' && char.IsAsciiLetter(path[1]) && path[2] == ':' && path[3] == '\\')
+            path = path[1..];
         return Command(verb, PowerShell(DesiredNtfs + "\n" + script), [(PathKey, path), (ArgumentKey, serialized)]);
 
         void Add(IEnumerable<string> identities, string rights)

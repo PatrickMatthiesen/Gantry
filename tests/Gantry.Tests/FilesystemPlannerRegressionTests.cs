@@ -123,8 +123,10 @@ public sealed class FilesystemPlannerRegressionTests
         Assert.Empty(host.Directories);
     }
 
-    [Fact]
-    public async Task DeferredDirectoryInBothConditionalBranchesDefersChildLink()
+    [Theory]
+    [InlineData("/app", "/app")]
+    [InlineData("/app/data", "/app/other")]
+    public async Task DeferredDirectoryInBothConditionalBranchesDefersChildLink(string left, string right)
     {
         var (host, engine, environment) = Fixture(TargetOs.Linux);
         var pipeline = PipelineBuilder.Build("conditional parent", graph =>
@@ -132,8 +134,8 @@ public sealed class FilesystemPlannerRegressionTests
             var changed = graph.WriteFile(graph.Platform.Linux("/state"), new byte[] { 1 });
             var condition = graph.Compute(changed, result => result.Changed);
             graph.When(condition,
-                then => then.EnsureDirectory(then.Platform.Linux("/app")),
-                otherwise: otherwise => otherwise.EnsureDirectory(otherwise.Platform.Linux("/app")));
+                then => then.EnsureDirectory(then.Platform.Linux(left)),
+                otherwise: otherwise => otherwise.EnsureDirectory(otherwise.Platform.Linux(right)));
             graph.EnsureSymlink(graph.Platform.Linux("/app/link"), graph.Platform.Linux("target"), name: "Link");
         });
         var request = new EngineRequest(pipeline, environment);

@@ -57,6 +57,30 @@ public sealed class FilesystemOperationsTests
     }
 
     [Fact]
+    public async Task WindowsDirectoryAclCommandsUseNativeDrivePathForSftpAlias()
+    {
+        var f = new Fixture(TargetOs.Windows);
+        var calls = new List<string>();
+        f.Host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Environment?.GetValueOrDefault("GANTRY_ENGINE_OPERATION") is "ntfs-read" or "ntfs-set")
+            {
+                Assert.Equal(@"C:\app", command.Environment["GANTRY_ENGINE_PATH"]);
+                calls.Add(command.Environment["GANTRY_ENGINE_OPERATION"]);
+            }
+            return ValueTask.FromResult<CommandResult?>(null);
+        };
+        var pipeline = PipelineBuilder.Build("directory ACL", graph =>
+            graph.EnsureDirectory(graph.Platform.Windows("/C:/app"),
+                graph.Platform.Windows(new NtfsFileAccess(["SYSTEM"], [], ["Administrators"]))));
+
+        Assert.True((await f.Engine.ApplyAsync(f.Request(pipeline))).Succeeded);
+        Assert.True((await f.Engine.PlanAsync(f.Request(pipeline))).Succeeded);
+        Assert.Contains("ntfs-set", calls);
+        Assert.Contains("ntfs-read", calls);
+    }
+
+    [Fact]
     public async Task DirectoryNumericOwnershipUsesCanonicalIdsAndReconcilesThroughPathAliases()
     {
         var f = new Fixture();

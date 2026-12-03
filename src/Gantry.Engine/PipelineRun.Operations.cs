@@ -741,7 +741,7 @@ internal sealed partial class PipelineRun
                 MarkFileProfile(transform.Path, backup: transform.Backup);
                 break;
             case EnsureDirectoryNode directory:
-                MarkFileProfile(directory.Path, preserveCreatedDirectory: knownDirectory);
+                MarkFileProfile(directory.Path, preserveCreatedDirectory: knownDirectory, possibleParents: !knownDirectory);
                 break;
             case EnsureSymlinkNode symlink:
                 MarkFileProfile(symlink.Path, changesTree: true);
@@ -774,7 +774,7 @@ internal sealed partial class PipelineRun
         }
 
         void MarkFileProfile(PlatformProfile<string> path, bool backup = false, bool changesTree = false,
-            bool preserveCreatedDirectory = false)
+            bool preserveCreatedDirectory = false, bool possibleParents = false)
         {
             if (!potentiallyChanged || path.Reference is { } reference && !host.CanRead(reference))
             {
@@ -785,6 +785,18 @@ internal sealed partial class PipelineRun
 
             var resolved = path.Resolve(host.Os, host);
             MarkFile(resolved, preserveCreatedDirectory);
+            if (possibleParents)
+            {
+                // A deferred recursive directory operation may create any missing ancestor.
+                // Do not inspect the target while recording a deferred block.
+                for (var parent = PlanParent(host, PlanPath(host, resolved)); parent is not null;
+                     parent = PlanParent(host, parent))
+                {
+                    if (host.Plan.CreatedDirectories.Contains(parent))
+                        break;
+                    host.Plan.Files.Add(parent);
+                }
+            }
             if (backup)
             {
                 var backupPath = PlanPath(host, resolved + ".bak");

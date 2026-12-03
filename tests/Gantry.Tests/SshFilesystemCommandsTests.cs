@@ -331,6 +331,30 @@ public sealed class SshFilesystemCommandsTests
     }
 
     [Fact]
+    public void WindowsPublicationsUseCommonDirectoryMutexForBackupAndDirectWrites()
+    {
+        var expected = new FileRevision(new string('a', 64));
+        var backup = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\app\\config'",
+            expected, backup: true).Script;
+        var direct = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\app\\config.bak'",
+            expected).Script;
+
+        foreach (var command in new[] { backup, direct })
+        {
+            Assert.Contains("$parent = [IO.Path]::GetDirectoryName($destination)", command);
+            Assert.Contains("GetBytes($parent.ToUpperInvariant())", command);
+            Assert.Contains("Global\\Gantry.Directory.", command);
+            Assert.DoesNotContain("GetBytes($destination.ToUpperInvariant())", command);
+            Assert.True(command.IndexOf("$mutex.WaitOne", StringComparison.Ordinal) <
+                command.IndexOf("Get-FileHash", StringComparison.Ordinal));
+            Assert.True(command.IndexOf("::Move($source, $destination, 1)", StringComparison.Ordinal) <
+                command.IndexOf("$mutex.ReleaseMutex()", StringComparison.Ordinal));
+        }
+        Assert.True(backup.IndexOf("::Move($backupStage, $backup, 1)", StringComparison.Ordinal) <
+            backup.IndexOf("$mutex.ReleaseMutex()", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task WindowsBackupNativeInteropCompilesInPowerShell()
     {
         if (!PowerShellAvailable())
