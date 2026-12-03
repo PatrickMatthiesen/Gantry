@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 
 namespace Gantry.Core.Abstractions;
 
@@ -25,9 +26,14 @@ public interface ITargetSession : IAsyncDisposable
     /// <summary>Writes through an exclusively created file in a private, same-volume staging directory.</summary>
     ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default);
 
+    /// <summary>Runs a validator on staged data, binding the unquoted standalone %s argument to the staged path.</summary>
+    ValueTask<CommandResult> ValidateStagedFileAsync(string stagedPath, string validateCommand,
+        CancellationToken cancellationToken = default);
+
     /// <summary>Checks the expected revision and publishes under a target-side lock where supported.</summary>
+    /// <remarks>When backup is true, preserves the previous live file at destinationPath + ".bak" before publication.</remarks>
     ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected,
-        bool preserveStagedAccess = false, CancellationToken cancellationToken = default);
+        bool preserveStagedAccess = false, CancellationToken cancellationToken = default, bool backup = false);
 
     ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default);
 
@@ -35,6 +41,15 @@ public interface ITargetSession : IAsyncDisposable
         string path,
         ReadOnlyMemory<byte> content,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Returns true for a missing directory. Creates it only when apply is true; rejects conflicting path kinds.</summary>
+    ValueTask<bool> EnsureDirectoryAsync(string path, bool apply, CancellationToken cancellationToken = default,
+        FileAccessSpec? access = null);
+
+    /// <summary>Returns true for a missing symbolic link or a mismatched Linux link. Changes it only when apply is true; rejects other path kinds and mismatched Windows links.</summary>
+    /// <remarks>allowMissingParent is valid only during planning when a prior directory operation will create the parent.</remarks>
+    ValueTask<bool> EnsureSymlinkAsync(string path, string target, bool apply, CancellationToken cancellationToken = default,
+        bool allowMissingParent = false);
 
     /// <summary>Returns null when the remote path is missing.</summary>
     ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default);

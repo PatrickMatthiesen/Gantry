@@ -63,7 +63,11 @@ public sealed record WriteFileNode(
     PlatformProfile<string> Path,
     Operand<ReadOnlyMemory<byte>> Content,
     PlatformProfile<FileAccessSpec>? Access,
-    ValueRef<ChangeResult> Output) : IrNode(Name);
+    ValueRef<ChangeResult> Output) : IrNode(Name)
+{
+    public string? ValidateCommand { get; init; }
+    public bool Backup { get; init; }
+}
 
 /// <summary>Apply reads the current file again before evaluating the transform.</summary>
 public sealed record TransformFileNode(
@@ -72,6 +76,22 @@ public sealed record TransformFileNode(
     Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> Transform,
     IReadOnlyList<ValueRef> Dependencies,
     PlatformProfile<FileAccessSpec>? Access,
+    ValueRef<ChangeResult> Output) : IrNode(Name)
+{
+    public string? ValidateCommand { get; init; }
+    public bool Backup { get; init; }
+}
+
+public sealed record EnsureDirectoryNode(
+    string Name,
+    PlatformProfile<string> Path,
+    PlatformProfile<FileAccessSpec>? Access,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record EnsureSymlinkNode(
+    string Name,
+    PlatformProfile<string> Path,
+    PlatformProfile<string> Target,
     ValueRef<ChangeResult> Output) : IrNode(Name);
 
 public sealed record WriteSecretFileNode(

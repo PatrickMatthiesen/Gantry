@@ -77,19 +77,24 @@ public sealed partial class SshTargetSession
     }
 
     public async ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath,
-        FileRevision? expected, bool preserveStagedAccess = false, CancellationToken cancellationToken = default)
+        FileRevision? expected, bool preserveStagedAccess = false, CancellationToken cancellationToken = default,
+        bool backup = false)
     {
         ThrowIfDisposed();
         if (expected?.Sha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)))
             throw new ArgumentException("Expected a SHA-256 digest.", nameof(expected));
         var command = Target.Os == TargetOs.Linux
-            ? LinuxPublishCommand(stagedPath, destinationPath, expected)
+            ? LinuxPublishCommand(stagedPath, destinationPath, expected, backup)
             : WindowsPublishCommand(await WindowsPathAsync(stagedPath, cancellationToken).ConfigureAwait(false),
-                await WindowsPathAsync(destinationPath, cancellationToken).ConfigureAwait(false), expected, preserveStagedAccess);
+                await WindowsPathAsync(destinationPath, cancellationToken).ConfigureAwait(false), expected, preserveStagedAccess, backup);
         var result = await ExecuteFileAsync(command, cancellationToken).ConfigureAwait(false);
         if (result.ExitCode == 0 && result.StandardOutput.Trim() is "published" or "changed")
             return result.StandardOutput.Trim() == "published";
-        throw new IOException("Could not publish the staged file atomically.");
+        throw new IOException(result.ExitCode == 49
+            ? "Could not copy the backup file and preserve its owner, group and access metadata."
+            : backup
+                ? "Could not publish the staged file atomically. Check that the source and backup are compatible regular files and their metadata can be preserved."
+                : "Could not publish the staged file atomically.");
     }
 
     public async ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default)
@@ -160,16 +165,28 @@ public sealed partial class SshTargetSession
                 case "$remaining" in */*) remaining=${remaining#*/} ;; *) remaining= ;; esac
             done
         }
+        verify_leaf() {
+            # Sticky directories protect only entries owned by trusted accounts.
+            mode=$(stat -c '%a' -- "$1") || return 1
+            if [ "$((0$mode & 022))" -ne 0 ]; then
+                owner=$(stat -c '%u' -- "$2") || return 1
+                uid=$(id -u) || return 1
+                [ "$owner" = 0 ] || [ "$owner" = "$uid" ] || return 1
+            fi
+        }
         """;
 
-    private static ShellCommand LinuxPublishCommand(string source, string destination, FileRevision? expected) => new($$"""
+    internal static ShellCommand LinuxPublishCommand(string source, string destination, FileRevision? expected,
+        bool backup = false) => new($$"""
         (
             source={{LinuxPath(source)}}
             dest={{LinuxPath(destination)}}
             parent=$(dirname -- "$dest")
+            {{(backup ? TrustedLinuxParent + "\nverify_parent \"$parent\" || exit 45" : "")}}
             exec 7<"$parent" && flock -x 7 || exit $?
             test ! -L "$source" && test -f "$source" && test ! -L "$dest" || exit 45
             if [ -e "$dest" ]; then test -f "$dest" || exit 45; fi
+            {{(backup ? "if [ -e \"$dest\" ]; then verify_leaf \"$parent\" \"$dest\" || exit 45; fi" : "")}}
             {{(expected is null ? "" : $$"""
                 actual=''
                 if [ -e "$dest" ]; then
@@ -181,6 +198,29 @@ public sealed partial class SshTargetSession
                     exit 0
                 fi
                 """)}}
+            {{(backup ? """
+                if [ -e "$dest" ]; then
+                    backup="$dest.bak"
+                    test ! -L "$backup" || exit 45
+                    if [ -e "$backup" ]; then test -f "$backup" || exit 45; fi
+                    backup_stage=$(mktemp -d -- "$parent/.gantry-backup.XXXXXXXXXX") || exit $?
+                    trap 'rm -f -- "$backup_stage/file"; rmdir -- "$backup_stage"' EXIT
+                    metadata=$(stat -c '%u:%g:%a:%y' -- "$dest") || exit 49
+                    cp -P --preserve=mode,ownership,timestamps -- "$dest" "$backup_stage/file" || exit 49
+                    test ! -L "$backup_stage/file" && test -f "$backup_stage/file" || exit 45
+                    # GNU cp may ignore failure to preserve ownership when run as an ordinary user.
+                    copied_metadata=$(stat -c '%u:%g:%a:%y' -- "$backup_stage/file") || exit 49
+                    [ "$metadata" = "$copied_metadata" ] || exit 49
+                    test ! -L "$backup" || exit 45
+                    if [ -e "$backup" ]; then
+                        test -f "$backup" && verify_leaf "$parent" "$backup" || exit 45
+                        mv -fT -- "$backup_stage/file" "$backup" || exit $?
+                    else
+                        mv -nT -- "$backup_stage/file" "$backup" || exit $?
+                        test ! -e "$backup_stage/file" || exit 45
+                    fi
+                fi
+                """ : "")}}
             mv -fT -- "$source" "$dest" && printf '%s\n' published
         )
         """);
@@ -189,7 +229,8 @@ public sealed partial class SshTargetSession
         new(WindowsScript(WindowsCreateStageDirectory(path)));
 
     private static string WindowsCreateStageDirectory(string path) => $$"""
-            $directory = [IO.Path]::GetFullPath({{path}})
+            {{WindowsPathGuard}}
+            $directory = Get-GantryFullPath {{path}}
             $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($directory))
             if ($drive.DriveFormat -ne 'NTFS') { throw 'The staging directory requires NTFS.' }
             $parent = [IO.Directory]::GetParent($directory)
@@ -235,10 +276,11 @@ public sealed partial class SshTargetSession
             """));
 
     internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected,
-        bool preserveStagedAccess = false) =>
+        bool preserveStagedAccess = false, bool backup = false) =>
         new(WindowsScript($$"""
-            $source = [IO.Path]::GetFullPath({{source}})
-            $destination = [IO.Path]::GetFullPath({{destination}})
+            {{WindowsPathGuard}}
+            $source = Get-GantryFullPath {{source}}
+            $destination = Get-GantryFullPath {{destination}}
             $sha = [Security.Cryptography.SHA256]::Create()
             try {
                 $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($destination.ToUpperInvariant())))
@@ -270,6 +312,7 @@ public sealed partial class SshTargetSession
                     try { [Gantry.AtomicFile]::SetInheritedDacl($source, $file.SafeFileHandle) }
                     finally { $file.Dispose() }
                     """)}}
+                {{(backup ? WindowsBackupFile : "")}}
                 # REPLACE_EXISTING, without COPY_ALLOWED. This renames the staged file with its own DACL.
                 if (![Gantry.AtomicFile]::Move($source, $destination, 1)) {
                     throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
@@ -280,6 +323,70 @@ public sealed partial class SshTargetSession
                 $mutex.Dispose()
             }
             """));
+
+    private static string WindowsBackupFile => $$"""
+        if ($sourceItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
+            throw 'Backup publication requires a writable staged file.'
+        }
+        if ($null -ne $target) {
+            {{WindowsDirectoryWalk}}
+            $parent = [IO.Path]::GetDirectoryName($destination)
+            if (Walk-GantryDirectory $parent $false) { throw 'The backup parent must exist.' }
+            $backup = $destination + '.bak'
+            function Assert-GantryBackupPath([string] $path, [bool] $required) {
+                $item = Find-GantryItem $path
+                if ($null -eq $item -and $required) { throw 'The backup source must exist.' }
+                if ($null -ne $item -and ($item -isnot [IO.FileInfo] -or
+                    ($item.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::ReadOnly)))) {
+                    throw 'Backup requires regular, writable files.'
+                }
+            }
+            Assert-GantryBackupPath $destination $true
+            Assert-GantryBackupPath $backup $false
+            $backupDirectory = [IO.Path]::Combine($parent, '.gantry-backup-' + [Guid]::NewGuid().ToString('N'))
+            $backupStage = [IO.Path]::Combine($backupDirectory, 'file')
+            $current = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try { [Gantry.AtomicFile]::CreatePrivateDirectory($backupDirectory, $current.User.Value) }
+            finally { $current.Dispose() }
+            try {
+                # Require the complete security descriptor, including the audit ACL.
+                # If copying or reading it needs privileges we do not have, fail before publication.
+                $acl = Get-Acl -LiteralPath $destination -Audit -WarningAction Stop
+                $sections = [Security.AccessControl.AccessControlSections]::All
+                $auditSection = [Security.AccessControl.AccessControlSections]::Audit
+                $expectedAcl = $acl.GetSecurityDescriptorSddlForm($sections)
+                [IO.File]::Copy($destination, $backupStage, $false)
+                $stageAcl = Get-Acl -LiteralPath $backupStage -Audit -WarningAction Stop
+                $copyAudit = $acl.AreAuditRulesProtected -ne $stageAcl.AreAuditRulesProtected -or
+                    ![string]::Equals($acl.GetSecurityDescriptorSddlForm($auditSection),
+                    $stageAcl.GetSecurityDescriptorSddlForm($auditSection), [StringComparison]::Ordinal)
+                [Gantry.AtomicFile]::SetBackupSecurity($backupStage, $acl.GetSecurityDescriptorBinaryForm(),
+                    $acl.AreAccessRulesProtected, $acl.AreAuditRulesProtected, $copyAudit)
+                $copiedSecurity = Get-Acl -LiteralPath $backupStage -Audit -WarningAction Stop
+                $copiedAcl = $copiedSecurity.GetSecurityDescriptorSddlForm($sections)
+                if (![string]::Equals($expectedAcl, $copiedAcl, [StringComparison]::Ordinal) -or
+                    $copiedSecurity.AreAccessRulesProtected -ne $acl.AreAccessRulesProtected -or
+                    $copiedSecurity.AreAuditRulesProtected -ne $acl.AreAuditRulesProtected) {
+                    throw 'Could not preserve the complete backup file ACL.'
+                }
+                $copiedItem = Get-Item -LiteralPath $backupStage -Force
+                if ($copiedItem.Attributes -ne $target.Attributes -or $copiedItem.LastWriteTimeUtc -ne $target.LastWriteTimeUtc) {
+                    throw 'Could not preserve backup file metadata.'
+                }
+                Assert-GantryBackupPath $destination $true
+                Assert-GantryBackupPath $backup $false
+                if (![Gantry.AtomicFile]::Move($backupStage, $backup, 1)) {
+                    throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+                }
+            } finally {
+                if ([IO.File]::Exists($backupStage)) {
+                    [IO.File]::SetAttributes($backupStage, [IO.FileAttributes]::Normal)
+                    [IO.File]::Delete($backupStage)
+                }
+                [IO.Directory]::Delete($backupDirectory, $false)
+            }
+        }
+        """;
 
     private const string WindowsNativeFile = """
         if (-not ('Gantry.AtomicFile' -as [type])) {
@@ -316,6 +423,22 @@ public sealed partial class SshTargetSession
                     SetLastError = true, ExactSpelling = true)]
                 public static extern bool Move(string source, string destination, uint flags);
 
+                [DllImport("kernel32.dll", EntryPoint = "CreateSymbolicLinkW", CharSet = CharSet.Unicode,
+                    SetLastError = true, ExactSpelling = true)]
+                [return: MarshalAs(UnmanagedType.U1)]
+                private static extern bool CreateSymbolicLink(string link, string target, uint flags);
+
+                public static void CreateLink(string link, string target, bool directory)
+                {
+                    uint flags = directory ? 1u : 0u;
+                    // Allow unprivileged creation on systems which support Developer Mode.
+                    if (CreateSymbolicLink(link, target, flags | 2u))
+                        return;
+                    if (Marshal.GetLastWin32Error() == 87 && CreateSymbolicLink(link, target, flags))
+                        return;
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                }
+
                 [DllImport("advapi32.dll", EntryPoint = "SetFileSecurityW", CharSet = CharSet.Unicode,
                     SetLastError = true, ExactSpelling = true)]
                 private static extern bool SetFileSecurity(string path, uint information, IntPtr descriptor);
@@ -342,6 +465,28 @@ public sealed partial class SshTargetSession
                             throw new Win32Exception(Marshal.GetLastWin32Error());
                     }
                     finally { LocalFree(descriptor); }
+                }
+
+                public static void SetBackupSecurity(string path, byte[] securityDescriptor,
+                    bool protectedDacl, bool protectedSacl, bool copyAudit)
+                {
+                    const uint owner = 0x00000001;
+                    const uint group = 0x00000002;
+                    const uint dacl = 0x00000004;
+                    const uint sacl = 0x00000008;
+                    uint information = owner | group | dacl | (protectedDacl ? 0x80000000u : 0x20000000u);
+                    // An already identical SACL does not need to be rewritten. If it differs,
+                    // a failed privileged write must abort the backup.
+                    if (copyAudit)
+                        information |= sacl | (protectedSacl ? 0x40000000u : 0x10000000u);
+                    var descriptor = GCHandle.Alloc(securityDescriptor, GCHandleType.Pinned);
+                    try
+                    {
+                        // Preserve the original descriptor instead of inheriting the private directory DACL.
+                        if (!SetFileSecurity(path, information, descriptor.AddrOfPinnedObject()))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                    }
+                    finally { descriptor.Free(); }
                 }
 
                 public static void CreatePrivateDirectory(string path, string userSid)
@@ -506,9 +651,18 @@ public sealed partial class SshTargetSession
         return path;
     }
 
+    private const string WindowsPathGuard = """
+        function Get-GantryFullPath([string] $path) {
+            if (($path -split '[\\/]') -contains '..') { throw 'Parent path traversal is not supported.' }
+            [IO.Path]::GetFullPath($path)
+        }
+        """;
+
     private async ValueTask<string> WindowsAbsolutePathAsync(string path, CancellationToken token)
     {
         var remote = SftpPath(path);
+        if (remote.Split('/').Contains(".."))
+            throw new IOException("Parent path traversal is not supported.");
         if (!remote.StartsWith('/'))
         {
             if (_sftp is not null)

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -63,8 +64,26 @@ internal static class TargetCommands
         };
 
     public static ShellCommand PosixIdentity(string path) =>
-        Command("posix-read", """stat --printf='%U\n%G\n' -- "$GANTRY_ENGINE_PATH" """,
+        Command("posix-read", """stat --printf='%U\n%G\n%u\n%g\n' -- "$GANTRY_ENGINE_PATH" """,
             [(PathKey, path)]);
+
+    public static bool PosixIdentityMatches(string[] lines, PosixFileAccess access) =>
+        lines.Length == 4 && Matches(access.Owner, lines[0], lines[2]) &&
+        Matches(access.Group, lines[1], lines[3]);
+
+    private static bool Matches(string? desired, string name, string id) =>
+        desired is null || (TryPosixId(desired, out var desiredId)
+            ? TryPosixId(id, out var actualId) && desiredId == actualId
+            : string.Equals(desired, name, StringComparison.Ordinal));
+
+    internal static bool TryPosixId(string identity, out uint id) =>
+        uint.TryParse(identity.StartsWith('+') ? identity.AsSpan(1) : identity.AsSpan(),
+            NumberStyles.None, CultureInfo.InvariantCulture, out id);
+
+    private static string PosixIdentityArgument(string? identity) =>
+        identity is null ? "" : TryPosixId(identity, out var id)
+            ? "+" + id.ToString(CultureInfo.InvariantCulture)
+            : identity;
 
     public static ShellCommand SetPosixIdentity(string path, PosixFileAccess access) =>
         Command("posix-set", """
@@ -76,7 +95,8 @@ internal static class TargetCommands
                     chgrp -- "$GANTRY_ENGINE_GROUP" "$GANTRY_ENGINE_PATH" || exit $?
                 fi
             )
-            """, [(PathKey, path), (ArgumentKey, access.Owner ?? ""), (GroupKey, access.Group ?? "")]);
+            """, [(PathKey, path), (ArgumentKey, PosixIdentityArgument(access.Owner)),
+                (GroupKey, PosixIdentityArgument(access.Group))]);
 
     private const string DesiredNtfs = """
         $desired = @{}
