@@ -1,6 +1,8 @@
 using System.Text.Json;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Engine;
 using Gantry.Host;
 using Spectre.Console;
 using Xunit;
@@ -59,6 +61,80 @@ public sealed class CliCheckAllTests
         Assert.Equal(4, solution.Builds.Count);
     }
 
+    [Theory]
+    [InlineData("unexpected", "RUN_FAILED")]
+    [InlineData("input", "INPUT_VALUE")]
+    [InlineData("solution", "YAML_INVALID")]
+    public async Task CheckAllContinuesAfterBuilderExceptions(string failure, string code)
+    {
+        using var solution = new SampleSolution();
+        solution.OnBuild = (pipeline, marker) =>
+        {
+            if (pipeline == "alpha" && marker == "home-project")
+                throw failure switch
+                {
+                    "input" => new PipelineInputException("marker"),
+                    "solution" => new SolutionLoadException(new Diagnostic("YAML_INVALID", DiagnosticSeverity.Error, "Invalid project file.")),
+                    _ => new InvalidOperationException("sensitive exception message")
+                };
+        };
+
+        var result = await solution.RunAsync(null, "--all", "--json");
+
+        Assert.Equal(1, result.ExitCode);
+        var entries = AssertSummary(result, succeeded: false).GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal(4, entries.Length);
+        var failed = Assert.Single(entries, entry => !entry.GetProperty("succeeded").GetBoolean());
+        Assert.Equal(("alpha", "home"), Pair(failed));
+        Assert.Equal(code, failed.GetProperty("diagnostics")[0].GetProperty("code").GetString());
+        Assert.DoesNotContain("sensitive exception message", result.Json);
+        Assert.Equal(4, solution.Builds.Count);
+    }
+
+    [Fact]
+    public async Task CheckAllStopsAfterCancellation()
+    {
+        using var solution = new SampleSolution();
+        using var cancellation = new CancellationTokenSource();
+        solution.CancellationToken = cancellation.Token;
+        solution.OnBuild = (_, _) => cancellation.Cancel();
+
+        var result = await solution.RunAsync(null, "--all", "--json");
+
+        Assert.Equal(130, result.ExitCode);
+        var diagnostic = Assert.Single(AssertSummary(result, succeeded: false).GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("RUN_CANCELLED", diagnostic.GetProperty("code").GetString());
+        Assert.Single(solution.Builds);
+    }
+
+    [Theory]
+    [InlineData(true, "CHECK_ALL_NO_ENVIRONMENTS")]
+    [InlineData(false, "CHECK_ALL_NO_PIPELINES")]
+    public async Task CheckAllRejectsAnEmptyMatrix(bool noEnvironments, string code)
+    {
+        using var solution = new SampleSolution();
+        if (noEnvironments)
+            solution.ClearEnvironments();
+        else
+            solution.RegisterPipelines = false;
+
+        AssertFailure(await solution.RunAsync(null, "--all", "--json"), code);
+        Assert.Empty(solution.Builds);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CheckAllRetainsSolutionLoadFailureSemantics(bool explicitEnvironment)
+    {
+        using var solution = new SampleSolution();
+        solution.MakeLabInvalidYaml();
+        string[] options = explicitEnvironment ? ["--all", "--env", "home", "--json"] : ["--all", "--json"];
+
+        AssertFailure(await solution.RunAsync(null, options), "YAML_INVALID");
+        Assert.Empty(solution.Builds);
+    }
+
     [Fact]
     public async Task CheckAllWithAnExplicitEnvironmentChecksOnlyThatEnvironment()
     {
@@ -90,6 +166,8 @@ public sealed class CliCheckAllTests
         Assert.Matches(@"alpha\s+lab\s+ok", result.Terminal);
         Assert.Matches(@"beta\s+home\s+ok", result.Terminal);
         Assert.Matches(@"beta\s+lab\s+ok", result.Terminal);
+        Assert.Contains($"home{Path.DirectorySeparatorChar}env.yaml", result.Terminal);
+        Assert.DoesNotContain("gantry-check-all-", result.Terminal);
         Assert.Contains("3 passed, 1 failed", result.Terminal);
     }
 
@@ -106,6 +184,7 @@ public sealed class CliCheckAllTests
         var result = await solution.RunAsync(null, ["--all", "--json", .. conflictingOptions]);
 
         AssertFailure(result, "CHECK_ALL_CONFLICT");
+        Assert.DoesNotContain("provenance", result.Json);
         Assert.Empty(solution.Builds);
     }
 
@@ -172,6 +251,9 @@ public sealed class CliCheckAllTests
         private readonly string _manifest;
 
         public List<(string Pipeline, string Environment)> Builds { get; } = [];
+        public Action<string, string>? OnBuild { get; set; }
+        public CancellationToken CancellationToken { get; set; }
+        public bool RegisterPipelines { get; set; } = true;
 
         public SampleSolution(string? defaultEnvironment = "home")
         {
@@ -186,6 +268,7 @@ public sealed class CliCheckAllTests
                 Write($"{environment}/env.yaml", $$"""
                     protected: {{(environment == "home" ? "true" : "false")}}
                     inputs: {marker: {{environment}}, group: common}
+                    secretProviders: [{id: sample, kind: custom}]
                     targets:
                       - {id: {{environment}}-node, address: {{environment}}.example.test, os: linux, groups: [common]}
                     """);
@@ -195,6 +278,10 @@ public sealed class CliCheckAllTests
 
         public void MakeAlphaInvalidInHome() =>
             Write("home/project-a/config.yaml", "inputs: {marker: home-project, group: missing}");
+
+        public void ClearEnvironments() => Write("gantry.solution.yaml", "name: test\nenvironments: []");
+
+        public void MakeLabInvalidYaml() => Write("lab/env.yaml", "unknownField: true");
 
         private void Write(string relativePath, string content)
         {
@@ -221,10 +308,12 @@ public sealed class CliCheckAllTests
             try
             {
                 Environment.SetEnvironmentVariable("GANTRY_ENV", variable);
-                var exit = await GantryHost.CreateBuilder(["check", "--solution", _manifest, .. options])
-                    .AddPipeline("alpha", inputs => Build("alpha", inputs), project: "project-a")
-                    .AddPipeline("beta", inputs => Build("beta", inputs))
-                    .RunAsync(console, json);
+                var builder = GantryHost.CreateBuilder(["check", "--solution", _manifest, .. options])
+                    .AddSecretProvider("custom", _ => throw new InvalidOperationException("Check must not construct secret providers."));
+                if (RegisterPipelines)
+                    builder.AddPipeline("alpha", inputs => Build("alpha", inputs), project: "project-a")
+                        .AddPipeline("beta", inputs => Build("beta", inputs));
+                var exit = await builder.RunAsync(console, json, CancellationToken);
                 return (exit, terminal.ToString(), json.ToString());
             }
             finally
@@ -236,6 +325,7 @@ public sealed class CliCheckAllTests
         private Pipeline Build(string registration, IReadOnlyDictionary<string, object?> inputs)
         {
             Builds.Add((registration, (string)inputs["marker"]!));
+            OnBuild?.Invoke(registration, (string)inputs["marker"]!);
             // The output must identify the CLI registration, not the pipeline's internal name.
             return PipelineBuilder.Build("internal-name", pipeline =>
                 pipeline.Scope(new GroupSelector((string)inputs["group"]!),

@@ -168,7 +168,7 @@ internal sealed class CommandRuntime(
                 if (settings.Json)
                     json.RenderCheckAll(entries, stopwatch.Elapsed);
                 else
-                    terminal.RenderCheckAll(entries, stopwatch.Elapsed);
+                    terminal.RenderCheckAll(entries, stopwatch.Elapsed, solutionDirectory);
                 return entries.All(entry => entry.Result.Succeeded) ? 0 : 1;
             }
 
@@ -249,7 +249,7 @@ internal sealed class CommandRuntime(
 
         int Render(CheckResult result)
         {
-            var explain = settings is CheckOptions { Explain: true };
+            var explain = settings is CheckOptions { Explain: true, All: false };
             if (show && settings.Json)
                 json.RenderShowFailure(result.Diagnostics, stopwatch.Elapsed);
             else if (show)
@@ -310,6 +310,11 @@ internal sealed class CommandRuntime(
                 result = request is null
                     ? new CheckResult(diagnostics)
                     : await factory.Create(request.Environment, false).CheckAsync(request, cancellationToken);
+            }
+            catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
+            {
+                result = new CheckResult([exception is CliDiagnosticException cli
+                    ? cli.Diagnostic : ((SolutionLoadException)exception).Diagnostic]);
             }
             catch (Exception)
             {
