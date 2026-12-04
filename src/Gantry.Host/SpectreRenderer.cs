@@ -147,6 +147,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                     if (shell == "inherited" && node.ShellByTarget is { Count: > 0 } shells)
                         label += $" [{string.Join(", ", shells.Select(entry => $"{entry.Key}={entry.Value.ToString().ToLowerInvariant()}"))}]";
                 }
+                if (node.IntervalMs is { } interval && node.TimeoutMs is { } timeout)
+                    label += FormattableString.Invariant($" (every {interval:0.###} ms, timeout {timeout:0.###} ms)");
 
                 var branch = parent.AddNode(Escape(label));
                 if (node.Init is { } init)
@@ -192,6 +194,10 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                     break;
                 case ExecutionEventKind.ScopeCompleted:
                     console.MarkupLine($"{indent}{Outcome(value.Outcome)} [grey]scope:[/] {Escape(StepName(value.Path))}{target}{elapsed}");
+                    break;
+                case ExecutionEventKind.StepStarted when value.Summary is { } startedSummary:
+                    console.MarkupLine($"{indent}[grey]starting:[/] {Escape(StepName(value.Path))}{target}");
+                    console.MarkupLine($"{indent}  [grey]{Escape(startedSummary)}[/]");
                     break;
                 case ExecutionEventKind.StepCompleted:
                     console.MarkupLine($"{indent}{Outcome(value.Outcome)} {Escape(StepName(value.Path))}{target}{elapsed}");

@@ -39,6 +39,7 @@ public sealed class InMemoryTargetTransport
 public sealed class InMemoryTarget
 {
     private readonly ConcurrentQueue<InMemoryTargetSession> _sessions = new();
+    private readonly ConcurrentDictionary<string, Queue<CommandResult>> _commandResponses = new(StringComparer.Ordinal);
     private int _unhandledCommandCount;
 
     public InMemoryTarget(TargetHost target)
@@ -79,6 +80,25 @@ public sealed class InMemoryTarget
 
     /// <summary>Returns null to use the default simulation for the command.</summary>
     public Func<InMemoryTargetSession, ShellCommand, CancellationToken, ValueTask<CommandResult?>>? CommandHandler { get; set; }
+
+    /// <summary>Registers exact script responses in order. The final response repeats on subsequent calls.</summary>
+    public InMemoryTarget WithCommandResponses(string script, params CommandResult[] responses)
+    {
+        ArgumentNullException.ThrowIfNull(script);
+        ArgumentNullException.ThrowIfNull(responses);
+        if (responses.Length == 0 || responses.Any(response => response is null))
+            throw new ArgumentException("At least one non-null response is required.", nameof(responses));
+        _commandResponses[script] = new Queue<CommandResult>(responses);
+        return this;
+    }
+
+    internal CommandResult? NextCommandResponse(string script)
+    {
+        if (!_commandResponses.TryGetValue(script, out var responses))
+            return null;
+        lock (responses)
+            return responses.Count > 1 ? responses.Dequeue() : responses.Peek();
+    }
 
     /// <summary>Runs when a service goes from running to stopped, before the action returns.</summary>
     public Func<InMemoryTarget, string, CancellationToken, ValueTask>? ServiceStopped { get; set; }
@@ -533,6 +553,8 @@ public sealed class InMemoryTargetSession : ITargetSession
         if (Host.CommandHandler is { } handler &&
             await handler(this, command, cancellationToken).ConfigureAwait(false) is { } response)
             return response;
+        if (Host.NextCommandResponse(command.Script) is { } scripted)
+            return scripted;
 
         string Arg(string key) => command.Environment?.GetValueOrDefault(key) ?? "";
         var path = Arg(TargetCommands.PathKey);

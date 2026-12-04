@@ -228,7 +228,8 @@ internal sealed partial class PipelineRun(
             var result = new BlockResult();
             if (opening.Succeeded || session.OnFailure is FailurePolicy.Continue)
             {
-                var initialCounts = children.ToDictionary(child => child.Id, child => child.Plan.Mutations);
+                var initialCounts = _connected.Values.ToDictionary(host => host.Id,
+                    host => (host.Plan.Mutations, host.Plan.DeferredChecks));
                 result.Merge(await Block(session.Init, children, sessionExcluded, limits, [.. path, "Init"], session.OnFailure)
                     .ConfigureAwait(false));
 
@@ -237,7 +238,12 @@ internal sealed partial class PipelineRun(
                     var ready = children.Where(child => !result.FailedHosts.Contains(child.Id)).ToArray();
                     if (Planning)
                     {
-                        var deferred = ready.Where(child => child.Plan.Mutations != initialCounts[child.Id]).ToArray();
+                        // A pending readiness check may gate the entire cohort or an external scope.
+                        // Do not evaluate the body against only part of that cohort.
+                        var pendingCheck = _connected.Values.Any(host =>
+                            host.Plan.DeferredChecks != initialCounts[host.Id].DeferredChecks);
+                        var deferred = pendingCheck ? ready : ready.Where(child =>
+                            child.Plan.Mutations != initialCounts[child.Id].Mutations).ToArray();
                         DeferBlock(session.Body, deferred, ExcludeOtherHosts(sessionExcluded, candidates, deferred),
                             path, "Pending session initialization.");
                         ready = ready.Except(deferred).ToArray();
@@ -326,9 +332,19 @@ internal sealed partial class PipelineRun(
                     DeferBlock(conditional.ThenBody, hosts, excluded, [.. path, "Then"], reason);
                     DeferBlock(conditional.OtherwiseBody, hosts, excluded, [.. path, "Otherwise"], reason);
                     break;
+                case WaitUntilNode wait:
+                    foreach (var host in hosts)
+                    {
+                        host.Defer(wait.Output);
+                        host.Plan.DeferredChecks++;
+                        RecordPlan(host, path, PlanDisposition.Deferred, $"{DescribeWait(wait)} {reason}");
+                    }
+                    break;
                 default:
                     foreach (var host in hosts)
                     {
+                        if (node is AssertNode)
+                            host.Plan.DeferredChecks++;
                         MarkMutation(node, host);
                         RecordPlan(host, path, PlanDisposition.Deferred, reason);
                     }
@@ -533,6 +549,7 @@ internal sealed partial class PipelineRun(
         public bool UnknownEffects { get; set; }
         public bool PendingReboot { get; set; }
         public int Mutations { get; set; }
+        public int DeferredChecks { get; set; }
     }
 
     private sealed class SessionHolder(ITargetSession session)

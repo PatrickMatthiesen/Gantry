@@ -50,6 +50,7 @@ public sealed class CliShowTests
             Assert.Contains("Otherwise", terminal);
             Assert.Contains("Rescue (Recovered)", terminal);
             Assert.Contains("Recover", terminal);
+            Assert.Contains("waitUntil: Ready (every 2000 ms, timeout 10000 ms)", terminal);
             Assert.DoesNotContain("never-open", terminal);
 
             using var json = JsonDocument.Parse(await RunAsync("--json"));
@@ -71,6 +72,10 @@ public sealed class CliShowTests
             var conditional = session.GetProperty("body")[1];
             Assert.Equal("Then step", conditional.GetProperty("then")[0].GetProperty("name").GetString());
             Assert.Equal("Else step", conditional.GetProperty("otherwise")[0].GetProperty("name").GetString());
+            var wait = session.GetProperty("body")[2];
+            Assert.Equal("waitUntil", wait.GetProperty("kind").GetString());
+            Assert.Equal(2000, wait.GetProperty("intervalMs").GetDouble());
+            Assert.Equal(10000, wait.GetProperty("timeoutMs").GetDouble());
             var rescue = scope.GetProperty("tryRescue");
             Assert.Equal("recovered", rescue.GetProperty("report").GetString());
             Assert.Equal("Recover", rescue.GetProperty("rescue")[0].GetProperty("name").GetString());
@@ -127,6 +132,8 @@ public sealed class CliShowTests
                     "Read condition");
                 body.When(condition, then => then.ExecWrite(new ShellCommand("true"), name: "Then step"),
                     otherwise => otherwise.ExecWrite(new ShellCommand("true"), name: "Else step"));
+                body.WaitUntil(new ShellCommand("true"), _ => throw new InvalidOperationException("Show evaluated a predicate."),
+                    TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), name: "Ready");
             });
             scope.Scope(new GroupSelector("web"), nested => nested.ExecWrite(new ShellCommand("true"), name: "Prepare"),
                 new DispatchPolicy.Serial(), name: "Prepare Linux");

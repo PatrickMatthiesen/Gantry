@@ -15,7 +15,8 @@ internal sealed partial class PipelineRun
     private async Task Leaf(IrNode node, HostContext host, string[] path)
     {
         var started = Stopwatch.GetTimestamp();
-        Report(ExecutionEventKind.StepStarted, path, host.Id);
+        Report(ExecutionEventKind.StepStarted, path, host.Id,
+            summary: !Planning && node is WaitUntilNode wait ? DescribeWait(wait) : null);
         try
         {
             var result = await Operation(node, host).ConfigureAwait(false);
@@ -36,6 +37,8 @@ internal sealed partial class PipelineRun
         {
             if (OutputOf(node) is { } output)
                 host.Defer(output);
+            if (node is AssertNode)
+                host.Plan.DeferredChecks++;
             RecordPlannedChange(node, host, PlanDisposition.Deferred);
             MarkMutation(node, host);
             RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.", Stopwatch.GetElapsedTime(started));
@@ -46,7 +49,7 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task<OperationResult> Operation(IrNode node, HostContext host)
+    private async Task<OperationResult> Operation(IrNode node, HostContext host, CancellationToken? probeToken = null)
     {
         switch (node)
         {
@@ -64,14 +67,14 @@ internal sealed partial class PipelineRun
                 var path = read.Path.Resolve(host.Os, host);
                 if (Planning && IsProvisional(host, path))
                     throw new DeferredValueException();
-                var content = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
+                var content = await host.ControlSession.ReadFileAsync(path, probeToken ?? cancellationToken).ConfigureAwait(false);
                 host.Set(read.Output, content);
                 return OperationResult.NoChange;
             case ReadServiceNode read:
                 if (Planning && host.Plan.PendingReboot)
                     throw new DeferredValueException();
                 var service = read.Service.Select(host.Os);
-                var state = await ReadService(host, service).ConfigureAwait(false);
+                var state = await ReadService(host, service, probeToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
                 host.Set(read.Output, state);
@@ -79,7 +82,8 @@ internal sealed partial class PipelineRun
             case ReadExecNode read:
                 if (Planning && (host.Shell.DeferredCommand || host.Plan.PendingReboot))
                     throw new DeferredValueException();
-                var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), cancellationToken).ConfigureAwait(false);
+                var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), probeToken ?? cancellationToken)
+                    .ConfigureAwait(false);
                 var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
                     host.Plan.Files.Count > 0 || host.Plan.Services.Count > 0);
                 var summary = read.Redacted ? null : SummarizeReadExec(command, pending);
@@ -90,6 +94,8 @@ internal sealed partial class PipelineRun
                 }
                 host.Set(read.Output, command);
                 return new OperationResult(PlanDisposition.NoChange, summary);
+            case WaitUntilNode wait:
+                return await WaitUntil(wait, host).ConfigureAwait(false);
             case WriteFileNode write:
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
                     _ => write.Content.Resolve(host), transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
@@ -126,6 +132,102 @@ internal sealed partial class PipelineRun
                 throw new InvalidOperationException("An unsupported node reached execution.");
         }
     }
+
+    private static string DescribeWait(WaitUntilNode node)
+    {
+        var probe = node.Probe switch
+        {
+            ReadFileNode => "the file predicate succeeds",
+            ReadServiceNode => "the service predicate succeeds",
+            ReadExecNode => "the command predicate succeeds",
+            _ => "the predicate succeeds"
+        };
+        return $"Will wait until {probe} with interval {node.Interval:c} and timeout {node.Timeout:c}.";
+    }
+
+    private async Task<OperationResult> WaitUntil(WaitUntilNode node, HostContext host)
+    {
+        if (Planning)
+        {
+            host.Defer(node.Output);
+            host.Plan.DeferredChecks++;
+            return new OperationResult(PlanDisposition.Deferred, DescribeWait(node));
+        }
+
+        var started = Stopwatch.GetTimestamp();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(RoundUpTimer(node.Timeout));
+        var token = deadline.Token;
+        var probeHost = host.Fork();
+        long attempts = 0;
+        string? lastSummary = null;
+
+        bool Expired() => Stopwatch.GetElapsedTime(started) >= node.Timeout || token.IsCancellationRequested;
+        string AttemptSummary() => $"{attempts} attempt{(attempts == 1 ? "" : "s")} (elapsed {Stopwatch.GetElapsedTime(started):c})";
+
+        while (!Expired())
+        {
+            attempts++;
+            OperationResult result;
+            try
+            {
+                // The transport must cooperate with cancellation. Abandoning this await could race session cleanup.
+                result = await Operation(node.Probe, probeHost, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                break;
+            }
+            object? value = node.Probe switch
+            {
+                ReadFileNode read => probeHost.Read(read.Output),
+                ReadServiceNode read => probeHost.Read(read.Output),
+                ReadExecNode read => probeHost.Read(read.Output),
+                _ => throw new InvalidOperationException("An unsupported wait probe reached execution.")
+            };
+            lastSummary = node.Probe switch
+            {
+                ReadFileNode => value is null ? "File missing." : "File exists.",
+                ReadServiceNode => $"Service state: {(ServiceState)value!}.",
+                ReadExecNode { Redacted: true } => "Command result redacted.",
+                ReadExecNode => result.Summary ?? $"Exit code {((CommandResult)value!).ExitCode}.",
+                _ => null
+            };
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Expired())
+                break;
+            var satisfied = node.Evaluate(probeHost);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Expired())
+                break;
+            if (satisfied)
+            {
+                host.Set(node.Output, value);
+                return new OperationResult(PlanDisposition.NoChange,
+                    $"Predicate satisfied after {AttemptSummary()}. Last result: {lastSummary}");
+            }
+
+            var remaining = node.Timeout - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero)
+                break;
+            try
+            {
+                await Task.Delay(RoundUpTimer(node.Interval < remaining ? node.Interval : remaining), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        throw new StepException("WAIT_UNTIL_TIMEOUT",
+            $"Wait timed out after {AttemptSummary()}. Last completed result: {lastSummary ?? "No probe completed."}");
+    }
+
+    // .NET timers truncate fractional milliseconds. Round up to avoid a zero-delay polling loop.
+    private static TimeSpan RoundUpTimer(TimeSpan duration) => TimeSpan.FromMilliseconds(Math.Ceiling(duration.TotalMilliseconds));
 
     private string? SummarizeReadExec(CommandResult result, bool pending)
     {
@@ -491,10 +593,10 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task<ServiceState> ReadService(HostContext host, ServiceSpec service)
+    private async Task<ServiceState> ReadService(HostContext host, ServiceSpec service, CancellationToken? token = null)
     {
         var result = await RunCommand(host, TargetCommands.ReadService(service), "SERVICE_QUERY",
-            "Could not read the service state.").ConfigureAwait(false);
+            "Could not read the service state.", token).ConfigureAwait(false);
         return service is SystemdServiceSpec
             ? LinuxOsCommands.ParseServiceState(result.StandardOutput)
             : WindowsOsCommands.ParseServiceState(result.StandardOutput);
@@ -897,6 +999,7 @@ internal sealed partial class PipelineRun
         ReadFileNode read => read.Output,
         ReadServiceNode read => read.Output,
         ReadExecNode read => read.Output,
+        WaitUntilNode wait => wait.Output,
         WriteFileNode write => write.Output,
         TransformFileNode transform => transform.Output,
         EnsureDirectoryNode directory => directory.Output,

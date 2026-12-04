@@ -12,7 +12,6 @@ public sealed class TargetFixture
 {
     private readonly InMemoryTarget _host;
     private readonly ConcurrentQueue<ShellCommand> _commands = new();
-    private readonly ConcurrentDictionary<string, CommandResult> _responses = new(StringComparer.Ordinal);
 
     internal TargetFixture(InMemoryTarget host)
     {
@@ -26,7 +25,7 @@ public sealed class TargetFixture
                     ? new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(environment))
                     : null
             });
-            return ValueTask.FromResult(_responses.GetValueOrDefault(command.Script));
+            return ValueTask.FromResult<CommandResult?>(null);
         };
     }
 
@@ -66,7 +65,13 @@ public sealed class TargetFixture
     {
         ArgumentNullException.ThrowIfNull(script);
         ArgumentNullException.ThrowIfNull(result);
-        _responses[script] = result;
+        return WithCommandResponses(script, result);
+    }
+
+    /// <summary>Registers exact script responses in order. The final response repeats on subsequent calls.</summary>
+    public TargetFixture WithCommandResponses(string script, params CommandResult[] responses)
+    {
+        _host.WithCommandResponses(script, responses);
         return this;
     }
 

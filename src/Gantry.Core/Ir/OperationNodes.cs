@@ -58,6 +58,27 @@ public sealed record ReadExecNode(
     public bool Redacted { get; init; }
 }
 
+/// <summary>Repeats a read-only probe until its predicate succeeds or the timeout expires.</summary>
+public abstract record WaitUntilNode(string Name, IrNode Probe, TimeSpan Interval, TimeSpan Timeout) : IrNode(Name)
+{
+    public abstract ValueRef Output { get; }
+    public abstract bool HasPredicate { get; }
+    public abstract bool Evaluate(IValueReader values);
+}
+
+public sealed record WaitUntilNode<T>(
+    string Name,
+    IrNode Probe,
+    TimeSpan Interval,
+    TimeSpan Timeout,
+    ValueRef<T> TypedOutput,
+    Func<T, bool> Predicate) : WaitUntilNode(Name, Probe, Interval, Timeout)
+{
+    public override ValueRef Output => TypedOutput;
+    public override bool HasPredicate => Predicate is not null;
+    public override bool Evaluate(IValueReader values) => Predicate(values.Read(TypedOutput));
+}
+
 public sealed record WriteFileNode(
     string Name,
     PlatformProfile<string> Path,

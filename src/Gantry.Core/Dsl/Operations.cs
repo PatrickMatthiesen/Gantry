@@ -28,6 +28,62 @@ public abstract partial class StepBuilder
     public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null, bool redacted = false) =>
         ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name, redacted);
 
+    /// <summary>Polls a file and returns the contents that satisfy the predicate.</summary>
+    public ValueRef<ReadOnlyMemory<byte>?> WaitUntil(
+        PlatformProfile<string> probe, Func<ReadOnlyMemory<byte>?, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return AddWaitUntil<ReadOnlyMemory<byte>?>(predicate, interval, timeout, name,
+            Describe("Wait until file", probe, value => value),
+            output => new ReadFileNode(output.Name, probe, output));
+    }
+
+    public ValueRef<ReadOnlyMemory<byte>?> WaitUntil(
+        ValueRef<string> probe, Func<ReadOnlyMemory<byte>?, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return WaitUntil(PlatformProfile<string>.FromValue(probe), predicate, interval, timeout, name);
+    }
+
+    /// <summary>Polls a service and returns the state that satisfies the predicate.</summary>
+    public ValueRef<ServiceState> WaitUntil(
+        PlatformProfile<ServiceSpec> probe, Func<ServiceState, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return AddWaitUntil(predicate, interval, timeout, name,
+            Describe("Wait until service", probe, spec => spec.Name),
+            output => new ReadServiceNode(output.Name, probe, output));
+    }
+
+    /// <summary>Polls a read-only shell command and returns the result that satisfies the predicate.</summary>
+    public ValueRef<CommandResult> WaitUntil(
+        PlatformProfile<ShellCommand> probe, Func<CommandResult, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null, bool redacted = false)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return AddWaitUntil(predicate, interval, timeout, name, "Wait until shell command",
+            output => new ReadExecNode(output.Name, probe, output) { Redacted = redacted });
+    }
+
+    public ValueRef<CommandResult> WaitUntil(
+        ShellCommand probe, Func<CommandResult, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null, bool redacted = false)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return WaitUntil(Platform.Select(probe, probe), predicate, interval, timeout, name, redacted);
+    }
+
+    public ValueRef<CommandResult> WaitUntil(
+        ValueRef<ShellCommand> probe, Func<CommandResult, bool> predicate,
+        TimeSpan interval, TimeSpan timeout, string? name = null, bool redacted = false)
+    {
+        ArgumentNullException.ThrowIfNull(probe);
+        return WaitUntil(PlatformProfile<ShellCommand>.FromValue(probe), predicate, interval, timeout, name, redacted);
+    }
+
     /// <summary>Writes changed content or access. A validator uses exactly one whitespace-delimited, unquoted %s argument
     /// for the staged path. Backup preserves the previous live file at path + ".bak" on publication.</summary>
     public ValueRef<ChangeResult> WriteFile(
@@ -198,6 +254,21 @@ public abstract partial class StepBuilder
         var output = new ValueRef<T>(StepName(name, defaultName));
         _steps.Add(createNode(output));
         return output;
+    }
+
+    private ValueRef<T> AddWaitUntil<T>(
+        Func<T, bool> predicate, TimeSpan interval, TimeSpan timeout, string? name,
+        string defaultName, Func<ValueRef<T>, IrNode> createProbe)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        var maxDuration = TimeSpan.FromMilliseconds(uint.MaxValue - 1);
+        if (timeout <= TimeSpan.Zero || timeout > maxDuration)
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Expected a positive timer-compatible timeout.");
+        if (interval <= TimeSpan.Zero || interval > timeout)
+            throw new ArgumentOutOfRangeException(nameof(interval), "Expected a positive interval no greater than the timeout.");
+
+        return AddOutput<T>(name, defaultName,
+            output => new WaitUntilNode<T>(output.Name, createProbe(output), interval, timeout, output, predicate));
     }
 
     private static string Describe<T>(string verb, PlatformProfile<T> profile, Func<T, string> describe)
