@@ -23,6 +23,8 @@ public sealed record PipelineNode(string Kind, string Name)
     public IReadOnlyList<PipelineNode>? Then { get; init; }
     public IReadOnlyList<PipelineNode>? Otherwise { get; init; }
     public PipelineRescue? TryRescue { get; init; }
+    public double? IntervalMs { get; init; }
+    public double? TimeoutMs { get; init; }
 }
 
 public sealed record PipelineRescue(RescueReport Report, IReadOnlyList<PipelineNode> Rescue);
@@ -93,6 +95,14 @@ public static class PipelineInspector
                     {
                         Then = Block(conditional.ThenBody, hosts, parentShells),
                         Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
+                    };
+
+                case WaitUntilNode wait:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    return new PipelineNode("waitUntil", wait.Name)
+                    {
+                        IntervalMs = wait.Interval.TotalMilliseconds,
+                        TimeoutMs = wait.Timeout.TotalMilliseconds
                     };
 
                 default:

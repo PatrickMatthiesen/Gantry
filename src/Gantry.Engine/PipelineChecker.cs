@@ -310,6 +310,32 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Profile(read.Command);
                         Define(read.Output);
                         break;
+                    case WaitUntilNode wait:
+                        if (!wait.HasPredicate)
+                            Error("WAIT_UNTIL_PREDICATE", $"{path} requires a predicate.");
+                        if (wait.Timeout <= TimeSpan.Zero || wait.Timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+                            Error("WAIT_UNTIL_TIMEOUT", $"{path} requires a positive timer-compatible timeout.");
+                        if (wait.Interval <= TimeSpan.Zero || (wait.Timeout > TimeSpan.Zero && wait.Interval > wait.Timeout) ||
+                            wait.Interval > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
+                            Error("WAIT_UNTIL_INTERVAL", $"{path} requires a positive timer-compatible interval no greater than the timeout.");
+                        switch (wait.Probe)
+                        {
+                            case ReadFileNode read:
+                                WaitProbe(read.Path, read.Output, wait.Output);
+                                break;
+                            case ReadServiceNode read:
+                                WaitProbe(read.Service, read.Output, wait.Output);
+                                break;
+                            case ReadExecNode read:
+                                WaitProbe(read.Command, read.Output, wait.Output);
+                                break;
+                            default:
+                                Error("WAIT_UNTIL_PROBE", $"{path} requires a read file, read service or read exec probe.");
+                                break;
+                        }
+                        if (wait.Output is not null)
+                            Define(wait.Output);
+                        break;
                     case WriteFileNode write:
                         Profile(write.Path);
                         Profile(write.Access);
@@ -406,6 +432,16 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 {
                     if (!defined.Add(reference))
                         Error("VALUE_DUPLICATE", $"{path} defines output '{reference.Name}' more than once.");
+                }
+
+                void WaitProbe<T>(PlatformProfile<T>? profile, ValueRef? probeOutput, ValueRef? waitOutput)
+                {
+                    if (profile is null)
+                        Error("WAIT_UNTIL_PROBE", $"{path} requires a probe with a profile.");
+                    else
+                        Profile(profile);
+                    if (waitOutput is null || waitOutput.IsTargetValue || !ReferenceEquals(waitOutput, probeOutput))
+                        Error("WAIT_UNTIL_OUTPUT", $"{path} requires the probe and wait to share the same non-inventory output reference.");
                 }
 
                 void Validator(string? template)

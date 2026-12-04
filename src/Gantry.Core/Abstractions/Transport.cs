@@ -11,6 +11,10 @@ public interface ITargetTransport
     ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default);
 }
 
+/// <summary>A target session with stateful operations and cooperative cancellation.</summary>
+/// <remarks>Implementations must honor cancellation tokens and finish or cancel in-flight I/O before returning.
+/// Cancellation may require closing a session or waiting for transport cleanup. The caller must not abandon an
+/// in-flight operation and concurrently reuse or dispose the session.</remarks>
 public interface ITargetSession : IAsyncDisposable
 {
     TargetHost Target { get; }

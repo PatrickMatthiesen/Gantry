@@ -113,6 +113,25 @@ Environment and target schemas can allow extra keys owned by a project or pipeli
 
 Plan and apply display a short summary of `ReadExec` output. Gantry scrubs resolved secret values and common credential patterns such as authorization headers, private keys, and access tokens. Use `redacted: true` on probes that can return sensitive output, such as secrets already on the target.
 
+## Wait for readiness
+
+Use `WaitUntil` to poll a read-only shell command, service state, or file until a predicate returns `true`. For example:
+
+```csharp
+var ready = scope.WaitUntil(
+    new ShellCommand("systemctl is-active myapp"),
+    result => result.ExitCode == 0,
+    interval: TimeSpan.FromSeconds(2),
+    timeout: TimeSpan.FromMinutes(1),
+    name: "Wait for myapp");
+```
+
+The returned value reference contains the successful probe result. Plan defers the wait and any dependent operations without executing the probe. A deferred wait or assertion in session initialization also defers the session body for the entire cohort. Apply makes the first attempt immediately and waits between unsuccessful attempts. The timeout covers the probe and the delay. Target transports must honor cancellation cooperatively. Transport cleanup may finish after the deadline. A predicate should be pure and return promptly. A timeout reports the attempt count, elapsed time, and a sanitized summary of the last completed result. For shell commands that can return sensitive output, use `redacted: true`.
+
+In a test fixture, use `WithCommandResponses(script, first, second, third)` to return a sequence of command results. The last response repeats after the sequence runs out. Use a short polling interval in tests.
+
+If a later read requires the readiness confirmed by a wait, make it depend on the returned value reference or put the wait in session initialization and the read in the session body. Plan can still execute independent reads after a standalone wait.
+
 ## Filesystem operations
 
 `EnsureDirectory` creates missing directories and reconciles the optional access specification. `EnsureSymlink` creates a symbolic link or, on Linux, corrects its target. Windows refuses to replace an existing link that points to a different target. Neither operation replaces a regular file or directory of the wrong kind. Both report whether a change is needed in plan and skip changes when the target already matches during apply. The link's parent must exist or be created by an earlier step.

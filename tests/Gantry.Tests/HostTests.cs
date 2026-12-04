@@ -45,7 +45,7 @@ public sealed class HostTests : IDisposable
         var result = await RunAsync("list");
 
         Assert.Equal(0, result.ExitCode);
-        Assert.Equal(["custom-pipeline", "metricsService"],
+        Assert.Equal(["custom-pipeline", "metricsService", "wait-ready"],
             result.Summary.GetProperty("pipelines").EnumerateArray().Select(item => item.GetString()));
     }
 
@@ -97,6 +97,22 @@ public sealed class HostTests : IDisposable
         Assert.Equal("Write without inputs", step.GetProperty("path").EnumerateArray().Last().GetString());
     }
 
+    [Fact]
+    public async Task WaitUntilPlanAndApplyRenderJsonSummaries()
+    {
+        var plan = await RunAsync("plan", "wait-ready", "--target", "first");
+        Assert.Equal(0, plan.ExitCode);
+        var pending = Assert.Single(plan.Summary.GetProperty("steps").EnumerateArray());
+        Assert.Equal("deferred", pending.GetProperty("disposition").GetString());
+        Assert.StartsWith("Will wait until", pending.GetProperty("summary").GetString());
+
+        var apply = await RunAsync("apply", "wait-ready", "--target", "first", "--env", "home", "--yes");
+        Assert.Equal(0, apply.ExitCode);
+        var ready = Assert.Single(apply.Summary.GetProperty("steps").EnumerateArray());
+        Assert.Equal("unchanged", ready.GetProperty("outcome").GetString());
+        Assert.Contains("3 attempts", ready.GetProperty("summary").GetString());
+    }
+
     private async Task<(int ExitCode, JsonElement Summary)> RunAsync(params string[] args)
     {
         using var terminal = new StringWriter();
@@ -117,6 +133,8 @@ public sealed class HostTests : IDisposable
             host.ThrowOnUnhandledCommand = true;
             host.CommandHandler = (_, command, _) => ValueTask.FromResult<CommandResult?>(
                 command.Script == "true" ? new CommandResult(0, "", "") : null);
+            host.WithCommandResponses("readiness", new CommandResult(1, "", "starting"),
+                new CommandResult(1, "", "warming"), new CommandResult(0, "ready", ""));
         }
         var factory = args[0] is "plan" or "apply"
             ? new InMemoryServiceFactory(transport, validateProvider: _ => null)
@@ -126,6 +144,9 @@ public sealed class HostTests : IDisposable
                 Build($"Write {inputs["label"]}", new InputSchema([new InputField("label", InputFieldType.String)])),
                 project: "external")
             .AddPipeline("metricsService", () => Build("Write without inputs"))
+            .AddPipeline("wait-ready", () => PipelineBuilder.Build("wait-ready", pipeline =>
+                pipeline.WaitUntil(new ShellCommand("readiness"), result => result.ExitCode == 0,
+                    TimeSpan.FromMilliseconds(2), TimeSpan.FromSeconds(5), name: "Ready")))
             .AddSecretProvider("custom", _ => throw new InvalidOperationException("This command must not construct providers."))
             .RunAsync(console, json, serviceFactory: factory);
         using var summary = JsonDocument.Parse(json.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
