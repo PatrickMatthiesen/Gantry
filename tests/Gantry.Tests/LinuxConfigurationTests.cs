@@ -276,16 +276,30 @@ public sealed class LinuxConfigurationTests
         target.AssertFile(KeysPath, existing + Key + "\n");
     }
 
-    [Fact]
-    public async Task NonExclusiveAuthorizedKeysDoesNotTreatCertificateCommentsAsKeys()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NonExclusiveAuthorizedKeysDoesNotTreatCertificateCommentsAsKeys(bool extendedSignature)
     {
-        const string certificate = "ssh-ed25519-cert-v01@openssh.com " +
+        var certificate = "ssh-ed25519-cert-v01@openssh.com " +
             "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIN1I+aK1PoqDrBAhmkiL93rTfgVJkBx3LI3cA1ztYzPx" +
             "AAAAIMcSMrrKuZUoOGKNEp+cmg3DbRVinz5G1w7ACVjIQZKeAAAAAAAAAAAAAAABAAAABHRlc3QAAAAJAAAABWFsaWNl" +
             "AAAAAAAAAAD//////////wAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcA" +
             "AAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAz" +
             "AAAAC3NzaC1lZDI1NTE5AAAAIMEpJNYDqKHZ5IE7bZQOrKwwX0A6u6aGqE8198cBW3XPAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAscBmPKmD9" +
             "TPlXxCTh6hQXrxsIp2+M6kF1Q1/tThg8nO9q92YSCz86Mcig9blEIBgixpFJLUdUXAi1bOtQZ+gK";
+        if (extendedSignature)
+        {
+            // Exercise an opaque signature envelope with additional algorithm-specific fields.
+            // Neither this synthetic signature nor the original is verified by the transform.
+            var fields = certificate.Split(' ');
+            var blob = Convert.FromBase64String(fields[1]);
+            const int originalSignatureLength = 83;
+            var lengthOffset = blob.Length - originalSignatureLength - sizeof(uint);
+            Assert.Equal((uint)originalSignatureLength, BinaryPrimitives.ReadUInt32BigEndian(blob.AsSpan(lengthOffset)));
+            BinaryPrimitives.WriteUInt32BigEndian(blob.AsSpan(lengthOffset), originalSignatureLength + 5);
+            certificate = fields[0] + " " + Convert.ToBase64String([.. blob, 1, 0, 0, 0, 1]);
+        }
         var fixture = Fixture();
         var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
         var target = fixture.Target("linux").WithFile(KeysPath, existing);

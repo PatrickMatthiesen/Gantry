@@ -29,7 +29,7 @@ public static class LinuxConfigurationExtensions
     /// ECDSA points must use uncompressed encoding. Certificates and per-key options are not accepted in
     /// declarations. By default, Present replaces the entire file, and an explicit empty list writes an empty file.
     /// With exclusive set to false, Present preserves existing bytes and appends missing keys by key type and
-    /// blob, regardless of comment or recognized existing key options. A matching key with ambiguous options
+    /// decoded blob, regardless of comment or recognized existing key options. A matching key with ambiguous options
     /// fails without changing the file. An empty list preserves existing content.
     /// Absent removes the whole file regardless of exclusive. Removal refuses symlinks and requires every ancestor
     /// to be owned by root or the effective user without group or other write permissions.</remarks>
@@ -511,10 +511,11 @@ public static class LinuxConfigurationExtensions
         if (!ReadString(ref signingFields, out var signingType))
             return false;
         var signingName = Encoding.ASCII.GetString(signingType);
+        // Signature formats vary by algorithm. Only the outer wire string matters for
+        // recognizing the certificate's comment boundary, not signature verification.
         return (ValidKeyBlob(signingName, signingKey) ||
                 (signingName is "ssh-rsa" or "ssh-dss" && NormalizeMpints(signingName, signingKey) is not null)) &&
-            ReadString(ref signature, out var algorithm) && !algorithm.IsEmpty &&
-            ReadString(ref signature, out var data) && !data.IsEmpty && signature.IsEmpty;
+            !signature.IsEmpty;
     }
 
     private static bool ValidWireStringList(ReadOnlySpan<byte> blob, bool paired)
