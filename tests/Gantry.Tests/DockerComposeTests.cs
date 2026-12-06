@@ -365,7 +365,15 @@ public sealed class DockerComposeTests
             line.Contains(Quote(os, "*"), StringComparison.Ordinal) &&
             line.Contains(Quote(os, "config"), StringComparison.Ordinal) &&
             line.Contains(Quote(os, "--no-consistency"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--no-normalize"), StringComparison.Ordinal) &&
             line.Contains(Quote(os, "--hash"), StringComparison.Ordinal));
+        var declarationArguments = string.Join(os == TargetOs.Linux ? " " : ", ",
+            new[] { "--profile", "*", "config", "--no-consistency", "--services" }.Select(arg => Quote(os, arg)));
+        Assert.Contains(probe.Split('\n'), line =>
+            line.Contains(declarationArguments, StringComparison.Ordinal) &&
+            line.Contains(Quote(os, first), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, second), StringComparison.Ordinal) &&
+            !line.Contains(Quote(os, "extra"), StringComparison.Ordinal));
         AssertArgument("up", mutation);
         AssertArgument("--pull", mutation);
         AssertArgument("always", mutation);
@@ -380,6 +388,7 @@ public sealed class DockerComposeTests
         Assert.Equal(probe, Assert.Single(target.Commands).Script);
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("node", Name);
         target.AssertCommandInvoked(mutation, 1);
+        Assert.All(target.Commands, command => Assert.Equal("false", command.Environment?["COMPOSE_IGNORE_ORPHANS"]));
     }
 
     [Theory]
@@ -410,20 +419,32 @@ public sealed class DockerComposeTests
     }
 
     [Theory]
-    [InlineData(TargetOs.Linux, ComposeStackState.Running)]
-    [InlineData(TargetOs.Linux, ComposeStackState.Absent)]
-    [InlineData(TargetOs.Windows, ComposeStackState.Running)]
-    [InlineData(TargetOs.Windows, ComposeStackState.Absent)]
-    public void MutationExplicitlyDisablesOrphanRemovalWhenNotRequested(TargetOs os, ComposeStackState state)
+    [InlineData(TargetOs.Linux, ComposeStackState.Running, false)]
+    [InlineData(TargetOs.Linux, ComposeStackState.Absent, false)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Running, false)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Absent, false)]
+    [InlineData(TargetOs.Linux, ComposeStackState.Running, true)]
+    [InlineData(TargetOs.Linux, ComposeStackState.Absent, true)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Running, true)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Absent, true)]
+    public void ProbeAndMutationRespectOrphanRemovalOption(TargetOs os, ComposeStackState state, bool removeOrphans)
     {
         var pipeline = PipelineBuilder.Build("Compose", graph =>
-            graph.EnsureComposeStack(ComposeFile, state, removeOrphans: false, name: Name));
+            graph.EnsureComposeStack(ComposeFile, state, removeOrphans: removeOrphans, name: Name));
         var before = state == ComposeStackState.Running ? Snapshot(os) : Snapshot(os, containers: [Container()]);
-        var mutation = Apply(pipeline, before);
+        var node = Node(pipeline);
+        var probe = os == TargetOs.Windows ? node.Probe.Windows : node.Probe.Linux;
+        var values = new NoValues();
+        var plan = node.Evaluate(before, values);
+        Assert.True(plan.Changed);
+        var mutation = node.BuildApply(plan.State, values);
 
-        AssertArgument(state == ComposeStackState.Running ? "up" : "down", mutation);
-        Assert.Contains(Quote(os, "--remove-orphans=false"), mutation);
-        Assert.DoesNotContain(Quote(os, "--remove-orphans"), mutation);
+        AssertArgument(state == ComposeStackState.Running ? "up" : "down", mutation.Script);
+        Assert.Contains(Quote(os, removeOrphans ? "--remove-orphans" : "--remove-orphans=false"), mutation.Script);
+        Assert.DoesNotContain(Quote(os, removeOrphans ? "--remove-orphans=false" : "--remove-orphans"), mutation.Script);
+        var expectedEnvironment = removeOrphans ? "false" : null;
+        Assert.Equal(expectedEnvironment, probe.Environment?.GetValueOrDefault("COMPOSE_IGNORE_ORPHANS"));
+        Assert.Equal(expectedEnvironment, mutation.Environment?.GetValueOrDefault("COMPOSE_IGNORE_ORPHANS"));
     }
 
     [Theory]

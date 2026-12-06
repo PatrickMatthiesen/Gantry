@@ -147,12 +147,13 @@ public static class ComposeStackExtensions
         var config = ComposeCommand(options, os, ["config", "--format", "json"]);
         // Hash the resolved model, including env_file values. Hashing the original files does not
         // resolve service env_file entries on some Compose versions. Compose escapes literal
-        // dollars in its canonical output, so reload with normal interpolation to decode them.
+        // dollars in its canonical output, so reload with normal interpolation to decode values.
+        // The hash model rewriters decode member names, which interpolation does not visit.
         // The canonical model is already validated and normalized. Do not add implicit
         // dependencies on resolved volumes_from container IDs when loading it again.
         var hashes = ComposeCommand(options with { Files = ["-"], Profiles = ["*"] }, os,
             ["config", "--no-consistency", "--no-normalize", "--hash", "*"]);
-        var declared = ComposeCommand(options with { Profiles = ["*"] }, os, ["config", "--services"]);
+        var declared = ComposeCommand(options with { Profiles = ["*"] }, os, ["config", "--no-consistency", "--services"]);
         var ps = ComposeCommand(options, os, ["ps", "--all", "--quiet"]);
         if (os == TargetOs.Linux)
         {
@@ -217,12 +218,12 @@ public static class ComposeStackExtensions
             """;
     }
 
-    // Work on canonical JSON rather than the original Compose files. Only service-level keys
-    // are rewritten; quoted strings elsewhere (including environment values and extensions)
-    // remain byte-for-byte unchanged. Compose resolves these references before labeling containers.
+    // Work on canonical JSON rather than the original Compose files. Decode escaped dollars in
+    // member names and rewrite service-level references. Quoted values elsewhere (including
+    // environment values and extensions) remain unchanged. Compose resolves these references before labeling containers.
     // Its canonical JSON uses two-space indentation and a separate line for every service and
     // dependency object. A missing referenced container is left unresolved for Compose up.
-    private const string LinuxHashModel = """
+    internal const string LinuxHashModel = """
         !model {
             if ($0 == "gantry-compose-config") { model = 1; next }
             if ($0 == "") next
@@ -258,7 +259,7 @@ public static class ComposeStackExtensions
                 if (services) {
                     if (row == "      \"depends_on\": {") section = "depends"
                     else if (row == "      \"volumes_from\": [") section = "volumes"
-                    else if (row ~ /^      [}\]][,]?$/) {
+                    else if (row == "      }" || row == "      }," || row == "      ]" || row == "      ],") {
                         if (section == "depends") sub(/,$/, "", output[k])
                         section = ""
                     } else if (section == "depends" && row ~ /^        "[A-Za-z0-9_.-]+": \{$/) {
@@ -283,6 +284,12 @@ public static class ComposeStackExtensions
                             sub(/"service:[^"]+"/, "\"container:" ids[key] "\"", row)
                     }
                 }
+                if (match(row, /^ *"([^"\\]|\\.)*":/)) {
+                    prefix = substr(row, 1, RLENGTH)
+                    suffix = substr(row, RLENGTH + 1)
+                    gsub(/\$\$/, "$", prefix)
+                    row = prefix suffix
+                }
                 output[++k] = row
             }
             for (i = 1; i <= k; i++) print output[i]
@@ -291,7 +298,7 @@ public static class ComposeStackExtensions
 
     // Keep the same line-level transformation on Windows to avoid reserializing arbitrary
     // Compose data (PowerShell JSON conversion can change case-sensitive keys and numbers).
-    private const string WindowsHashModel = """
+    internal const string WindowsHashModel = """
         $byService = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         foreach ($row in $containers) {
             $item = ConvertFrom-Json -InputObject $row
@@ -353,6 +360,10 @@ public static class ComposeStackExtensions
                         $row = $row -creplace '"service:[^"]+"', ('"container:' + $byService[$key].Id + '"')
                     }
                 }
+            }
+            if ($row -cmatch '^ *"([^"\\]|\\.)*":') {
+                $prefix = $Matches[0]
+                $row = $prefix.Replace('$$', '$') + $row.Substring($prefix.Length)
             }
             $output.Add($row)
         }
@@ -485,12 +496,15 @@ public static class ComposeStackExtensions
 
     private static ShellCommand Script(StackOptions options, TargetOs os, string body, TimeSpan? timeout = null)
     {
+        var environment = options.RemoveOrphans
+            ? new Dictionary<string, string> { ["COMPOSE_IGNORE_ORPHANS"] = "false" }
+            : null;
         if (os == TargetOs.Linux)
         {
             var directory = options.WorkingDirectory is null
                 ? ""
                 : $"CDPATH= cd -- {PosixLiteral(options.WorkingDirectory)} >/dev/null || exit \"$?\"\n";
-            return new ShellCommand(directory + body, Timeout: timeout) { PreserveShellState = false };
+            return new ShellCommand(directory + body, environment, timeout) { PreserveShellState = false };
         }
 
         // The legacy Windows PowerShell native binder drops embedded quotes. Pass an explicitly
@@ -552,7 +566,7 @@ public static class ComposeStackExtensions
         if (options.WorkingDirectory is not null)
             script.Append("    } finally { Pop-Location }\n");
         script.Append("    $global:LASTEXITCODE = 0\n}\n");
-        return new ShellCommand(script.ToString(), Timeout: timeout) { PreserveShellState = false };
+        return new ShellCommand(script.ToString(), environment, timeout) { PreserveShellState = false };
     }
 
     private static string PosixLiteral(string value) => "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";

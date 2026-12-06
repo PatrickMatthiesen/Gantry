@@ -212,6 +212,8 @@ Plan reads the current Compose configuration and container state without startin
 
 Set `removeOrphans: true` to remove containers for services no longer declared in the Compose project. By default the module disables orphan removal, even when `COMPOSE_REMOVE_ORPHANS` is set on the target. Compose requires at least one selected service for orphan removal during `up`.
 
+The probe compares service configuration, not the image digest currently assigned to a mutable local tag. To deploy a new image under an unchanged tag, use an explicit `recreateOnChange` trigger. Set `pull: ComposePullPolicy.Always` to refresh the image during that reconciliation.
+
 ### CyberArk Central Credential Provider (CCP)
 
 Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:

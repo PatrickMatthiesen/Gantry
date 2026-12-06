@@ -3,6 +3,7 @@
     <Description>Declarative Docker Compose stack management for Gantry.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Gantry.Tests" />
     <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
   </ItemGroup>
 </Project>
