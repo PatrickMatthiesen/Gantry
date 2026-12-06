@@ -8,6 +8,7 @@
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../../src/Gantry.Engine/Gantry.Engine.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="Testcontainers" />
