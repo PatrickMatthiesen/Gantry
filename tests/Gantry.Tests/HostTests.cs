@@ -7,6 +7,7 @@ using Gantry.Engine.Testing;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Host;
+using Gantry.Secrets.CyberArk;
 using Spectre.Console;
 using Xunit;
 
@@ -84,6 +85,19 @@ public sealed class HostTests : IDisposable
         Assert.Equal(0, result.ExitCode);
         Assert.Empty(result.SelectedTargets);
         Assert.Empty(result.OpenedTargets);
+    }
+
+    [Fact]
+    public async Task CheckAcceptsRegisteredCyberArkKindWithoutConstructingProviders()
+    {
+        var envPath = Path.Combine(_directory.FullName, "home", "env.yaml");
+        var environment = File.ReadAllText(envPath).Replace("kind: custom, settings: {prefix: sample}",
+            "kind: cyberark, settings: {}", StringComparison.Ordinal);
+        File.WriteAllText(envPath, environment);
+
+        var result = await RunAsync("check", "custom-pipeline");
+
+        Assert.Equal(0, result.ExitCode);
     }
 
     [Fact]
@@ -200,6 +214,7 @@ public sealed class HostTests : IDisposable
                 pipeline.WaitUntil(new ShellCommand("readiness"), result => result.ExitCode == 0,
                     TimeSpan.FromMilliseconds(2), TimeSpan.FromSeconds(5), name: "Ready")))
             .AddSecretProvider("custom", _ => throw new InvalidOperationException("This command must not construct providers."))
+            .AddCyberArkSecretProvider()
             .AddTargetTransport(target => Select(target, "first"))
             .AddTargetTransport(target => Select(target, "second"))
             .AddTargetTransport(_ => throw new InvalidOperationException("A later selector must not run after a match."))

@@ -133,6 +133,44 @@ Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a 
 
 Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
 
+### CyberArk Central Credential Provider (CCP)
+
+Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:
+
+```csharp
+using Gantry.Secrets.CyberArk;
+
+// On your existing GantryHostBuilder:
+builder.AddCyberArkSecretProvider();
+```
+
+Configure the CCP connection in your environment YAML:
+
+```yaml
+secretProviders:
+  - id: ccp
+    kind: cyberark
+    settings:
+      baseUrl: https://ccp.example.com
+      appId: gantry-deploy
+      timeoutSeconds: 30
+      reason: Deployment
+      clientCertificatePath: /secure/gantry.pfx
+      clientCertificatePassphraseEnv: CCP_CERT_PASSPHRASE
+```
+
+`baseUrl` is the HTTPS server URL, with an optional deployment path prefix, before `/AIMWebService/api/Accounts`. `appId` is the CCP application ID. All other settings are optional. The default timeout is 30 seconds. For client certificate authentication, use a PFX file, a combined PEM file containing the certificate and private key, or a PEM certificate with `clientCertificateKeyPath` for a separate PEM private key. Encrypted private keys are supported. Supply a passphrase through `clientCertificatePassphraseEnv` rather than `clientCertificatePassphrase` in committed YAML. Protect the private key and limit the CCP application's permissions to the accounts Gantry needs. TLS server certificate validation stays enabled. `allowInsecureHttp: true` permits plaintext HTTP without a client certificate. Use this option only for local testing.
+
+Reference an account using `new SecretRef("ccp", "DeploymentSafe/Database", "latest")`. For folders, query selectors or other response fields, use the query form:
+
+- `Safe=DeploymentSafe&Folder=Root&Object=Database`
+- `Query=Safe%3DDeploymentSafe%3BObject%3DDatabase`
+- `Safe=DeploymentSafe&Object=Database&field=UserName&Reason=Deployment`
+
+Pipeline secret references reject whitespace in the short key. For values containing spaces, use the query form with percent-encoded values, for example `Safe=Team%20A&Object=Database`. Percent-encode special characters in query values. [CyberArk's CCP GET documentation](https://docs.cyberark.com/credential-providers/latest/en/content/ccp/calling-the-web-service-using-rest.htm) lists `+`, `&` and `%` as unsupported in URL values. Gantry's mock tests verify URI encoding, not CCP acceptance of those characters. The query form accepts an optional leading `?`. Use `Safe` and `Object` together, with an optional `Folder`, or use `Query` alone as the account selector. The optional `field` selects a string property in the CCP response and defaults to `Content`. Gantry rejects response bodies larger than 1 MiB (1,048,576 bytes). The optional `Reason` overrides the configured `reason`. Use `latest` for the version, since CCP account retrieval does not support pinned versions through this provider.
+
+The host's `check` command recognizes the registered `cyberark` kind but does not construct custom providers or validate their settings. Provider configuration, authentication and connectivity are checked when a plan or apply first resolves a secret. Do not log secret references, CCP responses or client certificate passphrases.
+
 ## Unit test your pipelines with `Gantry.Testing`
 
 Use `Gantry.Testing` in a test project to run the real pipeline engine against in-memory targets. Tests need no SSH connection or secret provider.
