@@ -27,7 +27,8 @@ public sealed record WindowsInstaller(string Path)
     /// <summary>
     /// Individual native arguments, not a shell command line. MSI always uses /quiet and /norestart.
     /// Supply additional public MSI properties as NAME=value, without surrounding quotes; literal double
-    /// quotes in values and overrides of the reboot policy are not supported. Redundant /quiet, /qn and
+    /// quotes in values, values containing whitespace and ending in a backslash, and overrides of the
+    /// reboot policy are not supported. Redundant /quiet, /qn and
     /// /norestart switches are allowed, but other switches are not. For EXE, supply the vendor's silent
     /// arguments explicitly, including at least one nonblank argument.
     /// </summary>
@@ -69,7 +70,7 @@ public static class WindowsInstallerExtensions
             (result, _) => ReadLine(result) switch
             {
                 Installed => new ReconcilePlan<bool>(false, false, "Package is installed."),
-                Missing => new ReconcilePlan<bool>(true, true, "Package is missing."),
+                Missing => new ReconcilePlan<bool>(true, true, "Package was missing."),
                 _ => throw new InvalidOperationException("The Windows package probe returned an invalid status.")
             },
             (_, _) => Install(spec),
@@ -162,6 +163,8 @@ public static class WindowsInstallerExtensions
                 name.Any(character => !(char.IsAsciiLetterUpper(character) || char.IsAsciiDigit(character) || character is '_' or '.')) ||
                 name is "REBOOT" or "REBOOTPROMPT" || value.Contains('"'))
                 throw new ArgumentException("MSI properties must have public names, must not override reboot policy and cannot contain literal double quotes.", nameof(args));
+            if (value.EndsWith('\\') && value.Any(char.IsWhiteSpace))
+                throw new ArgumentException("MSI property values containing whitespace must not end in a backslash.", nameof(args));
 
             // MSI parses PROPERTY="value with spaces" rather than a quoted PROPERTY=value argv token.
             command.Append(' ').Append(name).Append('=');
@@ -219,14 +222,16 @@ public static class WindowsInstallerExtensions
         $executable = {{(spec.IsMsi ? "[IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')" : "$path")}}
         {{(spec.RunAsAdmin ? ScheduledInstall : DirectInstall)}}
         if (@({{string.Join(", ", spec.AcceptedCodes.Select(code => code.ToString(CultureInfo.InvariantCulture)))}}) -notcontains $installerExitCode) {
-            if ($installerExitCode -eq 0) { throw 'The installer returned an unaccepted zero exit code.' }
+            if ($installerExitCode -eq 0) { $global:LASTEXITCODE = 65536; return }
+            # Keep reserved wrapper statuses distinct from actual native exit codes.
+            if ($installerExitCode -in @(65536, 65537)) { $global:LASTEXITCODE = 65538; return }
             $global:LASTEXITCODE = $installerExitCode
             return
         }
         # A reboot-required installation may not publish its registry key until after the reboot.
         if ($installerExitCode -ne 3010) {
             {{RegistryProbe(spec.Key)}}
-            if (-not $installed) { throw 'The installer completed but the expected registry key is missing.' }
+            if (-not $installed) { $global:LASTEXITCODE = 65537; return }
         }
         $global:LASTEXITCODE = 0
         '{{ExitPrefix}}' + $installerExitCode.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -311,7 +316,11 @@ public static class WindowsInstallerExtensions
         # Leave time for a running task to finish and for the caller to read its final status.
         $definition.Settings.DeleteExpiredTaskAfter = 'PT' + ($timeoutSeconds + 60) + 'S'
         $action = $definition.Actions.Create(0)
-        $action.Path = $executable
+        if ($executable -match '\s') {
+            $action.Path = '"' + $executable + '"'
+        } else {
+            $action.Path = $executable
+        }
         $action.Arguments = $arguments
         $action.WorkingDirectory = $workingDirectory
         $taskName = 'Gantry-Installer-' + [Guid]::NewGuid().ToString('N')

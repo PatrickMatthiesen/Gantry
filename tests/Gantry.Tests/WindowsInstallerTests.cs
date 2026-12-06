@@ -28,7 +28,7 @@ public sealed class WindowsInstallerTests
         var plan = await fixture.PlanAsync(pipeline);
         plan.AssertSucceeded().AssertReconcile("node", Name, Kind, !installed)
             .AssertStep("node", Name, installed ? PlanDisposition.NoChange : PlanDisposition.Change);
-        Assert.Equal(installed ? "Package is installed." : "Package is missing.", Assert.Single(plan.Steps).Summary);
+        Assert.Equal(installed ? "Package is installed." : "Package was missing.", Assert.Single(plan.Steps).Summary);
         Assert.Equal(probe.Script, Assert.Single(fixture.Target("node").Commands).Script);
         fixture.Target("node").AssertCommandInvoked(apply.Script, 0);
     }
@@ -104,15 +104,19 @@ public sealed class WindowsInstallerTests
         fixture.Target("node").AssertCommandInvoked(apply.Script, 1);
     }
 
-    [Fact]
-    public async Task SuccessfulInstallerWithoutRegistryKeyFailsApply()
+    [Theory]
+    [InlineData(65536, false)]
+    [InlineData(65537, true)]
+    public async Task ReservedInstallerFailureCodesAreReported(int exitCode, bool acceptZero)
     {
-        var (pipeline, probe, apply) = Build(Msi);
+        var (pipeline, probe, apply) = Build(acceptZero ? Msi : Msi with { AcceptedExitCodes = [42] });
         var fixture = Fixture(target => target.WithCommandResponse(probe.Script, Missing)
-            .WithCommandResponse(apply.Script, new CommandResult(1, "", "The installer completed but the expected registry key is missing.")));
+            .WithCommandResponse(apply.Script, new CommandResult(exitCode, "", "")));
         var result = await fixture.ApplyAsync(pipeline);
         Assert.False(result.Succeeded);
         result.AssertReconcile("node", Name, Kind, null);
+        var diagnostic = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
+        Assert.Contains($"Exit code: {exitCode}.", diagnostic.Message);
         fixture.Target("node").AssertCommandInvoked(apply.Script, 1);
     }
 
@@ -164,7 +168,8 @@ public sealed class WindowsInstallerTests
         var (_, probe, apply) = Build(Msi with { RunAsAdmin = runAsAdmin });
         Assert.Contains(RegistryProbeBody(probe), apply.Script);
         Assert.Contains("if ($installerExitCode -ne 3010)", apply.Script);
-        Assert.Contains("if (-not $installed) { throw 'The installer completed but the expected registry key is missing.' }", apply.Script);
+        Assert.Contains("if (-not $installed) { $global:LASTEXITCODE = 65537; return }", apply.Script);
+        Assert.Contains("if ($installerExitCode -eq 0) { $global:LASTEXITCODE = 65536; return }", apply.Script);
         foreach (var script in new[] { probe.Script, apply.Script })
         {
             foreach (var stream in new[] { "Warning", "Progress", "Information", "Verbose", "Debug" })
@@ -176,12 +181,14 @@ public sealed class WindowsInstallerTests
 
     [Theory]
     [InlineData(0, true, true, 0, "gantry.package.exit=0")]
-    [InlineData(0, false, true, 1, "")]
+    [InlineData(0, false, true, 65537, "")]
     [InlineData(3010, false, true, 0, "gantry.package.exit=3010")]
-    [InlineData(42, false, false, 1, "")]
+    [InlineData(42, false, false, 65537, "")]
     [InlineData(42, true, false, 0, "gantry.package.exit=42")]
-    [InlineData(0, true, false, 1, "")]
+    [InlineData(0, true, false, 65536, "")]
     [InlineData(1603, true, true, 1603, "")]
+    [InlineData(65536, true, true, 65538, "")]
+    [InlineData(65537, true, true, 65538, "")]
     public async Task ApplyStatusProtocolWithMockedInstallerAndRegistry(int installerExitCode, bool installed,
         bool acceptDefaultCodes, int expectedExitCode, string expectedOutput)
     {
@@ -199,10 +206,7 @@ public sealed class WindowsInstallerTests
         var result = await shell.ExecuteAsync(apply with { Script = prefix + $"$installerExitCode = {installerExitCode}\n" + outcome });
         Assert.Equal(expectedExitCode, result.ExitCode);
         Assert.Equal(expectedOutput, result.StandardOutput.TrimEnd('\r', '\n'));
-        if (expectedExitCode == 1)
-            Assert.Contains(installerExitCode == 0 && !acceptDefaultCodes ? "unaccepted zero exit code" : "expected registry key is missing", result.StandardError);
-        else
-            Assert.Empty(result.StandardError);
+        Assert.Empty(result.StandardError);
     }
 
     [Theory]
@@ -247,9 +251,9 @@ public sealed class WindowsInstallerTests
     {
         var (_, _, apply) = Build(Msi with
         {
-            SilentArguments = ["INSTALLDIR=C:\\Program Files\\Vendor\\", "ALLUSERS=1", "EMPTY=", "LABEL=O'Brien", "/QN", "/NORESTART"]
+            SilentArguments = ["INSTALLDIR=C:\\Program Files\\Vendor", "TARGETDIR=C:\\Vendor\\", "ALLUSERS=1", "EMPTY=", "LABEL=O'Brien", "/QN", "/NORESTART"]
         });
-        Assert.Contains("""$arguments = '/i "C:\Installers\Example Package.msi" /quiet /norestart INSTALLDIR="C:\Program Files\Vendor\" ALLUSERS=1 EMPTY="" LABEL=O''Brien'""", apply.Script);
+        Assert.Contains("""$arguments = '/i "C:\Installers\Example Package.msi" /quiet /norestart INSTALLDIR="C:\Program Files\Vendor" TARGETDIR=C:\Vendor\ ALLUSERS=1 EMPTY="" LABEL=O''Brien'""", apply.Script);
         var (_, _, emptyApply) = Build(Msi with { SilentArguments = [] });
         Assert.Equal(Build(Msi).Apply.Script, emptyApply.Script);
     }
@@ -268,6 +272,14 @@ public sealed class WindowsInstallerTests
     [InlineData("private=value")]
     public void RejectsUnsupportedOrConflictingMsiArguments(string argument) =>
         Assert.Throws<ArgumentException>(() => Build(Msi with { SilentArguments = [argument] }));
+
+    [Fact]
+    public void RejectsMsiPropertyWithWhitespaceAndTrailingBackslash()
+    {
+        var exception = Assert.Throws<ArgumentException>(() => Build(Msi with
+            { SilentArguments = [@"INSTALLDIR=C:\Program Files\Vendor\"] }));
+        Assert.Contains("must not end in a backslash", exception.Message);
+    }
 
     [Fact]
     public void QuotesNativeArgumentsAndPowerShellLiteralsIndependently()
@@ -290,6 +302,7 @@ public sealed class WindowsInstallerTests
         Assert.Contains("IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)", apply.Script);
         Assert.Contains("RunAsAdmin requires an already elevated administrator session", apply.Script);
         Assert.Contains("$action.Path = $executable", apply.Script);
+        Assert.Contains("""$action.Path = '"' + $executable + '"'""", apply.Script);
         Assert.Contains("$action.Arguments = $arguments", apply.Script);
         Assert.Contains("[Guid]::NewGuid()", apply.Script);
         Assert.Contains("RegisterTaskDefinition($taskName, $definition, 2,", apply.Script);
@@ -315,6 +328,27 @@ public sealed class WindowsInstallerTests
         Assert.DoesNotContain("EncodedCommand", apply.Script);
         Assert.DoesNotContain("Invoke-Expression", apply.Script);
         Assert.Equal(TimeSpan.FromMinutes(3), apply.Timeout);
+    }
+
+    [Theory]
+    [InlineData(@"C:\Installers\Example Vendor\setup.exe", "\"C:\\Installers\\Example Vendor\\setup.exe\"")]
+    [InlineData(@"C:\Installers\setup.exe", @"C:\Installers\setup.exe")]
+    public async Task ScheduledExeActionQuotesOnlyPathsWithWhitespace(string path, string expectedPath)
+    {
+        var (_, _, apply) = Build(Exe() with { Path = path, RunAsAdmin = true });
+        Assert.Contains($"$path = '{path}'", apply.Script);
+        Assert.Contains("$executable = $path", apply.Script);
+        if (!PowerShellAvailable())
+            return;
+
+        var assignment = apply.Script[apply.Script.IndexOf("if ($executable -match", StringComparison.Ordinal)..
+            apply.Script.IndexOf("$action.Arguments =", StringComparison.Ordinal)];
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+        // Exercise the generated action assignment without registering or running any task.
+        var result = await shell.ExecuteAsync(new ShellCommand($"$executable = '{path}'\n$action = [pscustomobject]@{{ Path = '' }}\n{assignment}\n$action.Path"));
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(expectedPath, result.StandardOutput.TrimEnd('\r', '\n'));
+        Assert.Empty(result.StandardError);
     }
 
     [Fact]
@@ -362,6 +396,8 @@ public sealed class WindowsInstallerTests
         Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = ["\0"] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [-1] }));
+        Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [65536] }));
+        Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [65537] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [0x41303] }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.Zero }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.FromDays(2) }));

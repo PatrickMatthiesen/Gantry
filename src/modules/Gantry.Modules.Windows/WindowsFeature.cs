@@ -33,6 +33,8 @@ public static class WindowsFeatureExtensions
     /// <summary>Installs or uninstalls a Windows feature when its current state differs.</summary>
     /// <remarks>Requires an elevated Windows PowerShell target with the selected feature API.
     /// Reports whether the mutation requires a reboot without restarting the computer.
+    /// ServerManager's RestartNeeded value of Maybe sets <see cref="ChangeResult.RebootRequired"/>
+    /// to true because a reboot may be needed and must not be skipped.
     /// A DISM feature in a pending state must finish its transition before reconciliation.</remarks>
     public static ValueRef<ChangeResult> EnsureWindowsFeature(this StepBuilder s, WindowsFeature feature, string? name = null)
     {
@@ -136,7 +138,7 @@ public static class WindowsFeatureExtensions
             $restart = [string]$result[0].RestartNeeded
             if ($code -notin @('Success', 'SuccessRestartRequired', 'NoChangeNeeded') -or $restart -notin @('Yes', 'No', 'Maybe')) { throw 'Invalid Windows feature operation result.' }
             # Treat Maybe as a potential reboot requirement rather than losing that signal.
-            $reboot = $restart -ne 'No' -or $code -eq 'SuccessRestartRequired'
+            $reboot = $restart -in @('Yes', 'Maybe') -or $code -eq 'SuccessRestartRequired'
             if ($code -eq 'NoChangeNeeded') {
                 if ($reboot) { 'unchanged reboot-required' } else { 'unchanged' }
             } else {

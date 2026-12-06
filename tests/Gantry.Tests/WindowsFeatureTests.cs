@@ -4,6 +4,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Modules.Windows;
 using Gantry.Testing;
+using Gantry.Transport.Ssh;
 using Xunit;
 
 namespace Gantry.Tests;
@@ -227,6 +228,76 @@ public sealed class WindowsFeatureTests
     [InlineData(WindowsFeatureBackend.ServerManager, false)]
     [InlineData(WindowsFeatureBackend.Dism, true)]
     [InlineData(WindowsFeatureBackend.Dism, false)]
+    public async Task GeneratedProbeAndMutationScriptsParseInPowerShell(WindowsFeatureBackend backend, bool installed)
+    {
+        if (!PowerShellAvailable())
+            return;
+
+        var feature = new WindowsFeature("Feature-O'Brien’s", installed)
+        {
+            Backend = backend,
+            Source = installed ? @"\\server\share\O'Brien’s $($name)" : null,
+            IncludeManagementTools = backend == WindowsFeatureBackend.ServerManager,
+            IncludeAllSubFeature = backend == WindowsFeatureBackend.ServerManager && installed
+        };
+        var (probe, mutation) = Commands(Build(feature), feature);
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+
+        foreach (var script in new[] { probe, mutation })
+        {
+            var result = await shell.ExecuteAsync(new ShellCommand(
+                $"[void][scriptblock]::Create({ShellProtocol.QuotePowerShell(script)})"));
+            Assert.Equal(0, result.ExitCode);
+            Assert.Empty(result.StandardError);
+        }
+    }
+
+    [Theory]
+    [InlineData("Success", "Yes", true, true)]
+    [InlineData("Success", "No", true, false)]
+    [InlineData("Success", "Maybe", true, true)]
+    [InlineData("SuccessRestartRequired", "No", true, true)]
+    [InlineData("NoChangeNeeded", "No", false, false)]
+    [InlineData("NoChangeNeeded", "Maybe", false, true)]
+    public async Task ServerManagerMutationMapsMockedCmdletResult(string code, string restart, bool changed, bool reboot)
+    {
+        if (!PowerShellAvailable())
+            return;
+
+        var mockCmdlets = $$"""
+            function Install-WindowsFeature {
+                [CmdletBinding(SupportsShouldProcess)]
+                param([string]$Name)
+                [pscustomobject]@{ Success = $true; ExitCode = '{{code}}'; RestartNeeded = '{{restart}}' }
+            }
+            function Uninstall-WindowsFeature {
+                [CmdletBinding(SupportsShouldProcess)]
+                param([string]$Name)
+                [pscustomobject]@{ Success = $true; ExitCode = '{{code}}'; RestartNeeded = '{{restart}}' }
+            }
+
+            """;
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+
+        foreach (var installed in new[] { true, false })
+        {
+            var feature = new WindowsFeature("Gantry-Test-Feature", installed);
+            var pipeline = Build(feature);
+            var (_, mutation) = Commands(pipeline, feature);
+            var result = await shell.ExecuteAsync(new ShellCommand(mockCmdlets + mutation));
+
+            Assert.Equal(0, result.ExitCode);
+            Assert.Empty(result.StandardError);
+            var node = Assert.IsAssignableFrom<ReconcileNode>(pipeline.Body[0]);
+            Assert.Equal(new ChangeResult(changed) { RebootRequired = reboot }, node.Result!(result));
+        }
+    }
+
+    [Theory]
+    [InlineData(WindowsFeatureBackend.ServerManager, true)]
+    [InlineData(WindowsFeatureBackend.ServerManager, false)]
+    [InlineData(WindowsFeatureBackend.Dism, true)]
+    [InlineData(WindowsFeatureBackend.Dism, false)]
     public void OnlyMutationUsesFeatureTimeout(WindowsFeatureBackend backend, bool installed)
     {
         var feature = new WindowsFeature("x", installed) { Backend = backend };
@@ -301,6 +372,9 @@ public sealed class WindowsFeatureTests
     private static CommandResult State(bool installed) => Success(installed ? "installed" : "uninstalled");
 
     private static CommandResult Success(string output) => new(0, output + "\r\n", "");
+
+    private static bool PowerShellAvailable() => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+        .Any(directory => File.Exists(Path.Combine(directory, OperatingSystem.IsWindows() ? "pwsh.exe" : "pwsh")));
 
     private sealed class NoValues : IValueReader
     {

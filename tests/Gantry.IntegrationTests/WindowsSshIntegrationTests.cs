@@ -143,8 +143,22 @@ public sealed class WindowsSshIntegrationTests(ITestOutputHelper output)
         Assert.Equal("True", (await SshFixture.RunAsync(session, $"Test-Path -LiteralPath {Literal(@"Registry::HKEY_LOCAL_MACHINE\" + uninstallRoot)} -ErrorAction Stop")).StandardOutput.Trim());
         Assert.Equal("False", (await SshFixture.RunAsync(session, $"Test-Path -LiteralPath {Literal(registryPath)} -ErrorAction Stop")).StandardOutput.Trim());
 
+        string? fixtureDirectory = null;
         try
         {
+            if (runAsAdmin)
+            {
+                // Program Files prevents ordinary users from modifying the scheduled executable.
+                var directory = (await SshFixture.RunAsync(session, $$"""
+                    $directory = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) {{Literal(name + " installer")}}
+                    (New-Item -ItemType Directory -Path $directory -ErrorAction Stop).FullName
+                    """)).StandardOutput.Trim();
+                fixtureDirectory = directory;
+                var copiedExecutable = directory + @"\reg.exe";
+                await SshFixture.RunAsync(session, $"Copy-Item -LiteralPath {Literal(executable)} -Destination {Literal(copiedExecutable)} -ErrorAction Stop");
+                executable = copiedExecutable;
+            }
+
             var request = SshFixture.Request(target, "Ensure registry fixture package", graph =>
                 graph.EnsurePackage(new WindowsInstaller(executable)
                 {
@@ -161,14 +175,40 @@ public sealed class WindowsSshIntegrationTests(ITestOutputHelper output)
             var actual = await SshFixture.RunAsync(session, $"(Get-ItemProperty -LiteralPath {Literal(registryPath)} -Name DisplayName -ErrorAction Stop).DisplayName");
             Assert.Equal(displayName, actual.StandardOutput.Trim());
 
+            if (runAsAdmin)
+            {
+                var remainingTasks = await SshFixture.RunAsync(session, $$"""
+                    $ErrorActionPreference = 'Stop'
+                    $scheduler = New-Object -ComObject 'Schedule.Service'
+                    $scheduler.Connect()
+                    foreach ($task in $scheduler.GetFolder('\').GetTasks(1)) {
+                        if ($task.Name -notlike 'Gantry-Installer-*') { continue }
+                        foreach ($action in $task.Definition.Actions) {
+                            if ($action.Type -eq 0 -and $action.Path.Trim('"') -eq {{Literal(executable)}}) {
+                                $task.Name
+                            }
+                        }
+                    }
+                    """);
+                Assert.Empty(remainingTasks.StandardOutput.Trim());
+            }
+
             var second = await engine.ApplyAsync(request);
             SshFixture.AssertSuccess(second);
             Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps, step => step.Path[^1] == stepName).Outcome);
         }
         finally
         {
-            await SshFixture.RunAsync(session, $"if (Test-Path -LiteralPath {Literal(registryPath)} -ErrorAction Stop) {{ Remove-Item -LiteralPath {Literal(registryPath)} -Recurse -Force -ErrorAction Stop }}");
-            Assert.Equal("False", (await SshFixture.RunAsync(session, $"Test-Path -LiteralPath {Literal(registryPath)} -ErrorAction Stop")).StandardOutput.Trim());
+            try
+            {
+                await SshFixture.RunAsync(session, $"if (Test-Path -LiteralPath {Literal(registryPath)} -ErrorAction Stop) {{ Remove-Item -LiteralPath {Literal(registryPath)} -Recurse -Force -ErrorAction Stop }}");
+                Assert.Equal("False", (await SshFixture.RunAsync(session, $"Test-Path -LiteralPath {Literal(registryPath)} -ErrorAction Stop")).StandardOutput.Trim());
+            }
+            finally
+            {
+                if (fixtureDirectory is not null)
+                    await SshFixture.RunAsync(session, $"Remove-Item -LiteralPath {Literal(fixtureDirectory)} -Recurse -Force -ErrorAction Stop");
+            }
         }
     }
 
