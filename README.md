@@ -131,6 +131,8 @@ The `project` argument to `AddPipeline` selects overrides under the matching env
 
 Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID.
 
+Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
+
 ## Unit test your pipelines with `Gantry.Testing`
 
 Use `Gantry.Testing` in a test project to run the real pipeline engine against in-memory targets. Tests need no SSH connection or secret provider.

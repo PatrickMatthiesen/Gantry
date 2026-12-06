@@ -21,6 +21,7 @@ public sealed class GantryHostBuilder
     private readonly string[] _args;
     private readonly Dictionary<string, PipelineRegistration> _pipelines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Func<SecretProviderConfig, ISecretProvider>> _secretProviders = new(StringComparer.Ordinal);
+    private readonly List<Func<TargetHost, ITargetTransport?>> _targetTransports = [];
 
     internal GantryHostBuilder(string[] args) => _args = args;
 
@@ -52,13 +53,26 @@ public sealed class GantryHostBuilder
         return this;
     }
 
+    /// <summary>Registers a selector evaluated when a target session is opened.</summary>
+    /// <remarks>The first non-null transport in registration order is used. If all selectors return null,
+    /// the default SSH transport is used. Selector and connection failures do not trigger fallback.
+    /// Selectors may be invoked concurrently.</remarks>
+    public GantryHostBuilder AddTargetTransport(Func<TargetHost, ITargetTransport?> selector)
+    {
+        ArgumentNullException.ThrowIfNull(selector);
+        _targetTransports.Add(selector);
+        return this;
+    }
+
     public Task<int> RunAsync(CancellationToken cancellationToken = default) =>
         Program.WithConsoleCancellationAsync(token => RunAsync(AnsiConsole.Console, Console.Out, token), cancellationToken);
 
     internal Task<int> RunAsync(IAnsiConsole console, TextWriter output, CancellationToken cancellationToken = default,
         IGantryServiceFactory? serviceFactory = null)
     {
-        var factory = new GantryServiceFactory(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders));
+        var factory = new GantryServiceFactory(
+            new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders),
+            [.. _targetTransports]);
         var runtime = new CommandRuntime(serviceFactory ?? factory, factory, console, output,
             new Dictionary<string, PipelineRegistration>(_pipelines));
         return Program.RunCommandAsync(_args, runtime, console, output, cancellationToken);

@@ -14,14 +14,23 @@ public interface IGantryServiceFactory
 public sealed class GantryServiceFactory : IGantryServiceFactory
 {
     private readonly IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> _providers;
+    private readonly IReadOnlyList<Func<TargetHost, ITargetTransport?>> _targetTransports;
 
     public GantryServiceFactory() : this(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>()) { }
 
-    internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers) =>
+    internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers)
+        : this(providers, []) { }
+
+    internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers,
+        IReadOnlyList<Func<TargetHost, ITargetTransport?>> targetTransports)
+    {
         _providers = providers;
+        _targetTransports = targetTransports;
+    }
 
     public IGantryEngine Create(EnvironmentConfig environment, bool skipSecrets) =>
-        new GantryEngine(new SshTargetTransport(), new ConfiguredSecrets(environment.SecretProviders, _providers),
+        new GantryEngine(new SelectingTargetTransport(_targetTransports, new SshTargetTransport()),
+            new ConfiguredSecrets(environment.SecretProviders, _providers),
             skipSecrets, ValidateSecretProvider);
 
     internal CheckResult Check(EngineRequest request, CancellationToken cancellationToken) =>

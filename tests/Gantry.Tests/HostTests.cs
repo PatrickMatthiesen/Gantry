@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Engine;
 using Gantry.Engine.Testing;
@@ -45,7 +47,7 @@ public sealed class HostTests : IDisposable
         var result = await RunAsync("list");
 
         Assert.Equal(0, result.ExitCode);
-        Assert.Equal(["custom-pipeline", "metricsService", "wait-ready"],
+        Assert.Equal(["custom-pipeline", "metricsService", "first-only", "wait-ready"],
             result.Summary.GetProperty("pipelines").EnumerateArray().Select(item => item.GetString()));
     }
 
@@ -72,6 +74,18 @@ public sealed class HostTests : IDisposable
         Assert.Equal("INPUT_TYPE", result.Summary.GetProperty("diagnostics")[0].GetProperty("code").GetString());
     }
 
+    [Theory]
+    [InlineData("show", "custom-pipeline")]
+    [InlineData("check", "--all")]
+    public async Task OfflineCommandsDoNotSelectOrOpenTransports(string command, string option)
+    {
+        var result = await RunAsync(command, option);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Empty(result.SelectedTargets);
+        Assert.Empty(result.OpenedTargets);
+    }
+
     [Fact]
     public async Task PlanUsesTheCustomPipelineAndFiltersTargets()
     {
@@ -81,6 +95,30 @@ public sealed class HostTests : IDisposable
         var step = Assert.Single(result.Summary.GetProperty("steps").EnumerateArray());
         Assert.Equal("first", step.GetProperty("targetId").GetString());
         Assert.Equal("Write project", step.GetProperty("path").EnumerateArray().Last().GetString());
+        Assert.Equal(["first"], result.SelectedTargets);
+        Assert.Equal(["first"], result.OpenedTargets);
+    }
+
+    [Fact]
+    public async Task PlanUsesDifferentRegisteredTransportsForDifferentTargets()
+    {
+        var result = await RunAsync("plan", "custom-pipeline");
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(["first", "second"], result.Summary.GetProperty("steps").EnumerateArray()
+            .Select(step => step.GetProperty("targetId").GetString()).Order());
+        Assert.Equal(["first", "second"], result.SelectedTargets);
+        Assert.Equal(["first", "second"], result.OpenedTargets);
+    }
+
+    [Fact]
+    public async Task PlanDoesNotSelectTargetsOutsidePipelineScope()
+    {
+        var result = await RunAsync("plan", "first-only");
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(["first"], result.SelectedTargets);
+        Assert.Equal(["first"], result.OpenedTargets);
     }
 
     [Fact]
@@ -89,12 +127,16 @@ public sealed class HostTests : IDisposable
         var blocked = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--yes");
         Assert.Equal(1, blocked.ExitCode);
         Assert.Equal("ENVIRONMENT_PROTECTED", blocked.Summary.GetProperty("diagnostics")[0].GetProperty("code").GetString());
+        Assert.Empty(blocked.SelectedTargets);
+        Assert.Empty(blocked.OpenedTargets);
 
         var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home");
         Assert.Equal(0, applied.ExitCode);
         var step = Assert.Single(applied.Summary.GetProperty("steps").EnumerateArray());
         Assert.Equal("second", step.GetProperty("targetId").GetString());
         Assert.Equal("Write without inputs", step.GetProperty("path").EnumerateArray().Last().GetString());
+        Assert.Equal(["second"], applied.SelectedTargets);
+        Assert.Equal(["second"], applied.OpenedTargets);
     }
 
     [Fact]
@@ -113,7 +155,7 @@ public sealed class HostTests : IDisposable
         Assert.Contains("3 attempts", ready.GetProperty("summary").GetString());
     }
 
-    private async Task<(int ExitCode, JsonElement Summary)> RunAsync(params string[] args)
+    private async Task<(int ExitCode, JsonElement Summary, string[] SelectedTargets, string[] OpenedTargets)> RunAsync(params string[] args)
     {
         using var terminal = new StringWriter();
         using var json = new StringWriter();
@@ -126,31 +168,47 @@ public sealed class HostTests : IDisposable
             Out = new AnsiConsoleOutput(terminal)
         });
 
-        var transport = new InMemoryTargetTransport();
+        var transports = new Dictionary<string, InMemoryTargetTransport>();
+        var hosts = new Dictionary<string, InMemoryTarget>();
         foreach (var target in Assert.Single(new SolutionLoader().Load(_manifest).Environments).Targets)
         {
+            var transport = new InMemoryTargetTransport();
+            transports.Add(target.Id, transport);
             var host = transport.AddHost(target);
+            hosts.Add(target.Id, host);
             host.ThrowOnUnhandledCommand = true;
             host.CommandHandler = (_, command, _) => ValueTask.FromResult<CommandResult?>(
                 command.Script == "true" ? new CommandResult(0, "", "") : null);
             host.WithCommandResponses("readiness", new CommandResult(1, "", "starting"),
                 new CommandResult(1, "", "warming"), new CommandResult(0, "ready", ""));
         }
-        var factory = args[0] is "plan" or "apply"
-            ? new InMemoryServiceFactory(transport, validateProvider: _ => null)
-            : null;
+        var selections = new ConcurrentQueue<string>();
+        ITargetTransport? Select(TargetHost target, string id)
+        {
+            selections.Enqueue(target.Id);
+            return target.Id == id ? transports[id] : null;
+        }
+
         var exit = await GantryHost.CreateBuilder([.. args, "--solution", _manifest, "--json"])
             .AddPipeline("custom-pipeline", inputs =>
                 Build($"Write {inputs["label"]}", new InputSchema([new InputField("label", InputFieldType.String)])),
                 project: "external")
             .AddPipeline("metricsService", () => Build("Write without inputs"))
+            .AddPipeline("first-only", () => PipelineBuilder.Build("first-only", pipeline =>
+                pipeline.Scope(new HostSelector("first"), scope => scope.ExecWrite(new ShellCommand("true")))))
             .AddPipeline("wait-ready", () => PipelineBuilder.Build("wait-ready", pipeline =>
                 pipeline.WaitUntil(new ShellCommand("readiness"), result => result.ExitCode == 0,
                     TimeSpan.FromMilliseconds(2), TimeSpan.FromSeconds(5), name: "Ready")))
             .AddSecretProvider("custom", _ => throw new InvalidOperationException("This command must not construct providers."))
-            .RunAsync(console, json, serviceFactory: factory);
+            .AddTargetTransport(target => Select(target, "first"))
+            .AddTargetTransport(target => Select(target, "second"))
+            .AddTargetTransport(_ => throw new InvalidOperationException("A later selector must not run after a match."))
+            .RunAsync(console, json);
+        if (args[0] is "check" or "list" or "show")
+            Assert.Empty(selections);
         using var summary = JsonDocument.Parse(json.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
-        return (exit, summary.RootElement.Clone());
+        return (exit, summary.RootElement.Clone(), selections.Distinct().Order().ToArray(),
+            hosts.Where(entry => entry.Value.Sessions.Count > 0).Select(entry => entry.Key).Order().ToArray());
     }
 
     private static Pipeline Build(string step, InputSchema? schema = null) =>
