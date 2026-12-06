@@ -34,7 +34,7 @@ public static class LinuxAccountExtensions
     }
 
     /// <summary>Ensures a Linux user exists with the specified account attributes, or is absent.</summary>
-    /// <remarks>Requires the Linux getent, id and shadow account administration tools and sufficient privileges.
+    /// <remarks>Requires the Linux getent, GNU id and shadow account administration tools and sufficient privileges.
     /// Null attributes leave the corresponding fields unmanaged. Groups is the exact supplementary group set
     /// apart from the primary group; an empty collection clears supplementary groups. The system flag is used
     /// only during creation. Home specifies the account's home path, not directory contents, and changes do not
@@ -98,7 +98,7 @@ public static class LinuxAccountExtensions
         if (primary)
             script += $"id -gn -- {Quote(account)} 2>&1 || exit 1\n";
         if (supplementary)
-            script += $"id -Gn -- {Quote(account)} 2>&1 || exit 1\n";
+            script += $"id -Gn -z -- {Quote(account)} 2>&1 || exit 1\n";
         return script;
     }
 
@@ -162,7 +162,11 @@ public static class LinuxAccountExtensions
                 Update("primary group", Option("-g", request.PrimaryGroup));
             if (request.Groups is not null)
             {
-                var actualGroups = rows[3].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                // GNU id -Gn -z emits each name, including the primary, followed by NUL.
+                // Spaces belong to the name; a missing terminator or empty name is invalid.
+                if (!result.StandardOutput.EndsWith('\0'))
+                    throw InvalidSnapshot();
+                var actualGroups = rows[3][..^1].Split('\0');
                 if (!actualGroups.All(IsObservedGroupName) || !actualGroups.Contains(actualPrimary, StringComparer.Ordinal))
                     throw InvalidSnapshot();
                 var desiredPrimary = request.PrimaryGroup ?? actualPrimary;
@@ -188,6 +192,9 @@ public static class LinuxAccountExtensions
     {
         if (result.ExitCode != 0 || !string.IsNullOrWhiteSpace(result.StandardError))
             throw new InvalidOperationException($"Linux account probe failed (exit {result.ExitCode}). {result.StandardError.Trim()}");
+        // A NUL-terminated snapshot uses raw LF record separators, with no trailing newline.
+        if (result.StandardOutput.EndsWith('\0'))
+            return result.StandardOutput.Split('\n');
         return result.StandardOutput.TrimEnd('\r', '\n').Split('\n').Select(row => row.TrimEnd('\r')).ToArray();
     }
 
@@ -229,7 +236,7 @@ public static class LinuxAccountExtensions
 
     // Observed NSS names need not follow the convention for declared names.
     private static bool IsObservedGroupName(string name) =>
-        name.Length > 0 && !name.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == ':');
+        name.Length > 0 && !name.Any(c => char.IsControl(c) || c == ':');
 
     private static void ValidateName(string name, string parameter)
     {

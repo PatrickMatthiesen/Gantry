@@ -19,11 +19,12 @@ public sealed class SystemdTimerTests
     private const string TimerContent = "[Timer]\nOnCalendar=daily\nPersistent=true\nUnit=disk-report.service\n\n[Install]\nWantedBy=timers.target\n";
     private const string Reload = "systemctl daemon-reload";
     private static string ReloadProbe => Reconcile(Present(), "Disk report: reload units").Probe.Linux.Script;
+    private static string VerificationProbe => Reconcile(Present(), "Disk report: verify loaded units").Probe.Linux.Script;
     private static string TimerProbe => ReadExec(Absent(), "Disk report: check timer file").Command.Linux.Script;
     private static string LoadedTimerProbe => ReadExec(Absent(), "Disk report: check loaded timer").Command.Linux.Script;
     private static string FilesProbe => Reconcile(Absent(), "Disk report: remove units").Probe.Linux.Script;
-    private const string EnabledProbe = "systemctl --root=/ is-enabled -- 'disk-report.timer'";
-    private const string Disable = "systemctl disable -- 'disk-report.timer'";
+    private static string EnabledProbe => Reconcile(Absent(), "Disk report: disable timer").Probe.Linux.Script;
+    private static string Disable => Reconcile(Absent(), "Disk report: disable timer").BuildApply("1 0", null!).Script;
     private static string Remove => Reconcile(Absent(), "Disk report: remove units").BuildApply(true, null!).Script;
     private static readonly TargetHost Linux = new("linux", "example.invalid", TargetOs.Linux);
     private static CommandResult Success(string output = "") => new(0, output, "");
@@ -47,6 +48,7 @@ public sealed class SystemdTimerTests
 
     private static string MissingUnit => UnitState("", loadState: "not-found", status: 4);
     private static string LoadedUnits => UnitState(ServicePath) + UnitState(TimerPath);
+    private static string VerifiedUnits => UnitState(TimerPath) + UnitState(ServicePath);
     private static string MissingUnits => MissingUnit + MissingUnit;
 
     [Fact]
@@ -57,6 +59,7 @@ public sealed class SystemdTimerTests
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Stopped)
             .WithCommandResponses(ReloadProbe, new CommandResult(1, "", "Unit not found"), Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, Success()));
         var pipeline = Present();
         var target = fixture.Target("linux");
@@ -86,6 +89,7 @@ public sealed class SystemdTimerTests
             .WithFile(TimerPath, TimerContent)
             .WithService(Timer, ServiceState.Running)
             .WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, Success()));
 
         // Seed the timer's enabled setting through the present resource.
@@ -109,10 +113,10 @@ public sealed class SystemdTimerTests
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Running)
             .WithService("disk-report.service", ServiceState.Running)
-            .WithCommandResponses(TimerProbe, Success("0 0"), Success("0 0"), Success("0 0"), Success("44 44"))
+            .WithCommandResponse(TimerProbe, Success("0 0"))
             .WithCommandResponse(LoadedTimerProbe, Success(UnitState(TimerPath)))
-            .WithCommandResponses(FilesProbe, Success("present"), Success(MissingUnits))
-            .WithCommandResponse(EnabledProbe, Success("enabled"))
+            .WithCommandResponse(FilesProbe, Success("present"))
+            .WithCommandResponse(EnabledProbe, Success("1 0"))
             .WithCommandResponse(Disable, Success())
             .WithCommandResponse(Remove, Success()));
         var target = fixture.Target("linux");
@@ -120,6 +124,14 @@ public sealed class SystemdTimerTests
         (await fixture.PlanAsync(Absent())).AssertSucceeded()
             .AssertChanged("linux", "Disk report: stop timer");
         target.AssertCommandInvoked(Remove, 0);
+        (await fixture.ApplyAsync(Absent())).AssertSucceeded()
+            .AssertChanged("linux", "Disk report: stop timer")
+            .AssertChanged("linux", "Disk report: disable timer")
+            .AssertChanged("linux", "Disk report: remove units");
+        target.WithCommandResponse(TimerProbe, Success("44 44"))
+            .WithCommandResponse(LoadedTimerProbe, Success(MissingUnit))
+            .WithCommandResponse(FilesProbe, Success(MissingUnits))
+            .WithCommandResponse(EnabledProbe, Success("0 0"));
         await fixture.AssertIdempotentAsync(Absent());
 
         target.AssertService(Timer, ServiceState.Stopped);
@@ -138,13 +150,41 @@ public sealed class SystemdTimerTests
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Running)
             .WithCommandResponse(TimerProbe, Success("44 44"))
+            .WithCommandResponse(LoadedTimerProbe, Success(UnitState("/usr/lib/systemd/system/disk-report.timer")))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success(UnitState("/usr/lib/systemd/system/disk-report.timer") + MissingUnit)));
 
         await fixture.AssertIdempotentAsync(Absent());
         var target = fixture.Target("linux");
         target.AssertService(Timer, ServiceState.Running);
-        target.AssertCommandInvoked(EnabledProbe, 0);
+        target.AssertCommandInvoked(Disable, 0);
         target.AssertCommandInvoked(Remove, 0);
+    }
+
+    [Fact]
+    public async Task StopsCachedManagedTimerEvenWhenItsFileIsMissing()
+    {
+        var fixture = new PipelineFixture().WithTarget(Linux, target => target
+            .WithService(Timer, ServiceState.Running)
+            .WithCommandResponse(TimerProbe, Success("44 44"))
+            .WithCommandResponse(LoadedTimerProbe, Success(UnitState(TimerPath, reload: true)))
+            .WithCommandResponse(EnabledProbe, Success("1 0"))
+            .WithCommandResponse(Disable, Success())
+            .WithCommandResponse(FilesProbe, Success(UnitState(TimerPath, reload: true) + MissingUnit))
+            .WithCommandResponse(Remove, Success()));
+
+        (await fixture.ApplyAsync(Absent())).AssertSucceeded()
+            .AssertChanged("linux", "Disk report: stop timer")
+            .AssertChanged("linux", "Disk report: remove units");
+        var target = fixture.Target("linux");
+        target.WithCommandResponse(LoadedTimerProbe, Success(MissingUnit))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
+            .WithCommandResponse(FilesProbe, Success(MissingUnits));
+        await fixture.AssertIdempotentAsync(Absent());
+        target.AssertService(Timer, ServiceState.Stopped);
+        target.AssertCommandInvoked("systemctl stop -- 'disk-report.timer'", 1);
+        target.AssertCommandInvoked(Disable, 1);
+        target.AssertCommandInvoked(Remove, 1);
     }
 
     [Fact]
@@ -152,13 +192,15 @@ public sealed class SystemdTimerTests
     {
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithCommandResponse(TimerProbe, Success("44 0"))
+            .WithCommandResponse(LoadedTimerProbe, Success(MissingUnit))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success("present"))
             .WithCommandResponse(Remove, Success()));
 
         (await fixture.ApplyAsync(Absent())).AssertSucceeded()
             .AssertChanged("linux", "Disk report: remove units");
         fixture.Target("linux").AssertCommandInvoked(Remove, 1);
-        fixture.Target("linux").AssertCommandInvoked(EnabledProbe, 0);
+        fixture.Target("linux").AssertCommandInvoked(Disable, 0);
     }
 
     [Fact]
@@ -176,12 +218,42 @@ public sealed class SystemdTimerTests
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Stopped)
             .WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, new CommandResult(1, "", "reload failed")));
 
         var result = await fixture.ApplyAsync(Present());
         Assert.False(result.Succeeded);
         Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
         fixture.Target("linux").AssertCommandInvoked("systemctl start -- 'disk-report.timer'", 0);
+    }
+
+    [Theory]
+    [InlineData(true, true, "loaded", "/usr/lib/systemd/system/disk-report.timer")]
+    [InlineData(true, false, "loaded", "/usr/lib/systemd/system/disk-report.service")]
+    [InlineData(true, true, "error", TimerPath)]
+    [InlineData(true, false, "error", ServicePath)]
+    [InlineData(false, true, "loaded", TimerPath + " ")]
+    public async Task VerificationMismatchPreventsActivation(bool reload, bool timer, string loadState, string fragment)
+    {
+        var mismatch = UnitState(fragment, loadState: loadState);
+        var fixture = new PipelineFixture().WithTarget(Linux, target => target
+            .WithFile(ServicePath, ServiceContent)
+            .WithFile(TimerPath, TimerContent)
+            .WithService(Timer, ServiceState.Stopped)
+            .WithCommandResponse(ReloadProbe, Success(UnitState(ServicePath, reload: reload) + UnitState(TimerPath)))
+            .WithCommandResponse(VerificationProbe, Success(timer ? mismatch + UnitState(ServicePath) : UnitState(TimerPath) + mismatch))
+            .WithCommandResponse(Reload, Success()));
+
+        var result = await fixture.ApplyAsync(Present());
+        Assert.False(result.Succeeded);
+        var target = fixture.Target("linux");
+        target.AssertCommandInvoked(Reload, reload ? 1 : 0);
+        target.AssertCommandInvoked(VerificationProbe, 1);
+        target.AssertService(Timer, ServiceState.Stopped);
+        target.AssertCommandInvoked("systemctl start -- 'disk-report.timer'", 0);
+        target.AssertCommandInvoked("systemctl restart -- 'disk-report.timer'", 0);
+        Assert.DoesNotContain(target.Commands, command =>
+            command.Script.Contains("systemctl enable -- 'disk-report.timer'", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -192,10 +264,12 @@ public sealed class SystemdTimerTests
             .WithFile(TimerPath, TimerContent)
             .WithService(Timer, ServiceState.Running)
             .WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, Success()));
 
         (await fixture.ApplyAsync(Present())).AssertSucceeded();
-        fixture.Target("linux").WithCommandResponses(ReloadProbe, Success(UnitState(ServicePath, reload: true) + UnitState(TimerPath)), Success(LoadedUnits));
+        fixture.Target("linux").WithCommandResponses(ReloadProbe, Success(UnitState(ServicePath, reload: true) + UnitState(TimerPath)), Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits));
         // The first response is used by apply, since reload dependencies are deferred during plan.
         await fixture.AssertIdempotentAsync(Present());
         fixture.Target("linux").AssertCommandInvoked(Reload, 1);
@@ -210,7 +284,7 @@ public sealed class SystemdTimerTests
             .WithCommandResponse(TimerProbe, Success("0 0"))
             .WithCommandResponse(LoadedTimerProbe, Success(UnitState(TimerPath)))
             .WithCommandResponse(FilesProbe, Success("present"))
-            .WithCommandResponse(EnabledProbe, Success("enabled"))
+            .WithCommandResponse(EnabledProbe, Success("1 0"))
             .WithCommandResponse(Disable, new CommandResult(1, "", "disable failed")));
 
         var result = await fixture.ApplyAsync(Absent());
@@ -224,6 +298,8 @@ public sealed class SystemdTimerTests
     {
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithCommandResponse(TimerProbe, Success("44 0"))
+            .WithCommandResponse(LoadedTimerProbe, Success(MissingUnit))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success("present"))
             .WithCommandResponses(Remove, new CommandResult(1, "", "reload failed"), Success()));
         var target = fixture.Target("linux");
@@ -237,7 +313,7 @@ public sealed class SystemdTimerTests
             .AssertStep("linux", "Disk report: remove units", StepOutcome.Unchanged);
         target.AssertCommandInvoked(Remove, 2);
         target.AssertCommandInvoked("systemctl stop -- 'disk-report.timer'", 0);
-        target.AssertCommandInvoked(EnabledProbe, 0);
+        target.AssertCommandInvoked(Disable, 0);
     }
 
     [Theory]
@@ -250,13 +326,15 @@ public sealed class SystemdTimerTests
             .WithFile(TimerPath, TimerContent)
             .WithService(Timer, ServiceState.Running)
             .WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, Success()));
 
         (await fixture.ApplyAsync(Present())).AssertSucceeded();
         fixture.Target("linux").WithCommandResponse(ReloadProbe,
             Success(UnitState("", loadState: "not-found", status: status) + UnitState(TimerPath)));
         (await fixture.ApplyAsync(Present())).AssertSucceeded();
-        fixture.Target("linux").WithCommandResponse(ReloadProbe, Success(LoadedUnits));
+        fixture.Target("linux").WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits));
         await fixture.AssertIdempotentAsync(Present());
         fixture.Target("linux").AssertCommandInvoked(Reload, 1);
         fixture.Target("linux").AssertCommandInvoked("systemctl restart -- 'disk-report.timer'", 1);
@@ -267,6 +345,8 @@ public sealed class SystemdTimerTests
     {
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithCommandResponse(TimerProbe, Success("44 44"))
+            .WithCommandResponse(LoadedTimerProbe, Success(UnitState("", loadState: "not-found", status: 1)))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success(UnitState("", loadState: "not-found", status: 1) + MissingUnit)));
 
         Assert.False((await fixture.ApplyAsync(Absent())).Succeeded);
@@ -274,14 +354,11 @@ public sealed class SystemdTimerTests
     }
 
     [Theory]
-    [InlineData("disabled", 1, true)]
-    [InlineData("not-found", 4, true)]
-    [InlineData("static", 0, true)]
-    [InlineData("not-found", 1, false)]
-    [InlineData("disabled", 4, false)]
-    [InlineData("bad", 1, false)]
+    [InlineData("0 0", 0, true)]
+    [InlineData("0 0", 45, false)]
+    [InlineData("bad", 0, false)]
     [InlineData("", 1, false)]
-    public async Task EnablementProbeDoesNotConfuseMissingOrDisabledFilesWithErrors(string state, int exitCode, bool succeeds)
+    public async Task InstallationProbeFailsClosedOnUnexpectedResults(string state, int exitCode, bool succeeds)
     {
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithCommandResponse(TimerProbe, Success("0 44"))
@@ -296,18 +373,20 @@ public sealed class SystemdTimerTests
     }
 
     [Fact]
-    public async Task AbsentWithLocalFileDoesNotStopCachedVendorTimer()
+    public async Task AbsentWithLocalFileDoesNotStopOrDisableCachedVendorTimer()
     {
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Running)
             .WithCommandResponse(TimerProbe, Success("0 44"))
             .WithCommandResponse(LoadedTimerProbe, Success(UnitState("/usr/lib/systemd/system/disk-report.timer")))
-            .WithCommandResponse(EnabledProbe, new CommandResult(1, "disabled", ""))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success("present"))
             .WithCommandResponse(Remove, Success()));
 
         (await fixture.ApplyAsync(Absent())).AssertSucceeded();
+        fixture.Target("linux").AssertService(Timer, ServiceState.Running);
         fixture.Target("linux").AssertCommandInvoked("systemctl stop -- 'disk-report.timer'", 0);
+        fixture.Target("linux").AssertCommandInvoked(Disable, 0);
     }
 
     [Theory]
@@ -318,15 +397,19 @@ public sealed class SystemdTimerTests
         var fixture = new PipelineFixture().WithTarget(Linux, target => target
             .WithService(Timer, ServiceState.Stopped)
             .WithCommandResponse(ReloadProbe, Success(LoadedUnits))
+            .WithCommandResponse(VerificationProbe, Success(VerifiedUnits))
             .WithCommandResponse(Reload, Success())
             .WithCommandResponse(TimerProbe, Success("44 0"))
+            .WithCommandResponse(LoadedTimerProbe, Success(MissingUnit))
+            .WithCommandResponse(EnabledProbe, Success("0 0"))
             .WithCommandResponse(FilesProbe, Success("present"))
             .WithCommandResponse(Remove, Success())
             .WithCommandResponse("printf changed", Success("changed")));
         var pipeline = PipelineBuilder.Build("timer", builder =>
         {
             ValueRef<ChangeResult> changed = builder.EnsureSystemdTimer("disk-report",
-                "/usr/local/bin/disk-report --summary", "daily", state, name: "Disk report");
+                state == LinuxResourceState.Present ? "/usr/local/bin/disk-report --summary" : null,
+                state == LinuxResourceState.Present ? "daily" : null, state, name: "Disk report");
             builder.When(builder.Compute(changed, result => result.Changed), scope =>
                 scope.ExecWrite(new ShellCommand("printf changed")));
         });
@@ -394,6 +477,85 @@ public sealed class SystemdTimerTests
 
         string SubstitutePaths(string script) => script.Replace(TimerPath, timer, StringComparison.Ordinal)
             .Replace(ServicePath, service, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ActualInstallationChecksPreserveVendorLinksAndRecheckBeforeUnlinking()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+
+        var directory = Directory.CreateDirectory(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), $".gantry-timer-links-{Guid.NewGuid():N}"),
+            UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        const string persistentPath = "/etc/systemd/system/timers.target.wants/disk-report.timer";
+        const string runtimePath = "/run/systemd/system/timers.target.wants/disk-report.timer";
+        var timer = directory.FullName + TimerPath;
+        var persistent = directory.FullName + persistentPath;
+        var runtime = directory.FullName + runtimePath;
+        const string vendor = "/usr/lib/systemd/system/disk-report.timer";
+
+        string Substitute(string script) => script
+            .Replace("'" + persistentPath + "'", "'" + persistent + "'", StringComparison.Ordinal)
+            .Replace("'" + runtimePath + "'", "'" + runtime + "'", StringComparison.Ordinal)
+            .Replace("'" + TimerPath + "'", "'" + timer + "'", StringComparison.Ordinal)
+            .Replace("'" + TimerPath + ".'", "'" + timer + ".'", StringComparison.Ordinal)
+            .Replace("'" + ServicePath + "'", "'" + directory.FullName + ServicePath + "'", StringComparison.Ordinal);
+
+        var probe = Substitute(EnabledProbe);
+        var removeBoth = Substitute(Reconcile(Absent(), "Disk report: disable timer").BuildApply("1 1", null!).Script);
+        var removePersistent = Substitute(Disable);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(persistent)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(runtime)!);
+            File.WriteAllText(timer, TimerContent);
+
+            File.CreateSymbolicLink(persistent, vendor);
+            Assert.Equal(Success("0 0\n"), await RunShell(probe));
+            Assert.Equal(vendor, new FileInfo(persistent).LinkTarget);
+            Assert.Equal(45, (await RunShell(removePersistent)).ExitCode);
+            Assert.Equal(vendor, new FileInfo(persistent).LinkTarget);
+
+            File.Delete(persistent);
+            File.CreateSymbolicLink(persistent, "../disk-report.timer");
+            File.CreateSymbolicLink(runtime, timer);
+            Assert.Equal(Success("1 1\n"), await RunShell(probe));
+            Assert.Equal(Success(), await RunShell(removeBoth));
+            Assert.Null(new FileInfo(persistent).LinkTarget);
+            Assert.Null(new FileInfo(runtime).LinkTarget);
+            File.CreateSymbolicLink(persistent, timer);
+            File.CreateSymbolicLink(runtime, "../../../../etc/systemd/system/disk-report.timer");
+            Assert.Equal(Success("1 1\n"), await RunShell(probe));
+
+            File.Delete(runtime);
+            File.CreateSymbolicLink(runtime, vendor);
+            Assert.Equal(45, (await RunShell(removeBoth)).ExitCode);
+            Assert.Equal(timer, new FileInfo(persistent).LinkTarget);
+            Assert.Equal(vendor, new FileInfo(runtime).LinkTarget);
+            Assert.Equal(Success("1 0\n"), await RunShell(probe));
+            Assert.Equal(Success(), await RunShell(removePersistent));
+            Assert.Null(new FileInfo(persistent).LinkTarget);
+            Assert.Equal(vendor, new FileInfo(runtime).LinkTarget);
+
+            File.CreateSymbolicLink(persistent, timer + "\n");
+            Assert.Equal(Success("0 0\n"), await RunShell(probe));
+            File.Delete(persistent);
+            File.WriteAllText(persistent, "unrelated regular file");
+            Assert.Equal(45, (await RunShell(probe)).ExitCode);
+            Assert.Equal(45, (await RunShell(removePersistent)).ExitCode);
+            Assert.Equal("unrelated regular file", File.ReadAllText(persistent));
+
+            File.Delete(persistent);
+            var wants = Path.GetDirectoryName(persistent)!;
+            Directory.Delete(wants);
+            Directory.CreateSymbolicLink(wants, Path.GetDirectoryName(runtime)!);
+            Assert.Equal(45, (await RunShell(probe)).ExitCode);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]
@@ -476,6 +638,17 @@ public sealed class SystemdTimerTests
         var builder = new PipelineBuilder("timer");
         Assert.Throws<ArgumentException>(() => builder.EnsureSystemdTimer("disk-report", field, "daily"));
         Assert.Throws<ArgumentException>(() => builder.EnsureSystemdTimer("disk-report", "/bin/true", field));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Theory]
+    [InlineData("/bin/true", null)]
+    [InlineData(null, "daily")]
+    public void AbsentRejectsPresentOnlyFields(string? execStart, string? onCalendar)
+    {
+        var builder = new PipelineBuilder("timer");
+        Assert.Throws<ArgumentException>(() =>
+            builder.EnsureSystemdTimer("disk-report", execStart, onCalendar, state: LinuxResourceState.Absent));
         Assert.Empty(builder.Build().Body);
     }
 
