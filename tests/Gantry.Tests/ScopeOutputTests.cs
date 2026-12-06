@@ -6,7 +6,10 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Engine;
+using Gantry.Engine.Testing;
+using Gantry.Secrets;
 using Gantry.Testing;
 using Spectre.Console;
 using Xunit;
@@ -139,6 +142,110 @@ public sealed class ScopeOutputTests
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
         Assert.Equal("generated sample", Assert.Single(consumed));
         fixture.Target("a").AssertCommandInvoked(command, count: 1);
+    }
+
+    [Fact]
+    public async Task DeferredScopeOutputPreventsDestinationReadUntilApply()
+    {
+        const string command = "generate fixture content";
+        const string destination = "/destination";
+        var transport = new InMemoryTargetTransport();
+        var producer = transport.AddHost(Host("producer"));
+        var consumer = transport.AddHost(Host("consumer"));
+        var produced = false;
+        var reads = 0;
+        producer.CommandHandler = (_, request, _) =>
+        {
+            if (request.Script != command)
+                return ValueTask.FromResult<CommandResult?>(null);
+            produced = true;
+            return ValueTask.FromResult<CommandResult?>(new CommandResult(0, "sample content", ""));
+        };
+        consumer.FileRead = (_, path) =>
+        {
+            if (path != destination)
+                return;
+            reads++;
+            if (!produced)
+                throw new IOException("Destination is unavailable before generation.");
+        };
+        var pipeline = PipelineBuilder.Build("deferred file content", graph =>
+        {
+            ScopeOutput<ReadOnlyMemory<byte>> content = graph.ScopeOutput(new HostSelector("producer"), scope =>
+            {
+                var generated = scope.ExecWrite(new ShellCommand(command), name: "Generate");
+                return scope.Compute(generated, result => Bytes(result.StandardOutput));
+            });
+            graph.Scope(new HostSelector("consumer"), scope =>
+                scope.WriteFile(scope.Platform.Linux(destination), content, name: "Write destination"));
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [producer.Target, consumer.Target] });
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([]));
+
+        var plan = await engine.PlanAsync(request);
+        plan.AssertSucceeded().AssertStep("producer", "Generate", PlanDisposition.Deferred)
+            .AssertStep("consumer", "Write destination", PlanDisposition.Deferred);
+        Assert.False(produced);
+        Assert.Equal(0, reads);
+        Assert.Empty(consumer.Files);
+
+        (await engine.ApplyAsync(request)).AssertSucceeded().AssertChanged("consumer", "Write destination");
+        Assert.True(produced);
+        Assert.True(reads > 0);
+        Assert.Equal("sample content", Encoding.UTF8.GetString(consumer.Files[destination]));
+    }
+
+    [Fact]
+    public async Task DeferredControllerChangePreventsServiceProbesUntilApply()
+    {
+        var transport = new InMemoryTargetTransport();
+        var consumer = transport.AddHost(Host("consumer"));
+        var service = new SystemdServiceSpec("sample-service", WorkingDirectory: "/sample");
+        consumer.Services[service.Name] = ServiceState.Running;
+        consumer.ServiceSettings[service.Name] = service;
+        var produced = false;
+        var probes = 0;
+        var stops = 0;
+        consumer.CommandHandler = (_, command, _) =>
+        {
+            if (command.Environment?.GetValueOrDefault("GANTRY_ENGINE_OPERATION") is "service-read" or "service-settings-check")
+            {
+                probes++;
+                if (!produced)
+                    throw new IOException("Service is unavailable before the controller action.");
+            }
+            return ValueTask.FromResult<CommandResult?>(null);
+        };
+        consumer.ServiceStopped = (_, _, _) =>
+        {
+            stops++;
+            return ValueTask.CompletedTask;
+        };
+        var pipeline = PipelineBuilder.Build("deferred service restart", graph =>
+        {
+            var changed = graph.LocalAction(_ =>
+            {
+                produced = true;
+                return ValueTask.FromResult(new ChangeResult(true));
+            }, name: "Controller action");
+            graph.Scope(new HostSelector("consumer"), scope =>
+                scope.ServiceEnsure(scope.Platform.Linux(service), restartOnChange: [changed], name: "Ensure service"));
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [consumer.Target] });
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([]));
+
+        var plan = await engine.PlanAsync(request);
+        plan.AssertSucceeded().AssertStep("controller", "Controller action", PlanDisposition.Deferred)
+            .AssertStep("consumer", "Ensure service", PlanDisposition.Deferred);
+        Assert.False(produced);
+        Assert.Equal(0, probes);
+        Assert.Equal(0, stops);
+
+        (await engine.ApplyAsync(request)).AssertSucceeded().AssertChanged("consumer", "Ensure service");
+        Assert.True(produced);
+        Assert.True(probes > 0);
+        Assert.Equal(1, stops);
+        Assert.Equal(ServiceState.Running, consumer.Services[service.Name]);
     }
 
     [Theory]
@@ -519,6 +626,70 @@ public sealed class ScopeOutputTests
             : fixture.PlanAsync(pipeline, cancellation.Token));
         Assert.Equal(1, calls);
         Assert.Equal(0, laterCalls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CanceledControllerDelegateCannotLeakItsException(bool applyOnly)
+    {
+        const string sensitive = "synthetic-private-cancellation-123";
+        using var cancellation = new CancellationTokenSource();
+        var events = new RecordedEvents();
+        var fixture = new PipelineFixture().WithEvents(events);
+        var calls = 0;
+        var laterCalls = 0;
+        ValueTask<int> CancelAndFail(CancellationToken _)
+        {
+            calls++;
+            cancellation.Cancel();
+            if (applyOnly)
+                throw new IOException(sensitive);
+            throw new InvalidOperationException(sensitive);
+        }
+        var pipeline = PipelineBuilder.Build("cancel and fail locally", graph =>
+        {
+            if (applyOnly)
+                graph.LocalAction(CancelAndFail, name: "Cancel locally");
+            else
+                graph.LocalRead(CancelAndFail, name: "Cancel locally");
+            graph.LocalAction(_ => ValueTask.FromResult(++laterCalls), name: "Later local");
+        });
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => applyOnly
+            ? (Task)fixture.ApplyAsync(pipeline, cancellation.Token)
+            : fixture.PlanAsync(pipeline, cancellation.Token));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, laterCalls);
+        Assert.DoesNotContain(sensitive, error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(sensitive, JsonSerializer.Serialize(events.Items), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CanceledHostComputeCannotLeakItsException()
+    {
+        const string sensitive = "synthetic-private-host-cancellation-456";
+        using var cancellation = new CancellationTokenSource();
+        var events = new RecordedEvents();
+        var fixture = new PipelineFixture().WithTarget(Host("a")).WithEvents(events);
+        var calls = 0;
+        var pipeline = PipelineBuilder.Build("cancel host compute", graph =>
+        {
+            graph.ScopeOutput(new AllTargets(), scope => scope.Compute<int>(() =>
+            {
+                calls++;
+                cancellation.Cancel();
+                throw new InvalidOperationException(sensitive);
+            }, name: "Cancel compute"));
+            graph.LocalRead(_ => ValueTask.FromResult(1), name: "Later local");
+        });
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            fixture.PlanAsync(pipeline, cancellation.Token));
+        Assert.Equal(1, calls);
+        Assert.DoesNotContain(events.Items, item => item.Path[^1] == "Later local");
+        Assert.DoesNotContain(sensitive, error.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain(sensitive, JsonSerializer.Serialize(events.Items), StringComparison.Ordinal);
     }
 
     [Fact]

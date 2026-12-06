@@ -86,8 +86,9 @@ internal sealed partial class PipelineRun
                     Stopwatch.GetElapsedTime(started), isController: true);
             return new BlockResult();
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (Exception exception)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (Planning)
                 Report(ExecutionEventKind.StepCompleted, path, ControllerId, StepOutcome.Failed,
                     Stopwatch.GetElapsedTime(started), isController: true);

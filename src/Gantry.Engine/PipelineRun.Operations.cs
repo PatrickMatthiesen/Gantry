@@ -97,8 +97,9 @@ internal sealed partial class PipelineRun
             case WaitUntilNode wait:
                 return await WaitUntil(wait, host).ConfigureAwait(false);
             case WriteFileNode write:
+                var desired = write.Content.Resolve(host);
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
-                    _ => write.Content.Resolve(host), transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
+                    _ => desired, transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
                 return await FileOperation(host, transform.Output, transform.Path.Resolve(host.Os, host), transform.Access?.Resolve(host.Os, host),
@@ -607,6 +608,7 @@ internal sealed partial class PipelineRun
 
     private async Task<OperationResult> EnsureService(HostContext host, ServiceEnsureNode node)
     {
+        RequireValues(host, node.RestartOnChange);
         var service = node.Service.Select(host.Os);
         var state = await ReadService(host, service).ConfigureAwait(false);
         if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
@@ -633,7 +635,6 @@ internal sealed partial class PipelineRun
             return new OperationResult(PlanDisposition.Change, "Service settings need updating.");
         }
 
-        RequireValues(host, node.RestartOnChange);
         if (!Planning && settingsRequireRestart && state == ServiceState.Running && node.DesiredState == ServiceState.Running)
         {
             await ExecuteServiceAction(host, service, ServiceAction.Stop, state, keepRecoveryPending: true)

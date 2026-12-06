@@ -421,8 +421,9 @@ internal sealed partial class PipelineRun(
                     return;
                 await action(item).ConfigureAwait(false);
             }
-            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception exception)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref failed, 1);
                 var target = targetId(item);
                 var reason = exception;
