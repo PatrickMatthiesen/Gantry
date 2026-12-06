@@ -269,7 +269,9 @@ public sealed partial class CyberArkSecretProviderTests
         }
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddHours(1));
         // Import the generated key for Schannel without changing an OS trust store.
-        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), (string?)null);
+        // Client fixtures export the key again to create test PFX and PEM files.
+        return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pfx), (string?)null,
+            X509KeyStorageFlags.Exportable);
     }
 
     private static string ListenerUrl(TcpListener listener, string scheme) =>
