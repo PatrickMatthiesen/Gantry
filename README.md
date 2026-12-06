@@ -216,7 +216,7 @@ The probe compares service configuration, not the image digest currently assigne
 
 ### Linux accounts and scheduled jobs
 
-Add `Gantry.Modules.Linux` to your host project with `gantry add Gantry.Modules.Linux` or `dotnet add package Gantry.Modules.Linux`. Use these operations in scopes that select Linux targets, with an account authorized to manage the requested resources.
+Add `Gantry.Modules.Linux` to your host project with `gantry add Gantry.Modules.Linux` or `dotnet add package Gantry.Modules.Linux`. Use these operations in scopes that select Linux targets, with an account authorized to manage the requested resources. They require a POSIX `sh` session, GNU coreutils (including `id -z` and `stat -c`), `getent`, and the shadow account tools for account management. Use the systemd, cron, and sudoers operations only on targets with the corresponding tools installed.
 
 The module provides `EnsureLinuxGroup`, `EnsureLinuxUser`, `EnsureAuthorizedKeys`, `EnsureSudoersRule`, `EnsureCronJob`, and `EnsureSystemdTimer`. Set `LinuxResourceState.Absent` to remove a managed resource. Plan probes the current state without making changes. Apply reconciles the desired state. Plan defers actions that depend on write results, including timer reload and activation.
 

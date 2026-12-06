@@ -88,10 +88,18 @@ public static class SystemdTimerExtensions
                 return new ReconcilePlan<bool>(false, false);
             }, (_, _) => throw new InvalidOperationException("Fragment verification is read-only."), dependencies: [reload]);
 
-        var activated = builder.ServiceEnsure(builder.Platform.Linux(new SystemdServiceSpec(timerName, Enabled: true)),
-            restartOnChange: [service, timer, reload, verified], name: $"{prefix}: enable and start timer");
+        // UnitFileState=enabled does not guarantee that the declared persistent boot link exists.
+        var enabled = builder.Reconcile("systemd-timer-enabled", $"{prefix}: enable timer",
+            builder.Platform.Linux(new ShellCommand(InstallationProbe(timerName, timerPath, servicePath,
+                rejectPersistentConflict: true))),
+            (result, _) => new ReconcilePlan<bool>(ReadInstallationLinks(result)[0] == '0', true),
+            (_, _) => new ShellCommand(EnableApply(timerName, timerPath, servicePath)), dependencies: [verified]);
+
+        var activated = builder.ServiceEnsure(builder.Platform.Linux(new SystemdServiceSpec(timerName)),
+            restartOnChange: [service, timer, reload, verified], name: $"{prefix}: start timer");
         var files = builder.Compute(service, timer, CombineChanges, $"{prefix}: file changes");
-        var manager = builder.Compute(reload, activated, CombineChanges, $"{prefix}: manager changes");
+        var installation = builder.Compute(enabled, reload, CombineChanges, $"{prefix}: installation changes");
+        var manager = builder.Compute(installation, activated, CombineChanges, $"{prefix}: manager changes");
         return builder.Compute(files, manager, CombineChanges, $"{prefix}: combined changes");
     }
 
@@ -101,23 +109,21 @@ public static class SystemdTimerExtensions
     private static ValueRef<ChangeResult> RemoveTimer(StepBuilder builder, string timerName, string serviceName,
         string timerPath, string servicePath, string prefix)
     {
-        // Inspect both paths before any service action, including the associated service file.
-        var files = builder.ReadExec(builder.Platform.Linux(new ShellCommand(PresenceProbe(timerPath, servicePath))),
-            $"{prefix}: check timer file");
-        var hasTimer = builder.Compute(files, ReadTimerPresence);
-        // A cached local fragment can remain active after its file was removed externally.
-        // The manager's fragment identity, not the file's presence, determines stop ownership.
-        var unit = builder.ReadExec(builder.Platform.Linux(new ShellCommand(ManagerProbe(timerName))),
-            $"{prefix}: check loaded timer");
-        var isManaged = builder.Compute(hasTimer, unit, (_, result) =>
-            ReadManagerStates(result, 1)[0].IsLoadedFrom(timerPath));
-        builder.When(isManaged, managed =>
-        {
-            var spec = managed.Platform.Linux(new SystemdServiceSpec(timerName));
-            var current = managed.ReadService(spec, $"{prefix}: read timer state");
-            managed.When(managed.Compute(current, value => value != ServiceState.Missing),
-                loaded => loaded.ServiceEnsure(spec, ServiceState.Stopped, name: $"{prefix}: stop timer"));
-        }, name: $"{prefix}: stop managed timer");
+        // Inspect both paths before any service action. Retain the stop result even if systemd
+        // drops the cached local fragment after stopping and no installation files remain.
+        var stopped = builder.Reconcile("systemd-timer-stop", $"{prefix}: stop timer",
+            builder.Platform.Linux(new ShellCommand(StopProbe(timerName, timerPath, servicePath))),
+            (result, _) =>
+            {
+                var unit = ReadManagerStates(result, 1, includeActiveState: true)[0];
+                var changed = unit.IsLoadedFrom(timerPath) && (unit.ActiveState switch
+                {
+                    "active" => true,
+                    "inactive" or "failed" => false,
+                    _ => throw new InvalidOperationException("Could not determine managed timer activity.")
+                });
+                return new ReconcilePlan<bool>(changed, true);
+            }, (_, _) => new ShellCommand($"systemctl stop -- {Quote(timerName)}"));
 
         // systemctl disable can remove links to a same-named vendor unit and other aliases.
         // Remove only the declared install links that directly reference our managed path.
@@ -125,14 +131,11 @@ public static class SystemdTimerExtensions
             builder.Platform.Linux(new ShellCommand(InstallationProbe(timerName, timerPath, servicePath))),
             (result, _) =>
             {
-                if (result.ExitCode != 0)
-                    throw new IOException("Could not determine managed timer installation links.");
-                var links = result.StandardOutput.Trim();
-                if (links is not ("0 0" or "1 0" or "0 1" or "1 1"))
-                    throw new IOException("Unexpected managed timer installation links.");
+                var links = ReadInstallationLinks(result);
                 return new ReconcilePlan<string>(links != "0 0", links);
             },
-            (links, _) => new ShellCommand(InstallationApply(timerName, timerPath, servicePath, links)));
+            (links, _) => new ShellCommand(InstallationApply(timerName, timerPath, servicePath, links)),
+            dependencies: [stopped]);
 
         var removed = builder.Reconcile("systemd-timer-files", $"{prefix}: remove units",
             builder.Platform.Linux(new ShellCommand(RemovalProbe(timerName, serviceName, timerPath, servicePath))),
@@ -157,7 +160,8 @@ public static class SystemdTimerExtensions
                 systemctl daemon-reload
                 )
                 """), dependencies: [disabled]);
-        return builder.Compute(disabled, removed, CombineChanges, $"{prefix}: combined changes");
+        var installation = builder.Compute(disabled, removed, CombineChanges, $"{prefix}: installation changes");
+        return builder.Compute(stopped, installation, CombineChanges, $"{prefix}: combined changes");
     }
 
     private static string CheckPaths(string timerPath, string servicePath) => $$"""
@@ -170,27 +174,27 @@ public static class SystemdTimerExtensions
         case "$service_status" in 0|44) ;; *) exit "$service_status" ;; esac
         """;
 
-    private static string PresenceProbe(string timerPath, string servicePath) => $$"""
+    private static string StopProbe(string timerName, string timerPath, string servicePath) => $$"""
         (
         {{CheckPaths(timerPath, servicePath)}}
-        printf '%s %s\n' "$timer_status" "$service_status"
+        {{ManagerProbe(true, timerName)}}
         )
         """;
 
-    private static bool ReadTimerPresence(CommandResult result)
+    private static string ReadInstallationLinks(CommandResult result)
     {
         if (result.ExitCode != 0)
-            throw new IOException("Could not check the managed systemd unit files.");
-        return result.StandardOutput.Trim() switch
-        {
-            "0 0" or "0 44" => true,
-            "44 0" or "44 44" => false,
-            _ => throw new IOException("Unexpected systemd unit file status.")
-        };
+            throw new IOException("Could not determine managed timer installation links.");
+        var links = result.StandardOutput.Trim();
+        if (links is not ("0 0" or "1 0" or "0 1" or "1 1"))
+            throw new IOException("Unexpected managed timer installation links.");
+        return links;
     }
 
-    private static string InstallationChecks(string timerName, string timerPath, string servicePath) => $$"""
+    private static string InstallationChecks(string timerName, string timerPath, string servicePath,
+        bool rejectPersistentConflict = false) => $$"""
         {{CheckPaths(timerPath, servicePath)}}
+        {{(rejectPersistentConflict ? "[ \"$timer_status $service_status\" = '0 0' ] || exit 45" : "")}}
         check_install_link() (
             # check_file verifies every ancestor; use a sibling path because it rejects symlinks.
             status=0
@@ -204,7 +208,8 @@ public static class SystemdTimerExtensions
                 if [ "$target" = {{Quote(timerPath + ".")}} ] || [ "$target" = "$2." ]; then
                     printf '1'
                 else
-                    # Never remove a link that points at a different fragment.
+                    # Never modify a link that points at a different fragment.
+                    [ "$3" = 0 ] || return 45
                     printf '0'
                 fi
             else
@@ -216,14 +221,26 @@ public static class SystemdTimerExtensions
         )
         persistent_link={{Quote("/etc/systemd/system/timers.target.wants/" + timerName)}}
         runtime_link={{Quote("/run/systemd/system/timers.target.wants/" + timerName)}}
-        persistent_status=$(check_install_link "$persistent_link" {{Quote("../" + timerName)}}) || exit $?
-        runtime_status=$(check_install_link "$runtime_link" {{Quote("../../../../etc/systemd/system/" + timerName)}}) || exit $?
+        persistent_status=$(check_install_link "$persistent_link" {{Quote("../" + timerName)}} {{(rejectPersistentConflict ? "1" : "0")}}) || exit $?
+        runtime_status=$(check_install_link "$runtime_link" {{Quote("../../../../etc/systemd/system/" + timerName)}} 0) || exit $?
         """;
 
-    private static string InstallationProbe(string timerName, string timerPath, string servicePath) => $$"""
+    private static string InstallationProbe(string timerName, string timerPath, string servicePath,
+        bool rejectPersistentConflict = false) => $$"""
         (
-        {{InstallationChecks(timerName, timerPath, servicePath)}}
+        {{InstallationChecks(timerName, timerPath, servicePath, rejectPersistentConflict)}}
         printf '%s %s\n' "$persistent_status" "$runtime_status"
+        )
+        """;
+
+    private static string EnableApply(string timerName, string timerPath, string servicePath) => $$"""
+        (
+        installation_status() {{InstallationProbe(timerName, timerPath, servicePath, rejectPersistentConflict: true)}}
+        links=$(installation_status) || exit $?
+        case "$links" in '0 0'|'0 1') ;; *) exit 45 ;; esac
+        systemctl enable -- {{Quote(timerName)}} || exit $?
+        links=$(installation_status) || exit $?
+        case "$links" in '1 0'|'1 1') ;; *) exit 45 ;; esac
         )
         """;
 
@@ -249,41 +266,45 @@ public static class SystemdTimerExtensions
 
     // Query units individually so a not-found unit cannot obscure the other unit's status.
     // Preserve the exit code along with machine-readable properties; do not treat arbitrary errors as missing.
-    private static string ManagerProbe(params string[] names) => $$"""
+    private static string ManagerProbe(params string[] names) => ManagerProbe(false, names);
+
+    private static string ManagerProbe(bool includeActiveState, params string[] names) => $$"""
         (
         for unit in {{string.Join(" ", names.Select(Quote))}}; do
             status=0
-            state=$(systemctl show --all --property=LoadState --property=NeedDaemonReload --property=FragmentPath -- "$unit") || status=$?
+            state=$(systemctl show --all --property=LoadState --property=NeedDaemonReload --property=FragmentPath{{(includeActiveState ? " --property=ActiveState" : "")}} -- "$unit") || status=$?
             printf '%s\n%s\n' "$status" "$state"
         done
         )
         """;
 
-    private sealed record ManagerState(bool NeedsReload, string FragmentPath, string LoadState)
+    private sealed record ManagerState(bool NeedsReload, string FragmentPath, string LoadState, string? ActiveState)
     {
         public bool IsLoadedFrom(string path) => LoadState == "loaded" && FragmentPath == path;
     }
 
-    private static ManagerState[] ReadManagerStates(CommandResult result, int count)
+    private static ManagerState[] ReadManagerStates(CommandResult result, int count, bool includeActiveState = false)
     {
         if (result.ExitCode != 0)
             throw new InvalidOperationException("Could not read systemd unit manager state.");
         var lines = result.StandardOutput.TrimEnd('\r', '\n').Split('\n')
             .Select(line => line.TrimEnd('\r')).ToArray();
-        if (lines.Length != count * 4)
+        var recordLength = includeActiveState ? 5 : 4;
+        if (lines.Length != count * recordLength)
             throw new InvalidOperationException("Unexpected systemd unit manager state.");
         var units = new ManagerState[count];
         for (var index = 0; index < count; index++)
         {
-            var status = lines[index * 4];
-            var properties = lines.Skip(index * 4 + 1).Take(3).ToArray();
+            var status = lines[index * recordLength];
+            var properties = lines.Skip(index * recordLength + 1).Take(recordLength - 1).ToArray();
             var loadState = ReadProperty(properties, "LoadState");
             var reload = ReadProperty(properties, "NeedDaemonReload");
             var fragment = ReadProperty(properties, "FragmentPath");
             if ((status != "0" && !(status == "4" && loadState == "not-found" && fragment == "")) ||
                 loadState.Length == 0 || reload is not ("yes" or "no"))
                 throw new InvalidOperationException("Could not determine systemd unit manager state.");
-            units[index] = new ManagerState(reload == "yes" || loadState == "not-found", fragment, loadState);
+            units[index] = new ManagerState(reload == "yes" || loadState == "not-found", fragment, loadState,
+                includeActiveState ? ReadProperty(properties, "ActiveState") : null);
         }
         return units;
     }
