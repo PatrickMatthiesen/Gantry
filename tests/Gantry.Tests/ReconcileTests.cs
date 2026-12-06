@@ -344,16 +344,30 @@ public sealed class ReconcileTests
     }
 
     [Fact]
-    public void InspectionRedactsReconcileKindAndNameInBothFormats()
+    public void InspectionRedactsReconcileKindAndAllNodeLabelsInBothFormats()
     {
         const string token = "ghp_exampletargettoken1234567890";
-        var pipeline = PipelineBuilder.Build("show", graph =>
-            graph.Reconcile($"setting-{token}", $"resource-{token}", new ShellCommand(Probe), Decide,
-                (_, _) => new ShellCommand("write-value")));
-        var inspection = PipelineInspector.Inspect(new EngineRequest(pipeline, EnvironmentFor(Target())));
-        var inspected = Assert.Single(inspection.Tree);
+        var pipeline = PipelineBuilder.Build($"show-{token}", graph =>
+        {
+            var resource = graph.Reconcile($"setting-{token}", $"resource-{token}", new ShellCommand(Probe), Decide,
+                (_, _) => new ShellCommand("write-value"));
+            graph.Compute(resource, change => change.Changed);
+            graph.Scope(new AllTargets(), scope =>
+                scope.Session($"session-{token}", init =>
+                        init.WaitUntil(new ShellCommand(Probe), _ => true, TimeSpan.FromSeconds(1),
+                            TimeSpan.FromSeconds(2), name: $"wait-{token}"),
+                    body => body.When(true, then => then.Assert(true, name: $"assert-{token}"),
+                        name: $"when-{token}")),
+                name: $"scope-{token}");
+        });
+        var request = new EngineRequest(pipeline, EnvironmentFor(Target()));
+        Assert.True(new PipelineChecker().Check(request).Succeeded);
+        var inspection = PipelineInspector.Inspect(request);
+        Assert.Equal("show-[redacted]", inspection.Pipeline);
+        var inspected = Assert.Single(inspection.Tree, node => node.Kind == "reconcile");
         Assert.Equal("setting-[redacted]", inspected.ReconcileKind);
         Assert.Equal("resource-[redacted]", inspected.Name);
+        Assert.Equal("Compute from resource-[redacted]", Assert.Single(inspection.Tree, node => node.Kind == "compute").Name);
         using var terminal = new StringWriter();
         using var output = new StringWriter();
         var console = AnsiConsole.Create(new AnsiConsoleSettings
@@ -369,6 +383,8 @@ public sealed class ReconcileTests
         Assert.DoesNotContain(token, terminal.ToString());
         Assert.DoesNotContain(token, output.ToString());
         Assert.Contains("setting-[redacted] resource-[redacted]", terminal.ToString());
+        Assert.Contains("Compute from resource-[redacted]", terminal.ToString());
+        Assert.Contains("Compute from resource-[redacted]", output.ToString());
     }
 
     [Fact]

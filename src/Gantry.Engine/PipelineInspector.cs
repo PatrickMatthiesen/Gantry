@@ -47,7 +47,7 @@ public static class PipelineInspector
                     ResolvedValueInfo.FromValue(entry.Key, target.Id, entry.Value,
                         target.VariableOrigins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(ConfigLayer.Target, null, null))
                         .DisplayValue, StringComparer.Ordinal))).ToArray();
-        return new PipelineInspection(request.Pipeline.Name, targets, tree);
+        return new PipelineInspection(redactor.Redact(request.Pipeline.Name), targets, tree);
 
         PipelineNode[] Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> hosts,
             IReadOnlyDictionary<string, ShellKind> parentShells) =>
@@ -56,6 +56,7 @@ public static class PipelineInspector
         PipelineNode Describe(IrNode node, IReadOnlyList<TargetHost> hosts, IReadOnlyDictionary<string, ShellKind> parentShells)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var name = redactor.Redact(node.Name);
             switch (node)
             {
                 case ScopeNode scope:
@@ -64,7 +65,7 @@ public static class PipelineInspector
                     selected.UnionWith(ids);
                     var scopeShells = scoped.Where(host => parentShells.ContainsKey(host.Id))
                         .ToDictionary(host => host.Id, host => parentShells[host.Id], StringComparer.Ordinal);
-                    return new PipelineNode("scope", scope.Name)
+                    return new PipelineNode("scope", name)
                     {
                         Dispatch = scope.Dispatch switch
                         {
@@ -84,7 +85,7 @@ public static class PipelineInspector
                     var shells = hosts.ToDictionary(host => host.Id, host => session.Shell ??
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
-                    return new PipelineNode("session", session.Name)
+                    return new PipelineNode("session", name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
                         ShellByTarget = shells,
@@ -94,7 +95,7 @@ public static class PipelineInspector
                     };
 
                 case WhenNode conditional:
-                    return new PipelineNode("when", conditional.Name)
+                    return new PipelineNode("when", name)
                     {
                         Then = Block(conditional.ThenBody, hosts, parentShells),
                         Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
@@ -105,14 +106,14 @@ public static class PipelineInspector
 
                 case ReconcileNode reconcile:
                     selected.UnionWith(hosts.Select(host => host.Id));
-                    return new PipelineNode("reconcile", redactor.Redact(reconcile.Name))
+                    return new PipelineNode("reconcile", name)
                     {
                         ReconcileKind = redactor.Redact(reconcile.Kind)
                     };
 
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));
-                    return new PipelineNode("waitUntil", wait.Name)
+                    return new PipelineNode("waitUntil", name)
                     {
                         IntervalMs = wait.Interval.TotalMilliseconds,
                         TimeoutMs = wait.Timeout.TotalMilliseconds
@@ -122,7 +123,7 @@ public static class PipelineInspector
                     selected.UnionWith(hosts.Select(host => host.Id));
                     var typeName = node.GetType().Name;
                     var kind = node is ComputeNode ? "compute" : char.ToLowerInvariant(typeName[0]) + typeName[1..^4];
-                    return new PipelineNode(kind, node.Name);
+                    return new PipelineNode(kind, name);
             }
         }
 
