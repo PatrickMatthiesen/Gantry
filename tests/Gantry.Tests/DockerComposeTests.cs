@@ -163,6 +163,68 @@ public sealed class DockerComposeTests
             changed ? StepOutcome.Changed : StepOutcome.Unchanged);
     }
 
+    [Theory]
+    [InlineData(TargetOs.Linux)]
+    [InlineData(TargetOs.Windows)]
+    public async Task OptionalDependencyInDisabledProfileDoesNotRequireContainer(TargetOs os)
+    {
+        var pipeline = Build();
+        var services = new Dictionary<string, object>
+        {
+            ["web"] = new
+            {
+                image = "nginx:alpine",
+                depends_on = new Dictionary<string, object>
+                {
+                    ["optional"] = new { condition = "service_completed_successfully", required = false }
+                }
+            }
+        };
+        var before = Snapshot(os, declared: ["web", "optional"], services: services, containers: [Container()]);
+        var fixture = Fixture(pipeline, os, before);
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep("node", Name, PlanDisposition.NoChange);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("node", Name, StepOutcome.Unchanged);
+        Assert.All(fixture.Target("node").Commands, command => Assert.Equal(Probe(pipeline, os), command.Script));
+    }
+
+    [Theory]
+    [InlineData(TargetOs.Linux, false)]
+    [InlineData(TargetOs.Linux, true)]
+    [InlineData(TargetOs.Windows, false)]
+    [InlineData(TargetOs.Windows, true)]
+    public async Task SharedNetworkNamespaceUsesExactResolvedServiceHash(TargetOs os, bool changed)
+    {
+        var pipeline = Build();
+        var resolvedHash = new string('c', 64);
+        var services = new Dictionary<string, object>
+        {
+            ["web"] = new { image = "nginx:alpine", network_mode = "service:backend" },
+            ["backend"] = new { image = "busybox" }
+        };
+        var before = Snapshot(os, services: services,
+            expectedHashes: new Dictionary<string, string> { ["web"] = resolvedHash },
+            containers:
+            [
+                Container(hash: changed ? Hash : resolvedHash),
+                Container(service: "backend", id: new string('2', 64))
+            ]);
+        var fixture = Fixture(pipeline, os, before);
+        var target = fixture.Target("node");
+        if (changed)
+        {
+            var mutation = Apply(pipeline, before);
+            AssertArgument("up", mutation);
+            Assert.Contains("configuration drift", Node(pipeline).Evaluate(before, new NoValues()).Summary);
+            target.WithCommandResponse(mutation, Success);
+        }
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep("node", Name,
+            changed ? PlanDisposition.Change : PlanDisposition.NoChange);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("node", Name,
+            changed ? StepOutcome.Changed : StepOutcome.Unchanged);
+    }
+
     [Fact]
     public async Task ApplyUsesFreshProbeAndSkipsMutationIfStackHasConverged()
     {
@@ -292,9 +354,18 @@ public sealed class DockerComposeTests
         AssertArgument("--quiet", probe);
         AssertArgument("inspect", probe);
         Assert.False(HasArgument("--force-recreate", probe));
-        Assert.Contains(os == TargetOs.Linux
-            ? """printf '%s\n' "$config" | docker compose '-f' '-' '--project-name' 'demo' '--profile' '*' 'config' '--hash' '*'"""
-            : "'compose', '-f', '-', '--project-name', 'demo', '--profile', '*', 'config', '--hash', '*') -standardInput $config", probe);
+        var stdinFile = os == TargetOs.Linux ? "'-f' '-'" : "'-f', '-'";
+        Assert.Contains(probe.Split('\n'), line =>
+            line.Contains(stdinFile, StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--project-name"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "demo"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--env-file"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, env), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--profile"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "*"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "config"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--no-consistency"), StringComparison.Ordinal) &&
+            line.Contains(Quote(os, "--hash"), StringComparison.Ordinal));
         AssertArgument("up", mutation);
         AssertArgument("--pull", mutation);
         AssertArgument("always", mutation);
@@ -336,6 +407,23 @@ public sealed class DockerComposeTests
         AssertArgument("down", mutation);
         AssertArgument("--remove-orphans", mutation);
         Assert.Equal(removeVolumes, HasArgument("--volumes", mutation));
+    }
+
+    [Theory]
+    [InlineData(TargetOs.Linux, ComposeStackState.Running)]
+    [InlineData(TargetOs.Linux, ComposeStackState.Absent)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Running)]
+    [InlineData(TargetOs.Windows, ComposeStackState.Absent)]
+    public void MutationExplicitlyDisablesOrphanRemovalWhenNotRequested(TargetOs os, ComposeStackState state)
+    {
+        var pipeline = PipelineBuilder.Build("Compose", graph =>
+            graph.EnsureComposeStack(ComposeFile, state, removeOrphans: false, name: Name));
+        var before = state == ComposeStackState.Running ? Snapshot(os) : Snapshot(os, containers: [Container()]);
+        var mutation = Apply(pipeline, before);
+
+        AssertArgument(state == ComposeStackState.Running ? "up" : "down", mutation);
+        Assert.Contains(Quote(os, "--remove-orphans=false"), mutation);
+        Assert.DoesNotContain(Quote(os, "--remove-orphans"), mutation);
     }
 
     [Theory]
@@ -713,7 +801,8 @@ public sealed class DockerComposeTests
 
     private static CommandResult Snapshot(TargetOs os = TargetOs.Linux, int replicas = 1,
         string[]? declared = null, string[]? networks = null, string[]? volumes = null,
-        Dictionary<string, object>? services = null, params string[] containers)
+        Dictionary<string, object>? services = null, Dictionary<string, string>? expectedHashes = null,
+        params string[] containers)
     {
         services ??= new Dictionary<string, object>
         {
@@ -741,7 +830,8 @@ public sealed class DockerComposeTests
             JsonSerializer.Serialize(configuration),
             "gantry-compose-hashes"
         };
-        lines.AddRange(services.Keys.Select(service => $"{service} {Hash}"));
+        lines.AddRange(services.Keys.Select(service =>
+            $"{service} {expectedHashes?.GetValueOrDefault(service, Hash) ?? Hash}"));
         lines.Add("gantry-compose-declared");
         lines.AddRange(declared ?? services.Keys.ToArray());
         lines.Add("gantry-compose-containers");

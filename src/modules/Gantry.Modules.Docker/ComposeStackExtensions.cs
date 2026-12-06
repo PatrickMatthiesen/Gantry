@@ -124,7 +124,7 @@ public static class ComposeStackExtensions
     private const string VolumeMarker = "gantry-compose-volumes";
 
     private const string InspectFormat = """
-        {"Id":{{json .Id}},"Service":{{json (index .Config.Labels "com.docker.compose.service")}},"ConfigHash":{{with index .Config.Labels "com.docker.compose.config-hash"}}{{json .}}{{else}}""{{end}},"OneOff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"State":{{json .State.Status}},"ExitCode":{{json .State.ExitCode}},"Health":{{with index .State "Health"}}{{json .Status}}{{else}}""{{end}},"Networks":[{{$sep := ""}}{{range $name, $network := .NetworkSettings.Networks}}{{$sep}}{{json $name}}{{$sep = ","}}{{end}}],"Volumes":[{{$sep := ""}}{{range .Mounts}}{{if eq .Type "volume"}}{{$sep}}{{json .Name}}{{$sep = ","}}{{end}}{{end}}]}
+        {"Id":{{json .Id}},"Service":{{json (index .Config.Labels "com.docker.compose.service")}},"ConfigHash":{{with index .Config.Labels "com.docker.compose.config-hash"}}{{json .}}{{else}}""{{end}},"OneOff":{{json (index .Config.Labels "com.docker.compose.oneoff")}},"Name":{{json .Name}},"State":{{json .State.Status}},"ExitCode":{{json .State.ExitCode}},"Health":{{with index .State "Health"}}{{json .Status}}{{else}}""{{end}},"Networks":[{{$sep := ""}}{{range $name, $network := .NetworkSettings.Networks}}{{$sep}}{{json $name}}{{$sep = ","}}{{end}}],"Volumes":[{{$sep := ""}}{{range .Mounts}}{{if eq .Type "volume"}}{{$sep}}{{json .Name}}{{$sep = ","}}{{end}}{{end}}]}
         """;
 
     private static string ResourceFormat(string kind) =>
@@ -148,8 +148,10 @@ public static class ComposeStackExtensions
         // Hash the resolved model, including env_file values. Hashing the original files does not
         // resolve service env_file entries on some Compose versions. Compose escapes literal
         // dollars in its canonical output, so reload with normal interpolation to decode them.
-        var hashes = ComposeCommand(options with { Files = ["-"], EnvFile = null, Profiles = ["*"] }, os,
-            ["config", "--hash", "*"]);
+        // The canonical model is already validated and normalized. Do not add implicit
+        // dependencies on resolved volumes_from container IDs when loading it again.
+        var hashes = ComposeCommand(options with { Files = ["-"], Profiles = ["*"] }, os,
+            ["config", "--no-consistency", "--no-normalize", "--hash", "*"]);
         var declared = ComposeCommand(options with { Profiles = ["*"] }, os, ["config", "--services"]);
         var ps = ComposeCommand(options, os, ["ps", "--all", "--quiet"]);
         if (os == TargetOs.Linux)
@@ -157,23 +159,27 @@ public static class ComposeStackExtensions
             var inspect = $"docker inspect --type container --format {PosixLiteral(InspectFormat)}";
             return $$"""
                 config=$({{config}}) || exit "$?"
-                hashes=$(printf '%s\n' "$config" | {{hashes}}) || exit "$?"
                 declared=$({{declared}}) || exit "$?"
                 ids=$({{ps}}) || exit "$?"
+                containers=$(
+                    if [ -n "$ids" ]; then
+                        while IFS= read -r id; do
+                            case "$id" in ''|*[!0123456789abcdef]*) exit 1 ;; esac
+                            if [ "${#id}" -lt 12 ] || [ "${#id}" -gt 64 ]; then exit 1; fi
+                            {{inspect}} "$id" || exit "$?"
+                        done <<GANTRY_COMPOSE_IDS
+                $ids
+                GANTRY_COMPOSE_IDS
+                    fi
+                ) || exit "$?"
+                hash_config=$(printf '%s\n' "$containers" '{{ConfigMarker}}' "$config" | LC_ALL=C awk {{PosixLiteral(LinuxHashModel)}}) || exit "$?"
+                hashes=$(printf '%s\n' "$hash_config" | {{hashes}}) || exit "$?"
                 printf '%s\n' '{{LinuxMarker}}' '{{ConfigMarker}}' "$config" '{{HashMarker}}'
                 if [ -n "$hashes" ]; then printf '%s\n' "$hashes"; fi
                 printf '%s\n' '{{DeclaredMarker}}'
                 if [ -n "$declared" ]; then printf '%s\n' "$declared"; fi
                 printf '%s\n' '{{ContainerMarker}}'
-                if [ -n "$ids" ]; then
-                    while IFS= read -r id; do
-                        case "$id" in ''|*[!0123456789abcdef]*) exit 1 ;; esac
-                        if [ "${#id}" -lt 12 ] || [ "${#id}" -gt 64 ]; then exit 1; fi
-                        {{inspect}} "$id" || exit "$?"
-                    done <<GANTRY_COMPOSE_IDS
-                $ids
-                GANTRY_COMPOSE_IDS
-                fi
+                if [ -n "$containers" ]; then printf '%s\n' "$containers"; fi
                 printf '%s\n' '{{NetworkMarker}}'
                 {{(options.State == ComposeStackState.Absent ? ResourceListCommand(os, "network") : "")}}
                 printf '%s\n' '{{VolumeMarker}}'
@@ -183,9 +189,18 @@ public static class ComposeStackExtensions
 
         return $$"""
             $config = {{config}}
-            $hashes = ({{hashes}} -standardInput $config).Trim()
             $declared = ({{declared}}).Trim()
             $ids = ({{ps}}).Trim()
+            $containers = @(
+                if ($ids.Length -gt 0) {
+                    foreach ($id in ($ids -split '\r?\n')) {
+                        if ($id -cnotmatch '\A[0-9a-f]{12,64}\z') { throw 'Invalid Compose container ID.' }
+                        (Invoke-Docker @('inspect', '--type', 'container', '--format', {{PowerShellLiteral(InspectFormat)}}, $id)).TrimEnd([char]13, [char]10)
+                    }
+                }
+            )
+            {{WindowsHashModel}}
+            $hashes = ({{hashes}} -standardInput $hashConfig).Trim()
             '{{WindowsMarker}}'
             '{{ConfigMarker}}'
             $config.TrimEnd([char]13, [char]10)
@@ -194,18 +209,155 @@ public static class ComposeStackExtensions
             '{{DeclaredMarker}}'
             if ($declared.Length -gt 0) { $declared }
             '{{ContainerMarker}}'
-            if ($ids.Length -gt 0) {
-                foreach ($id in ($ids -split '\r?\n')) {
-                    if ($id -cnotmatch '\A[0-9a-f]{12,64}\z') { throw 'Invalid Compose container ID.' }
-                    (Invoke-Docker @('inspect', '--type', 'container', '--format', {{PowerShellLiteral(InspectFormat)}}, $id)).TrimEnd([char]13, [char]10)
-                }
-            }
+            $containers
             '{{NetworkMarker}}'
             {{(options.State == ComposeStackState.Absent ? ResourceListCommand(os, "network") : "")}}
             '{{VolumeMarker}}'
             {{(options.RemoveVolumes ? ResourceListCommand(os, "volume") : "")}}
             """;
     }
+
+    // Work on canonical JSON rather than the original Compose files. Only service-level keys
+    // are rewritten; quoted strings elsewhere (including environment values and extensions)
+    // remain byte-for-byte unchanged. Compose resolves these references before labeling containers.
+    // Its canonical JSON uses two-space indentation and a separate line for every service and
+    // dependency object. A missing referenced container is left unresolved for Compose up.
+    private const string LinuxHashModel = """
+        !model {
+            if ($0 == "gantry-compose-config") { model = 1; next }
+            if ($0 == "") next
+            split($0, a, "\"")
+            if (a[2] != "Id" || a[4] !~ /^[0-9a-f]+$/ || length(a[4]) != 64 ||
+                a[6] != "Service" || a[8] !~ /^[A-Za-z0-9_.-]+$/ ||
+                a[14] != "OneOff" || tolower(a[16]) !~ /^(true|false)$/ ||
+                a[18] != "Name" || a[20] !~ /^\/[A-Za-z0-9][A-Za-z0-9_.-]*$/) exit 1
+            key = ":" a[8]
+            if (tolower(a[16]) == "false" && (!(key in names) || a[20] < names[key])) {
+                names[key] = a[20]
+                ids[key] = a[4]
+            }
+            next
+        }
+        {
+            lines[++n] = $0
+            if ($0 == "  \"services\": {") { services = 1; next }
+            if ($0 ~ /^  }[,]?$/) services = 0
+            if (services && $0 ~ /^    "[A-Za-z0-9_.-]+": \{$/) {
+                split($0, a, "\"")
+                selected[":" a[2]] = 1
+            }
+        }
+        END {
+            if (!model) exit 1
+            services = 0
+            section = ""
+            for (i = 1; i <= n; i++) {
+                row = lines[i]
+                if (row == "  \"services\": {") services = 1
+                if (row ~ /^  }[,]?$/) services = 0
+                if (services) {
+                    if (row == "      \"depends_on\": {") section = "depends"
+                    else if (row == "      \"volumes_from\": [") section = "volumes"
+                    else if (row ~ /^      [}\]][,]?$/) {
+                        if (section == "depends") sub(/,$/, "", output[k])
+                        section = ""
+                    } else if (section == "depends" && row ~ /^        "[A-Za-z0-9_.-]+": \{$/) {
+                        split(row, a, "\"")
+                        if (!((":" a[2]) in selected)) {
+                            do { i++ } while (i <= n && lines[i] !~ /^        }[,]?$/)
+                            if (i > n) exit 1
+                            continue
+                        }
+                    } else if (section == "volumes" && row ~ /^        "[A-Za-z0-9_.:\/-]+"[,]?$/) {
+                        split(row, a, "\"")
+                        split(a[2], ref, ":")
+                        key = ":" ref[1]
+                        if (ref[1] == "container" && ref[2] != "")
+                            sub(/"[^"]+"/, "\"" ref[2] "\"", row)
+                        else if ((key in selected) && (key in ids))
+                            sub(/"[^"]+"/, "\"" ids[key] "\"", row)
+                    } else if (row ~ /^      "(network_mode|ipc|pid)": "service:[A-Za-z0-9_.-]+"[,]?$/) {
+                        split(row, a, "\"")
+                        key = ":" substr(a[4], 9)
+                        if ((key in selected) && (key in ids))
+                            sub(/"service:[^"]+"/, "\"container:" ids[key] "\"", row)
+                    }
+                }
+                output[++k] = row
+            }
+            for (i = 1; i <= k; i++) print output[i]
+        }
+        """;
+
+    // Keep the same line-level transformation on Windows to avoid reserializing arbitrary
+    // Compose data (PowerShell JSON conversion can change case-sensitive keys and numbers).
+    private const string WindowsHashModel = """
+        $byService = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        foreach ($row in $containers) {
+            $item = ConvertFrom-Json -InputObject $row
+            if ($item.Id -cnotmatch '\A[0-9a-f]{64}\z' -or
+                $item.Service -cnotmatch '\A[A-Za-z0-9_.-]+\z' -or
+                $item.Name -cnotmatch '\A/[A-Za-z0-9][A-Za-z0-9_.-]*\z' -or
+                $item.OneOff -notmatch '\A(true|false)\z') { throw 'Invalid Compose container reference.' }
+            if ($item.OneOff -ieq 'false' -and (!$byService.ContainsKey($item.Service) -or
+                [StringComparer]::Ordinal.Compare($item.Name, $byService[$item.Service].Name) -lt 0)) {
+                $byService[$item.Service] = $item
+            }
+        }
+        $lines = $config.TrimEnd([char]13, [char]10) -split '\r?\n'
+        $selected = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $services = $false
+        foreach ($row in $lines) {
+            if ($row -ceq '  "services": {') { $services = $true }
+            if ($row -cmatch '^  }[,]?$') { $services = $false }
+            if ($services -and $row -cmatch '^    "([A-Za-z0-9_.-]+)": \{$') {
+                $null = $selected.Add($Matches[1])
+            }
+        }
+        $output = [Collections.Generic.List[string]]::new()
+        $services = $false
+        $section = ''
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            $row = $lines[$i]
+            if ($row -ceq '  "services": {') { $services = $true }
+            if ($row -cmatch '^  }[,]?$') { $services = $false }
+            if ($services) {
+                if ($row -ceq '      "depends_on": {') { $section = 'depends' }
+                elseif ($row -ceq '      "volumes_from": [') { $section = 'volumes' }
+                elseif ($row -cmatch '^      [}\]][,]?$') {
+                    if ($section -eq 'depends') {
+                        $output[$output.Count - 1] = $output[$output.Count - 1] -replace ',$', ''
+                    }
+                    $section = ''
+                }
+                elseif ($section -eq 'depends' -and $row -cmatch '^        "([A-Za-z0-9_.-]+)": \{$') {
+                    if (!$selected.Contains($Matches[1])) {
+                        do { $i++ } while ($i -lt $lines.Length -and $lines[$i] -cnotmatch '^        }[,]?$')
+                        if ($i -ge $lines.Length) { throw 'Invalid canonical Compose model.' }
+                        continue
+                    }
+                }
+                elseif ($section -eq 'volumes' -and $row -cmatch '^        "([A-Za-z0-9_.:/-]+)"[,]?$') {
+                    $reference = $Matches[1].Split(':')
+                    $key = $reference[0]
+                    if ($key -ceq 'container' -and $reference.Length -gt 1 -and $reference[1].Length -gt 0) {
+                        $row = $row -creplace '"[^"]+"', ('"' + $reference[1] + '"')
+                    }
+                    elseif ($selected.Contains($key) -and $byService.ContainsKey($key)) {
+                        $row = $row -creplace '"[^"]+"', ('"' + $byService[$key].Id + '"')
+                    }
+                }
+                elseif ($row -cmatch '^      "(network_mode|ipc|pid)": "service:([A-Za-z0-9_.-]+)"[,]?$') {
+                    $key = $Matches[2]
+                    if ($selected.Contains($key) -and $byService.ContainsKey($key)) {
+                        $row = $row -creplace '"service:[^"]+"', ('"container:' + $byService[$key].Id + '"')
+                    }
+                }
+            }
+            $output.Add($row)
+        }
+        $hashConfig = $output -join "`n"
+        """;
 
     private static ReconcilePlan<ApplyState> Decide(StackOptions options, CommandResult result, bool triggerChanged)
     {
@@ -272,8 +424,7 @@ public static class ComposeStackExtensions
                 arguments.AddRange(["up", "-d", "--pull", options.Pull.ToString().ToLowerInvariant()]);
                 if (decision.ForceRecreate)
                     arguments.Add("--force-recreate");
-                if (options.RemoveOrphans)
-                    arguments.Add("--remove-orphans");
+                arguments.Add(options.RemoveOrphans ? "--remove-orphans" : "--remove-orphans=false");
                 if (options.Wait)
                     arguments.Add("--wait");
                 if (options.WaitTimeout is { } timeout)
@@ -284,8 +435,7 @@ public static class ComposeStackExtensions
                 break;
             case ComposeStackState.Absent:
                 arguments.Add("down");
-                if (options.RemoveOrphans)
-                    arguments.Add("--remove-orphans");
+                arguments.Add(options.RemoveOrphans ? "--remove-orphans" : "--remove-orphans=false");
                 if (options.RemoveVolumes)
                     arguments.Add("--volumes");
                 break;

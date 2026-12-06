@@ -210,6 +210,8 @@ s.EnsureComposeStack("/opt/app/compose.yaml", projectName: "app",
 
 Plan reads the current Compose configuration and container state without starting, stopping, pulling, or removing anything. Gantry defers the probe when earlier pending writes could affect its result or when it depends on an apply result. Apply probes again after those writes. The returned `ValueRef<ChangeResult>` reports whether apply made a change. Pass file change references in `recreateOnChange` to recreate containers when their external configuration changes.
 
+Set `removeOrphans: true` to remove containers for services no longer declared in the Compose project. By default the module disables orphan removal, even when `COMPOSE_REMOVE_ORPHANS` is set on the target. Compose requires at least one selected service for orphan removal during `up`.
+
 ### CyberArk Central Credential Provider (CCP)
 
 Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:
