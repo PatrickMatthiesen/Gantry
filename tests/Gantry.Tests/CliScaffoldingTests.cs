@@ -78,6 +78,25 @@ public sealed class CliScaffoldingTests
                   ip: 192.0.2.20
                   fqdn: shared-01.example.com
             """ + Environment.NewLine);
+        File.AppendAllText(solution.PathFor("environments/prod.yaml"), """
+            targets:
+              - id: billing-02
+                address: 192.0.2.30
+                os: linux
+                groups: [shared]
+                variables:
+                  ip: 192.0.2.30
+                  fqdn: shared-02.example.com
+            """ + Environment.NewLine);
+        File.AppendAllText(solution.PathFor("projects/example/envs/dev.yaml"), """
+              - id: BILLING-03
+                address: 192.0.2.40
+                os: linux
+                groups: [example]
+                variables:
+                  ip: 192.0.2.40
+                  fqdn: existing-03.example.com
+            """ + Environment.NewLine);
 
         using var billing = await RunJsonAsync(nested, "new", "project", "billing");
         Assert.True(File.Exists(solution.PathFor("projects/billing/pipeline.cs")));
@@ -85,12 +104,20 @@ public sealed class CliScaffoldingTests
         Assert.True(File.Exists(solution.PathFor("projects/billing/envs/dev.yaml")));
         Assert.True(File.Exists(solution.PathFor("projects/billing/envs/prod.yaml")));
         Assert.Contains("projects: [example, billing]", File.ReadAllText(solution.Manifest));
+        var prod = new SolutionLoader().Load(solution.Manifest).Environments.Single(env => env.Name == "prod");
+        var targets = prod.ProjectConfigs["billing"].Targets;
+        var shared = Assert.Single(targets, target => target.Id == "billing-02");
+        Assert.Equal("192.0.2.30", shared.Address);
+        Assert.Equal(["shared"], shared.Groups);
+        Assert.Equal("billing-04", Assert.Single(targets, target => target.Groups.Contains("billing")).Id);
+        var prodOverlay = File.ReadAllText(solution.PathFor("projects/billing/envs/prod.yaml"));
 
         var repeated = await RunFromAsync(nested, ["new", "project", "billing", "--json"]);
         Assert.Equal(1, repeated.ExitCode);
         Assert.Contains("--force", repeated.Output);
 
         using var reapply = await RunJsonAsync(nested, "new", "project", "billing", "--force");
+        Assert.Equal(prodOverlay, File.ReadAllText(solution.PathFor("projects/billing/envs/prod.yaml")));
         var registration = """.AddPipeline("billing", BillingProject.Build, project: "billing")""";
         var host = File.ReadAllText(solution.Host);
         Assert.Single(host.Split('\n'), line => line.Contains(registration, StringComparison.Ordinal));
@@ -104,6 +131,9 @@ public sealed class CliScaffoldingTests
         Assert.False(Directory.Exists(solution.PathFor("obj")));
         solution.UseLocalHost();
         await VerifyPipelineAsync(nested, "billing", "billing-01");
+        using var existing = await RunJsonAsync(nested, "show", "example", "--target", "billing-03");
+        Assert.Equal("BILLING-03", Assert.Single(existing.RootElement.GetProperty("targets").EnumerateArray())
+            .GetProperty("id").GetString());
 
         using var checkAll = await RunJsonAsync(solution.Root, "check", "--all");
         Assert.True(checkAll.RootElement.GetProperty("succeeded").GetBoolean());

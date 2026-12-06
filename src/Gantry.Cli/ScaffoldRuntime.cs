@@ -68,20 +68,25 @@ internal sealed partial class ScaffoldRuntime
             var projectDirectory = Path.Combine(directory, "projects", name);
             var ownProjectCollision = false;
             var collisionMessage = $"Group '{name}' is already used by existing targets. Choose another project name.";
+            // Target filters match IDs and addresses across all environments, ignoring case.
+            var usedTargetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var environment in solution.Environments)
             {
+                ReserveTargets(environment);
                 if (environment.Targets.Any(target => target.Groups.Contains(name, StringComparer.Ordinal)))
                     throw new InvalidOperationException(collisionMessage);
 
                 foreach (var (project, config) in environment.ProjectConfigs)
                 {
-                    if (!config.Targets.Any(target => target.Groups.Contains(name, StringComparer.Ordinal)))
-                        continue;
-
                     // The loader also supports legacy environment-local projects. Only exempt
                     // a configuration loaded from the project files this command replaces.
-                    if (project != name || !(File.Exists(Path.Combine(projectDirectory, "config.yaml")) ||
-                        File.Exists(Path.Combine(projectDirectory, "envs", InventoryName(environment) + ".yaml"))))
+                    var ownProject = project == name && (File.Exists(Path.Combine(projectDirectory, "config.yaml")) ||
+                        File.Exists(Path.Combine(projectDirectory, "envs", InventoryName(environment) + ".yaml")));
+                    if (!settings.Force || !ownProject)
+                        ReserveTargets(config);
+                    if (!config.Targets.Any(target => target.Groups.Contains(name, StringComparer.Ordinal)))
+                        continue;
+                    if (!ownProject)
                         throw new InvalidOperationException(collisionMessage);
                     ownProjectCollision = true;
                 }
@@ -95,8 +100,16 @@ internal sealed partial class ScaffoldRuntime
                 .Select(InventoryName)
                 .DefaultIfEmpty("dev")
                 .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-            var overlays = inventories.Select((inventory, index) =>
-                (inventory, (index + 1).ToString("D2", CultureInfo.InvariantCulture)));
+            // Avoid merging shared targets or making existing target filters ambiguous.
+            var nextSuffix = 1;
+            var overlays = inventories.Select(inventory =>
+            {
+                string suffix;
+                do
+                    suffix = (nextSuffix++).ToString("D2", CultureInfo.InvariantCulture);
+                while (usedTargetNames.Contains($"{name}-{suffix}"));
+                return (inventory, suffix);
+            }).ToArray();
             var files = ProjectFiles(directory, name, type, overlays, settings.Force);
             var manifest = File.ReadAllText(manifestPath);
             var updatedManifest = ScaffoldEdits.AddProject(manifest, name);
@@ -125,6 +138,15 @@ internal sealed partial class ScaffoldRuntime
 
             WriteFiles(directory, files);
             return new ScaffoldResult($"Created project '{name}'.", directory, RelativeFiles(directory, files), steps);
+
+            void ReserveTargets(EnvironmentConfig config)
+            {
+                foreach (var target in config.Targets)
+                {
+                    usedTargetNames.Add(target.Id);
+                    usedTargetNames.Add(target.Address);
+                }
+            }
         });
     }
 
