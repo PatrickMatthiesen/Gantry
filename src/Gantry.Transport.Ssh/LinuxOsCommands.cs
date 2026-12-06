@@ -35,6 +35,7 @@ public static class LinuxOsCommands
             ServiceAction.Start => "start",
             ServiceAction.Stop => "stop",
             ServiceAction.Restart => "restart",
+            ServiceAction.Reload => "reload",
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
         return new ShellCommand($"systemctl {verb} -- {QuoteName(service.Name)}");

@@ -188,6 +188,24 @@ public sealed class TransportSshTests
     }
 
     [Fact]
+    public void LinuxReloadQuotesUnitAndRejectsPatterns()
+    {
+        Assert.Equal("systemctl reload -- 'app.service'",
+            LinuxOsCommands.ChangeService(new("app.service"), ServiceAction.Reload).Script);
+        Assert.Equal("systemctl reload -- 'app'\"'\"'unit'",
+            LinuxOsCommands.ChangeService(new("app'unit"), ServiceAction.Reload).Script);
+        Assert.Throws<ArgumentException>(() => LinuxOsCommands.ChangeService(new("app*"), ServiceAction.Reload));
+    }
+
+    [Fact]
+    public void WindowsReloadIsNotSupported()
+    {
+        var exception = Assert.Throws<NotSupportedException>(() =>
+            WindowsOsCommands.ChangeService(new("App", null, WindowsServiceStartupType.Automatic), ServiceAction.Reload));
+        Assert.Contains("Windows services do not support reload", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void WindowsAclHelpersQuotePathsAndCombineGrants()
     {
         const string path = "C:\\a'[x]";

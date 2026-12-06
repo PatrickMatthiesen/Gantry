@@ -233,18 +233,34 @@ public abstract partial class StepBuilder
         AddOutput<ChangeResult>(name, Describe("Write secret file", path, value => value),
             output => new WriteSecretFileNode(output.Name, path, secret, access, output));
 
+    /// <summary>Ensures a service is running or stopped, with optional restart triggers.</summary>
+    public ValueRef<ChangeResult> ServiceEnsure(
+        PlatformProfile<ServiceSpec> service,
+        ServiceState desiredState,
+        IEnumerable<ValueRef<ChangeResult>>? restartOnChange,
+        string? name) =>
+        ServiceEnsure(service, desiredState, restartOnChange, name, reloadOnChange: null);
+
+    /// <summary>Ensures a service is running or stopped.</summary>
+    /// <remarks>
+    /// For a service that is already running when the desired state is Running, required restarts
+    /// and changed restart triggers take precedence over changed reload triggers.
+    /// Starting or stopping the service takes precedence over both. Windows services do not support reload.
+    /// </remarks>
     public ValueRef<ChangeResult> ServiceEnsure(
         PlatformProfile<ServiceSpec> service,
         ServiceState desiredState = ServiceState.Running,
         IEnumerable<ValueRef<ChangeResult>>? restartOnChange = null,
-        string? name = null)
+        string? name = null,
+        IEnumerable<ValueRef<ChangeResult>>? reloadOnChange = null)
     {
         if (desiredState is not (ServiceState.Running or ServiceState.Stopped))
             throw new ArgumentOutOfRangeException(nameof(desiredState), "Expected Running or Stopped.");
 
         return AddOutput<ChangeResult>(name, Describe($"Ensure {desiredState} service", service, spec => spec.Name),
             output => new ServiceEnsureNode(output.Name, service, desiredState,
-                restartOnChange?.ToImmutableArray() ?? [], output));
+                restartOnChange?.ToImmutableArray() ?? [], output)
+            { ReloadOnChange = reloadOnChange?.ToImmutableArray() ?? [] });
     }
 
     public ValueRef<ChangeResult> ServiceAction(

@@ -25,7 +25,8 @@ internal sealed partial class PipelineRun
             {
                 RecordPlannedChange(node, host, result.Disposition);
                 MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange,
-                    knownDirectory: node is EnsureDirectoryNode && result.Disposition == PlanDisposition.Change);
+                    knownDirectory: node is EnsureDirectoryNode && result.Disposition == PlanDisposition.Change,
+                    stopsService: result.StopsService);
                 RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff, reconcileKind);
             }
             else
@@ -117,6 +118,8 @@ internal sealed partial class PipelineRun
             case ServiceEnsureNode ensure:
                 return await EnsureService(host, ensure).ConfigureAwait(false);
             case ServiceActionNode action:
+                if (action.Action == ServiceAction.Reload)
+                    ValidateServiceReload(host);
                 return await ChangeService(host, action.Service.Select(host.Os), action.Action, action.Output)
                     .ConfigureAwait(false);
             case RebootNode reboot:
@@ -344,13 +347,13 @@ internal sealed partial class PipelineRun
             host.PlannedChanges[output] = disposition;
     }
 
-    private static PlanDisposition RebootDisposition(HostContext host, RebootNode node)
-    {
-        if (node.IfChanged is null)
-            return PlanDisposition.Change;
+    private static PlanDisposition RebootDisposition(HostContext host, RebootNode node) =>
+        node.IfChanged is null ? PlanDisposition.Change : ChangeTriggerDisposition(host, node.IfChanged);
 
+    private static PlanDisposition ChangeTriggerDisposition(HostContext host, IEnumerable<ValueRef<ChangeResult>> triggers)
+    {
         var pending = false;
-        foreach (var trigger in node.IfChanged)
+        foreach (var trigger in triggers)
         {
             if (host.CanRead(trigger))
             {
@@ -673,11 +676,31 @@ internal sealed partial class PipelineRun
 
     private async Task<OperationResult> EnsureService(HostContext host, ServiceEnsureNode node)
     {
-        RequireValues(host, node.RestartOnChange);
+        var hasReloadTriggers = node.ReloadOnChange.Count > 0;
+        if (hasReloadTriggers)
+            ValidateServiceReload(host);
+
+        var usePlannedTriggers = Planning && hasReloadTriggers;
+        var plannedRestart = PlanDisposition.NoChange;
+        var plannedReload = PlanDisposition.NoChange;
+        if (usePlannedTriggers)
+        {
+            plannedRestart = ChangeTriggerDisposition(host, node.RestartOnChange);
+            plannedReload = ChangeTriggerDisposition(host, node.ReloadOnChange);
+            // A pending restart could take precedence over a known reload. Do not probe a
+            // service that may depend on unresolved prior work.
+            if (plannedRestart == PlanDisposition.Deferred || plannedReload == PlanDisposition.Deferred)
+                throw new DeferredValueException();
+        }
+        else
+        {
+            RequireValues(host, node.RestartOnChange);
+            RequireValues(host, node.ReloadOnChange);
+        }
         var service = node.Service.Select(host.Os);
-        var state = await ReadService(host, service).ConfigureAwait(false);
         if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
+        var state = await ReadService(host, service).ConfigureAwait(false);
         ValidateServiceState(state);
         var settingsChanged = false;
         var settingsRequireRestart = false;
@@ -694,12 +717,6 @@ internal sealed partial class PipelineRun
 
         // Build the write before any stop so invalid declarations fail before changing service state.
         ShellCommand? settingsWrite = settingsChanged ? TargetCommands.SetServiceSettings(service) : null;
-        if (settingsWrite is not null && Planning)
-        {
-            host.Defer(node.Output);
-            return new OperationResult(PlanDisposition.Change, "Service settings need updating.");
-        }
-
         if (!Planning && settingsRequireRestart && state == ServiceState.Running && node.DesiredState == ServiceState.Running)
         {
             await ExecuteServiceAction(host, service, ServiceAction.Stop, state, keepRecoveryPending: true)
@@ -711,9 +728,21 @@ internal sealed partial class PipelineRun
         {
             ServiceState.Stopped when state != ServiceState.Stopped => ServiceAction.Stop,
             ServiceState.Running when state != ServiceState.Running => ServiceAction.Start,
-            ServiceState.Running when settingsRequireRestart || node.RestartOnChange.Any(value => host.Read(value).Changed) => ServiceAction.Restart,
+            ServiceState.Running when settingsRequireRestart || (usePlannedTriggers
+                ? plannedRestart == PlanDisposition.Change : node.RestartOnChange.Any(value => host.Read(value).Changed)) => ServiceAction.Restart,
+            ServiceState.Running when (usePlannedTriggers
+                ? plannedReload == PlanDisposition.Change : node.ReloadOnChange.Any(value => host.Read(value).Changed)) => ServiceAction.Reload,
             _ => (ServiceAction?)null
         };
+        bool? plannedStopsService = usePlannedTriggers
+            ? action is ServiceAction.Stop or ServiceAction.Restart : null;
+        if (settingsWrite is not null && Planning)
+        {
+            host.Defer(node.Output);
+            return new OperationResult(PlanDisposition.Change,
+                action == ServiceAction.Reload ? "Will reload." : "Service settings need updating.",
+                StopsService: plannedStopsService);
+        }
         if (settingsWrite is not null && action != ServiceAction.Stop)
             await ReconcileServiceSettings(host, service, settingsWrite).ConfigureAwait(false);
         var result = await PerformServiceAction(host, service, action, state, node.Output,
@@ -728,7 +757,7 @@ internal sealed partial class PipelineRun
             else
                 host.UncertainStops.Remove(service.Name);
         }
-        return settingsChanged ? SetChange(host, node.Output, true) : result;
+        return (settingsChanged ? SetChange(host, node.Output, true) : result) with { StopsService = plannedStopsService };
     }
 
     private async Task ReconcileServiceSettings(HostContext host, ServiceSpec service, ShellCommand settingsWrite)
@@ -748,6 +777,8 @@ internal sealed partial class PipelineRun
             !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
 
+        if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
+            throw new DeferredValueException();
         ServiceState state;
         try
         {
@@ -762,8 +793,6 @@ internal sealed partial class PipelineRun
             host.ForgetStop(service.Name);
             return SetChange(host, output, true);
         }
-        if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
-            throw new DeferredValueException();
         if (action == ServiceAction.RestoreIfStoppedByRun)
         {
             if (Planning)
@@ -771,6 +800,8 @@ internal sealed partial class PipelineRun
             action = ServiceAction.Start;
         }
         ValidateServiceState(state);
+        if (action == ServiceAction.Reload && state != ServiceState.Running)
+            throw new StepException("SERVICE_STATE", "The service must be running to reload.");
         var work = action == ServiceAction.Start && state == ServiceState.Running ||
             action == ServiceAction.Stop && state == ServiceState.Stopped ? (ServiceAction?)null : action;
         if (!Planning && work is null && action == ServiceAction.Start)
@@ -784,7 +815,10 @@ internal sealed partial class PipelineRun
     {
         if (!Planning && action.HasValue)
             await ExecuteServiceAction(host, service, action.Value, prior, keepRecoveryPending).ConfigureAwait(false);
-        return SetChange(host, output, action.HasValue);
+        var result = SetChange(host, output, action.HasValue);
+        return Planning && action == ServiceAction.Reload
+            ? result with { Summary = "Will reload." }
+            : result;
     }
 
     private async Task ExecuteServiceAction(HostContext host, ServiceSpec service, ServiceAction action, ServiceState prior,
@@ -887,6 +921,12 @@ internal sealed partial class PipelineRun
             throw new StepException("SERVICE_STATE", "The service is missing or its state could not be determined.");
     }
 
+    private static void ValidateServiceReload(HostContext host)
+    {
+        if (host.Os != TargetOs.Linux)
+            throw new StepException("SERVICE_RELOAD_UNSUPPORTED", "Service reload is only supported for Linux systemd services.");
+    }
+
     private async Task<CommandResult> RunCommand(HostContext host, ShellCommand command, string code, string message,
         CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false)
     {
@@ -909,7 +949,8 @@ internal sealed partial class PipelineRun
         return change.Changed ? OperationResult.Change : OperationResult.NoChange;
     }
 
-    private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true, bool knownDirectory = false)
+    private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true, bool knownDirectory = false,
+        bool? stopsService = null)
     {
         switch (node)
         {
@@ -937,8 +978,8 @@ internal sealed partial class PipelineRun
                 MarkService(action.Service.Select(host.Os), action.Action is ServiceAction.Stop or ServiceAction.Restart);
                 break;
             case ServiceEnsureNode ensure:
-                MarkService(ensure.Service.Select(host.Os), ensure.DesiredState == ServiceState.Stopped ||
-                    ensure.RestartOnChange.Count > 0);
+                MarkService(ensure.Service.Select(host.Os), stopsService ?? (ensure.DesiredState == ServiceState.Stopped ||
+                    ensure.RestartOnChange.Count > 0));
                 break;
             case RebootNode reboot when potentiallyChanged && RebootDisposition(host, reboot) != PlanDisposition.NoChange:
                 host.Plan.Mutations++;
@@ -1105,7 +1146,8 @@ internal sealed partial class PipelineRun
             isController: isController, reconcileKind: reconcileKind);
     }
 
-    private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null)
+    private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null,
+        bool? StopsService = null)
     {
         public static OperationResult Change => new(PlanDisposition.Change);
         public static OperationResult NoChange => new(PlanDisposition.NoChange);

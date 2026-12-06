@@ -39,6 +39,7 @@ public sealed class InMemoryTargetTransport
 public sealed class InMemoryTarget
 {
     private readonly ConcurrentQueue<InMemoryTargetSession> _sessions = new();
+    private readonly ConcurrentQueue<(string Name, ServiceAction Action)> _serviceActions = new();
     private readonly ConcurrentDictionary<string, Queue<CommandResult>> _commandResponses = new(StringComparer.Ordinal);
     private int _unhandledCommandCount;
 
@@ -69,6 +70,8 @@ public sealed class InMemoryTarget
     public ConcurrentDictionary<string, (string Owner, string Group)> Ownership { get; }
     public ConcurrentDictionary<string, string> AccessRules { get; }
     public ConcurrentDictionary<string, ServiceState> Services { get; }
+    /// <summary>A snapshot of successfully simulated service actions, in completion order.</summary>
+    public IReadOnlyList<(string Name, ServiceAction Action)> ServiceActions => _serviceActions.ToArray();
     public ConcurrentDictionary<string, ServiceSpec> ServiceSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
     public ConcurrentDictionary<Uri, byte[]> Artifacts { get; } = new();
     public IReadOnlyList<InMemoryTargetSession> Sessions => _sessions.ToArray();
@@ -113,6 +116,7 @@ public sealed class InMemoryTarget
     internal object FileLock { get; } = new();
 
     internal void Opened(InMemoryTargetSession session) => _sessions.Enqueue(session);
+    internal void RecordServiceAction(string name, ServiceAction action) => _serviceActions.Enqueue((name, action));
     internal void RejectUnhandledCommand() => Interlocked.Increment(ref _unhandledCommandCount);
 
     internal static string NormalizePath(string path, TargetOs os)
@@ -587,16 +591,28 @@ public sealed class InMemoryTargetSession : ITargetSession
                 if (!Host.Services.TryGetValue(name, out var prior))
                     return Failed("Service missing.");
 
-                var stop = argument == nameof(ServiceAction.Stop);
-                var restart = argument == nameof(ServiceAction.Restart);
-                if (stop || restart)
+                if (!Enum.TryParse<ServiceAction>(argument, out var action) ||
+                    action is not (ServiceAction.Start or ServiceAction.Stop or ServiceAction.Restart or ServiceAction.Reload))
+                    return Failed("Unsupported service action.");
+                if (action == ServiceAction.Reload)
                 {
-                    Host.Services[name] = ServiceState.Stopped;
-                    if (prior == ServiceState.Running && Host.ServiceStopped is { } stopped)
-                        await stopped(Host, name, cancellationToken).ConfigureAwait(false);
+                    if (Target.Os != TargetOs.Linux)
+                        return Failed("Service reload is unsupported on Windows.");
+                    if (prior != ServiceState.Running)
+                        return Failed("Service is not running.");
                 }
-                if (!stop)
-                    Host.Services[name] = ServiceState.Running;
+                else
+                {
+                    if (action is ServiceAction.Stop or ServiceAction.Restart)
+                    {
+                        Host.Services[name] = ServiceState.Stopped;
+                        if (prior == ServiceState.Running && Host.ServiceStopped is { } stopped)
+                            await stopped(Host, name, cancellationToken).ConfigureAwait(false);
+                    }
+                    if (action != ServiceAction.Stop)
+                        Host.Services[name] = ServiceState.Running;
+                }
+                Host.RecordServiceAction(name, action);
                 return Success();
             case "posix-read":
                 path = InMemoryTarget.NormalizePath(path, Target.Os);
