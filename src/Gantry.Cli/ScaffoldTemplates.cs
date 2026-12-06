@@ -66,7 +66,7 @@ internal static class ScaffoldTemplates
             {
                 public static Pipeline Build() =>
                     PipelineBuilder.Build("{{name}}", pipeline =>
-                        pipeline.Scope(new AllTargets(), scope =>
+                        pipeline.Scope(new GroupSelector("{{name}}"), scope =>
                             {{step}}));
             }
             """;
@@ -77,14 +77,15 @@ internal static class ScaffoldTemplates
         inputs: {}
         """;
 
-    internal static string ProjectEnvironment(string name) => $$"""
+    internal static string ProjectEnvironment(string name, string targetSuffix = "01") => $$"""
         # Replace the example address with a reachable target before running plan or apply.
         targets:
-          - id: {{name}}-01
+          - id: {{name}}-{{targetSuffix}}
             address: 192.0.2.10
             os: linux
+            groups: [{{(name is "true" or "false" or "null" ? $"'{name}'" : name)}}]
             variables:
               ip: 192.0.2.10
-              fqdn: {{name}}-01.example.com
+              fqdn: {{name}}-{{targetSuffix}}.example.com
         """;
 }

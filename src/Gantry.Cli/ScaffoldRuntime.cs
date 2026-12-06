@@ -27,6 +27,8 @@ internal sealed partial class ScaffoldRuntime
         return WithWriteLock(directory, cancellationToken, () =>
         {
             var files = ProjectFiles(directory, "example", "Example", "dev", settings.Force, useBaseline: true);
+            files.Add(NewFile(directory, "projects/example/envs/prod.yaml",
+                ScaffoldTemplates.ProjectEnvironment("example", "prod-01"), settings.Force));
             files.InsertRange(0,
             [
                 NewFile(directory, HostFileName, ScaffoldTemplates.Host(version), settings.Force),
