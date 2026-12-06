@@ -1,0 +1,81 @@
+name: Integration (Windows WinRM)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'LICENSE'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.WinRm/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - 'scripts/ci/setup-windows-winrm.ps1'
+      - 'scripts/ci/cleanup-windows-winrm.ps1'
+      - 'scripts/ci/verify-winrm-package.py'
+      - '.github/workflows/integration-windows-winrm.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'LICENSE'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.WinRm/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - 'scripts/ci/setup-windows-winrm.ps1'
+      - 'scripts/ci/cleanup-windows-winrm.ps1'
+      - 'scripts/ci/verify-winrm-package.py'
+      - '.github/workflows/integration-windows-winrm.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  winrm-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: Verify WinRM package contents
+        shell: bash
+        run: |
+          dotnet pack src/Gantry.Transport.WinRm -c Release -o "$RUNNER_TEMP/gantry-winrm-package"
+          python3 scripts/ci/verify-winrm-package.py "$RUNNER_TEMP/gantry-winrm-package"
+
+  windows-winrm-integration:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GANTRY_TEST_WINRM_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: Configure loopback-only authenticated WinRM HTTPS
+        shell: powershell
+        run: .\scripts\ci\setup-windows-winrm.ps1
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm"
+      - name: Remove test listener and restore administrator enabled state
+        if: always()
+        shell: powershell
+        run: .\scripts\ci\cleanup-windows-winrm.ps1
