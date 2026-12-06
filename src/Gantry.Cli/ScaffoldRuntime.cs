@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Gantry.Core.Model;
 using Gantry.Engine;
 using NuGet.Versioning;
 
@@ -26,9 +28,8 @@ internal sealed partial class ScaffoldRuntime
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
-            var files = ProjectFiles(directory, "example", "Example", "dev", settings.Force, useBaseline: true);
-            files.Add(NewFile(directory, "projects/example/envs/prod.yaml",
-                ScaffoldTemplates.ProjectEnvironment("example", "prod-01"), settings.Force));
+            var files = ProjectFiles(directory, "example", "Example", [("dev", "01"), ("prod", "prod-01")],
+                settings.Force, useBaseline: true);
             files.InsertRange(0,
             [
                 NewFile(directory, HostFileName, ScaffoldTemplates.Host(version), settings.Force),
@@ -64,16 +65,52 @@ internal sealed partial class ScaffoldRuntime
         return WithWriteLock(directory, cancellationToken, () =>
         {
             var solution = new SolutionLoader().Load(manifestPath);
-            var environment = solution.DefaultEnvironment ?? solution.Environments.FirstOrDefault()?.Name ?? "dev";
-            // The loader matches overlays to the inventory filename, which can differ from its display name.
-            var source = solution.Environments.FirstOrDefault(item => item.Name == environment)?.SourceFile;
-            var inventory = source is null ? environment : Path.GetFileName(source) == "env.yaml"
-                ? Path.GetFileName(Path.GetDirectoryName(source)!) : Path.GetFileNameWithoutExtension(source);
-            if (inventory.Length == 0 || inventory is "." or ".." ||
-                inventory.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || inventory.Contains('\\'))
-                throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
+            var projectDirectory = Path.Combine(directory, "projects", name);
+            var ownProjectCollision = false;
+            var collisionMessage = $"Group '{name}' is already used by existing targets. Choose another project name.";
+            // Target filters match IDs and addresses across all environments, ignoring case.
+            var usedTargetNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var environment in solution.Environments)
+            {
+                ReserveTargets(environment);
+                if (environment.Targets.Any(target => target.Groups.Contains(name, StringComparer.Ordinal)))
+                    throw new InvalidOperationException(collisionMessage);
 
-            var files = ProjectFiles(directory, name, type, inventory, settings.Force);
+                foreach (var (project, config) in environment.ProjectConfigs)
+                {
+                    // The loader also supports legacy environment-local projects. Only exempt
+                    // a configuration loaded from the project files this command replaces.
+                    var ownProject = project == name && (File.Exists(Path.Combine(projectDirectory, "config.yaml")) ||
+                        File.Exists(Path.Combine(projectDirectory, "envs", InventoryName(environment) + ".yaml")));
+                    if (!settings.Force || !ownProject)
+                        ReserveTargets(config);
+                    if (!config.Targets.Any(target => target.Groups.Contains(name, StringComparer.Ordinal)))
+                        continue;
+                    if (!ownProject)
+                        throw new InvalidOperationException(collisionMessage);
+                    ownProjectCollision = true;
+                }
+            }
+            if (ownProjectCollision && !settings.Force)
+                throw new InvalidOperationException(collisionMessage + " Pass --force to recreate the existing project.");
+
+            // Put the selected default first to retain the existing <project>-01 target ID.
+            var inventories = solution.Environments
+                .OrderByDescending(environment => environment.Name == solution.DefaultEnvironment)
+                .Select(InventoryName)
+                .DefaultIfEmpty("dev")
+                .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+            // Avoid merging shared targets or making existing target filters ambiguous.
+            var nextSuffix = 1;
+            var overlays = inventories.Select(inventory =>
+            {
+                string suffix;
+                do
+                    suffix = (nextSuffix++).ToString("D2", CultureInfo.InvariantCulture);
+                while (usedTargetNames.Contains($"{name}-{suffix}"));
+                return (inventory, suffix);
+            }).ToArray();
+            var files = ProjectFiles(directory, name, type, overlays, settings.Force);
             var manifest = File.ReadAllText(manifestPath);
             var updatedManifest = ScaffoldEdits.AddProject(manifest, name);
             if (updatedManifest != manifest)
@@ -101,6 +138,15 @@ internal sealed partial class ScaffoldRuntime
 
             WriteFiles(directory, files);
             return new ScaffoldResult($"Created project '{name}'.", directory, RelativeFiles(directory, files), steps);
+
+            void ReserveTargets(EnvironmentConfig config)
+            {
+                foreach (var target in config.Targets)
+                {
+                    usedTargetNames.Add(target.Id);
+                    usedTargetNames.Add(target.Address);
+                }
+            }
         });
     }
 
@@ -245,16 +291,30 @@ internal sealed partial class ScaffoldRuntime
     private static readonly StringComparison PathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-    private static List<FileEdit> ProjectFiles(string directory, string name, string type, string inventory, bool force,
-        bool useBaseline = false)
+    // The loader matches overlays to the inventory filename, which can differ from its display name.
+    private static string InventoryName(EnvironmentConfig environment) =>
+        environment.SourceFile is not { } source ? environment.Name : Path.GetFileName(source) == "env.yaml"
+            ? Path.GetFileName(Path.GetDirectoryName(source)!) : Path.GetFileNameWithoutExtension(source);
+
+    private static List<FileEdit> ProjectFiles(string directory, string name, string type,
+        IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, bool useBaseline = false)
     {
         var project = Path.Combine("projects", name);
-        return
+        List<FileEdit> files =
         [
             NewFile(directory, Path.Combine(project, "pipeline.cs"), ScaffoldTemplates.Pipeline(name, type, useBaseline), force),
-            NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force),
-            NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"), ScaffoldTemplates.ProjectEnvironment(name), force)
+            NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force)
         ];
+        foreach (var (inventory, targetSuffix) in overlays)
+        {
+            if (inventory.Length == 0 || inventory is "." or ".." ||
+                inventory.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || inventory.Contains('\\'))
+                throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
+
+            files.Add(NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"),
+                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix), force));
+        }
+        return files;
     }
 
     private static FileEdit NewFile(string directory, string path, string content, bool overwrite) =>
