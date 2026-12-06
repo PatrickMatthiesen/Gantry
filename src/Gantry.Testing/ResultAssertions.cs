@@ -49,6 +49,7 @@ public static class ResultAssertions
         string kind, bool? changed)
     {
         ArgumentNullException.ThrowIfNull(result);
+        ArgumentException.ThrowIfNullOrWhiteSpace(kind);
         AssertStep(result.Steps.Select(step => (step.TargetId, step.Path, (step.ReconcileKind, step.Changed))),
             targetId, stepName, ((string?)kind, changed));
         return result;
@@ -59,6 +60,7 @@ public static class ResultAssertions
         string kind, bool? changed)
     {
         ArgumentNullException.ThrowIfNull(result);
+        ArgumentException.ThrowIfNullOrWhiteSpace(kind);
         AssertStep(result.Steps.Select(step => (step.TargetId, step.Path, (step.ReconcileKind, step.Changed))),
             targetId, stepName, ((string?)kind, changed));
         return result;

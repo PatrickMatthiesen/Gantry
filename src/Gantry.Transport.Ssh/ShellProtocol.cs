@@ -23,7 +23,7 @@ internal static class ShellProtocol
         var environment = command.Environment?.ToArray() ?? [];
         foreach (var (name, value) in environment)
         {
-            if (!IsEnvironmentName(name))
+            if (!ShellCommand.IsValidEnvironmentName(name))
                 throw new ArgumentException("The command contains an invalid environment variable name.", nameof(command));
             if (value is null || value.Contains('\0'))
                 throw new ArgumentException("The command contains an invalid environment variable value.", nameof(command));
@@ -48,10 +48,6 @@ internal static class ShellProtocol
         }
         return literal.Append('\'').ToString();
     }
-
-    private static bool IsEnvironmentName(string name) => name.Length > 0 &&
-        (char.IsAsciiLetter(name[0]) || name[0] == '_') &&
-        name.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
 
     private static string BuildSh(string script, KeyValuePair<string, string>[] environment, string? directory,
         string nonce, bool input, bool preserveShellState)

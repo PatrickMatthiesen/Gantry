@@ -83,6 +83,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
     internal static bool ValidReconcileCommand(ShellCommand? command) =>
         command is not null && !string.IsNullOrWhiteSpace(command.Script) && !command.Script.Contains('\0') &&
+        command.Environment?.All(entry => ShellCommand.IsValidEnvironmentName(entry.Key) &&
+            entry.Value is not null && !entry.Value.Contains('\0')) != false &&
         (command.Timeout is null || command.Timeout > TimeSpan.Zero &&
             command.Timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1));
 

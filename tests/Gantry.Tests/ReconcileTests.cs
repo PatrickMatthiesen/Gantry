@@ -275,6 +275,102 @@ public sealed class ReconcileTests
         Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_DEPENDENCY");
     }
 
+    [Theory]
+    [InlineData("BAD-NAME", "value")]
+    [InlineData("GOOD_NAME", "invalid\0value")]
+    public async Task CheckerAndApplyRejectInvalidCommandEnvironment(string key, string value)
+    {
+        var invalid = new ShellCommand("write-value", new Dictionary<string, string> { [key] = value });
+        var probePipeline = PipelineBuilder.Build("invalid probe", graph =>
+            graph.Reconcile(Kind, Name, invalid, Decide, (_, _) => new ShellCommand("write-value")));
+        var check = new PipelineChecker().Check(new EngineRequest(probePipeline, EnvironmentFor(Target())));
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_PROBE");
+
+        var fixture = new PipelineFixture().WithTarget(Target(), target => target.WithCommandResponse(Probe, Drift));
+        var applyPipeline = PipelineBuilder.Build("invalid apply", graph =>
+            graph.Reconcile(Kind, Name, new ShellCommand(Probe), Decide, (_, _) => invalid));
+        var apply = await fixture.ApplyAsync(applyPipeline);
+
+        Assert.False(apply.Succeeded);
+        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY");
+        fixture.Target("node").AssertCommandInvoked("write-value", 0);
+    }
+
+    [Theory]
+    [InlineData("  first\r\n\t second\0third ", "first second third")]
+    [InlineData(" \t\r\n\0", null)]
+    [InlineData("", null)]
+    public async Task DecisionSummaryIsNormalizedBeforeRecording(string summary, string? expected)
+    {
+        var fixture = new PipelineFixture().WithTarget(Target(), target => target.WithCommandResponse(Probe, Current));
+        var pipeline = PipelineBuilder.Build("summary", graph =>
+            graph.Reconcile(Kind, Name, new ShellCommand(Probe),
+                (_, _) => new ReconcilePlan<string>(false, Desired, summary),
+                (_, _) => throw new InvalidOperationException()));
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded();
+        var apply = (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        Assert.Equal(expected, Assert.Single(plan.Steps).Summary);
+        Assert.Equal(expected, Assert.Single(apply.Steps).Summary);
+    }
+
+    [Fact]
+    public async Task DecisionSummaryRedactsRegisteredSecretBeforeTruncation()
+    {
+        const string secret = "unpatterned-fixture-credential";
+        const string path = "/credential";
+        var reference = new SecretRef("vault", "credential");
+        var fixture = new PipelineFixture().WithSecret(reference, secret)
+            .WithTarget(Target(), target => target.WithFile(path, secret).WithCommandResponse(Probe, Current));
+        var pipeline = PipelineBuilder.Build("summary", graph =>
+        {
+            graph.WriteSecretFile(graph.Platform.Linux(path), reference,
+                graph.Platform.Linux(new PosixFileAccess(null, null,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead)));
+            graph.Reconcile(Kind, Name, new ShellCommand(Probe),
+                (_, _) => new ReconcilePlan<string>(false, Desired, new string('x', 236) + secret + " end"),
+                (_, _) => throw new InvalidOperationException());
+        });
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded();
+        var apply = (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        foreach (var summary in new[] { plan.Steps.Single(step => step.Path[^1] == Name).Summary, Step(apply, Name).Summary })
+        {
+            Assert.NotNull(summary);
+            Assert.Equal(240, summary.Length);
+            Assert.EndsWith("…", summary);
+            Assert.DoesNotContain(secret[..3], summary);
+        }
+    }
+
+    [Fact]
+    public void InspectionRedactsReconcileKindAndNameInBothFormats()
+    {
+        const string token = "ghp_exampletargettoken1234567890";
+        var pipeline = PipelineBuilder.Build("show", graph =>
+            graph.Reconcile($"setting-{token}", $"resource-{token}", new ShellCommand(Probe), Decide,
+                (_, _) => new ShellCommand("write-value")));
+        var inspection = PipelineInspector.Inspect(new EngineRequest(pipeline, EnvironmentFor(Target())));
+        var inspected = Assert.Single(inspection.Tree);
+        Assert.Equal("setting-[redacted]", inspected.ReconcileKind);
+        Assert.Equal("resource-[redacted]", inspected.Name);
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(terminal)
+        });
+        console.Profile.Width = 160;
+        new SpectreRenderer(console).Render(inspection, []);
+        new JsonEventRenderer(output).Render(inspection, [], TimeSpan.Zero);
+        Assert.DoesNotContain(token, terminal.ToString());
+        Assert.DoesNotContain(token, output.ToString());
+        Assert.Contains("setting-[redacted] resource-[redacted]", terminal.ToString());
+    }
+
     [Fact]
     public async Task DeferredConditionalBranchRetainsReconcileMetadata()
     {

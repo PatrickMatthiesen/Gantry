@@ -160,7 +160,7 @@ internal sealed partial class PipelineRun
         var probeResult = await host.Session.ExecuteAsync(probe, cancellationToken).ConfigureAwait(false);
         var values = new ReconcileValueReader(host, node.Dependencies);
         var plan = node.Evaluate(probeResult, values);
-        var summary = node.Redacted ? null : plan.Summary;
+        var summary = node.Redacted || plan.Summary is null ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
         var changed = plan.Changed;
         if (!Planning && changed)
         {
@@ -286,7 +286,6 @@ internal sealed partial class PipelineRun
 
     private string? SummarizeReadExec(CommandResult result, bool pending)
     {
-        const int maxLength = 240;
         var output = result.StandardOutput;
         if (result.ExitCode != 0 && !string.IsNullOrWhiteSpace(result.StandardError))
         {
@@ -301,6 +300,12 @@ internal sealed partial class PipelineRun
                 summary.Append(": ");
             summary.Append($"Exit code {result.ExitCode}");
         }
+        return SummarizeDisplayText(output, summary, showPrefixWhenBlank: result.ExitCode != 0);
+    }
+
+    private string? SummarizeDisplayText(string output, StringBuilder summary, bool showPrefixWhenBlank = false)
+    {
+        const int maxLength = 240;
         var prefixLength = summary.Length;
         var separator = prefixLength > 0 ? ": " : "";
         // Scrub first so trimming cannot leave part of a secret in the summary.
@@ -322,7 +327,7 @@ internal sealed partial class PipelineRun
             }
         }
 
-        return result.ExitCode == 0 && summary.Length == prefixLength ? null : summary.ToString();
+        return !showPrefixWhenBlank && summary.Length == prefixLength ? null : summary.ToString();
     }
 
     private static void RequireValues(HostContext host, IEnumerable<ValueRef> references)

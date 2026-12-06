@@ -1,6 +1,7 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -36,6 +37,7 @@ public static class PipelineInspector
     public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default)
     {
         var selection = new TargetSelection(request);
+        var redactor = new SecretRedactor();
         var selected = new HashSet<string>(StringComparer.Ordinal);
         var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>());
         var targets = selection.Targets.Where(target => selected.Contains(target.Id)).Select(target =>
@@ -103,7 +105,10 @@ public static class PipelineInspector
 
                 case ReconcileNode reconcile:
                     selected.UnionWith(hosts.Select(host => host.Id));
-                    return new PipelineNode("reconcile", reconcile.Name) { ReconcileKind = reconcile.Kind };
+                    return new PipelineNode("reconcile", redactor.Redact(reconcile.Name))
+                    {
+                        ReconcileKind = redactor.Redact(reconcile.Kind)
+                    };
 
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));

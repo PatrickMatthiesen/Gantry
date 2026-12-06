@@ -18,6 +18,11 @@ public sealed record ShellCommand(
     /// <summary>Overrides whether SSH sh runs the command in the persistent interpreter.</summary>
     /// <remarks>Unscoped child session commands preserve state by default. Use a subshell to honor errexit.</remarks>
     public bool? PreserveShellState { get; init; }
+
+    /// <summary>Checks whether a name is valid for a per-command environment variable on either shell.</summary>
+    public static bool IsValidEnvironmentName(string? name) => !string.IsNullOrEmpty(name) &&
+        (char.IsAsciiLetter(name[0]) || name[0] == '_') &&
+        name.All(character => char.IsAsciiLetterOrDigit(character) || character == '_');
 }
 
 public sealed record CommandResult(int ExitCode, string StandardOutput, string StandardError);

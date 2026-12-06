@@ -157,7 +157,7 @@ This example targets Linux systems that use APT. Supply a `PlatformProfile<Shell
 
 The probe must be read-only, like `ReadExec`. The decision callback interprets the probe result, including its exit code, and returns the proposed change, typed state, and optional summary. Declare any value references used by the callbacks in `dependencies`. Plan never builds or runs the apply command. It reports the decision and defers the probe when a previous operation could have changed target state or a required input is pending.
 
-Apply probes the current target again. It runs the apply command only when the decision reports drift and checks the command's exit code. The returned `ValueRef<ChangeResult>` can trigger `ServiceEnsure` or `Reboot`. Use the optional `result` callback if a successful apply command can report that it made no change. Use `redacted: true` to suppress a sensitive decision summary. Gantry never renders the typed state.
+Apply probes the current target again. It runs the apply command only when the decision reports drift and checks the command's exit code. The returned `ValueRef<ChangeResult>` can trigger `ServiceEnsure` or `Reboot`. Use the optional `result` callback if a successful apply command can report that it made no change. Gantry redacts and bounds decision summaries. Use `redacted: true` to suppress a sensitive summary. Gantry never renders the typed state.
 
 To test a custom reconciliation, register probe and apply command responses with `PipelineFixture`. Use a sequence of probe responses to simulate convergence, then call `AssertIdempotentAsync` to check that the second apply makes no changes.
 
