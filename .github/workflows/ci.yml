@@ -117,6 +117,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
+            throw 'The WinRM fixture requires a disposable GitHub-hosted Windows runner.'
+          }
           function Write-TestEnvironment([string] $name, [string] $value) {
             [IO.File]::AppendAllText($env:GITHUB_ENV, "$name=$value`n", [Text.UTF8Encoding]::new($false))
           }
@@ -151,9 +154,10 @@ jobs:
           if ($addresses.Count -ne 1 -or $addresses[0] -ne '127.0.0.1') { throw 'WinRM must listen on loopback only.' }
 
           # The built-in administrator has a full local token over NTLM without
-          # weakening the remote UAC policy for any other account.
+          # weakening the remote UAC policy for any other account. Only replace
+          # its password on the disposable runner and preserve its enabled state.
           $administrator = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
-          if ($administrator.Enabled) { throw 'Expected a disabled built-in administrator on the ephemeral runner.' }
+          if ($null -eq $administrator) { throw 'Expected the built-in administrator on the ephemeral runner.' }
           $random = [Security.Cryptography.RandomNumberGenerator]::Create()
           $bytes = New-Object byte[] 32
           try { $random.GetBytes($bytes) }
@@ -162,17 +166,19 @@ jobs:
           finally { [Array]::Clear($bytes, 0, $bytes.Length) }
           Write-Output "::add-mask::$password"
           Write-TestEnvironment 'GANTRY_TEST_WINRM_USER' $administrator.Name
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_ADMIN_WAS_ENABLED' ([string]$administrator.Enabled)
           Set-LocalUser -Name $administrator.Name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
-          Enable-LocalUser -Name $administrator.Name
+          if (-not $administrator.Enabled) { Enable-LocalUser -Name $administrator.Name }
           Write-TestEnvironment 'GANTRY_TEST_WINRM_PASSWORD' $password
           Write-TestEnvironment 'GANTRY_TEST_WINRM_DOMAIN' $env:COMPUTERNAME
           Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_SHA256' $sha256
       - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm"
-      - name: Remove test listener and disable ephemeral credentials
+      - name: Remove test listener and restore administrator enabled state
         if: always()
         shell: powershell
         run: |
-          if ($env:GANTRY_TEST_WINRM_USER) {
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { return }
+          if ($env:GANTRY_TEST_WINRM_USER -and $env:GANTRY_TEST_WINRM_ADMIN_WAS_ENABLED -eq 'False') {
             Disable-LocalUser -Name $env:GANTRY_TEST_WINRM_USER
           }
           Get-ChildItem WSMan:\localhost\Listener -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
