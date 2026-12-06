@@ -83,8 +83,8 @@ jobs:
           print("Changed files:", files)
 
           docs_only_re = re.compile(r"^(docs/|.*\.md$|\.gitignore$)")
-          shared_build_re = re.compile(r"^(Gantry\.slnx|global\.json|Directory\.Build\.(props|targets)|\.github/workflows/ci\.yml)$")
-          shared_core_re = re.compile(r"^(src/Gantry\.(Core|Engine|Secrets)/|tests/Gantry\.IntegrationTests/)")
+          shared_build_re = re.compile(r"^(Gantry\.slnx|global\.json|Directory\.(Build|Packages)\.(props|targets)|\.github/workflows/ci\.yml)$")
+          shared_core_re = re.compile(r"^(src/Gantry\.(Core|Engine|Secrets|Transport\.Shared)/|tests/Gantry\.IntegrationTests/)")
 
           def any_match(patterns):
               return any(any(p.search(f) for p in patterns) for f in files)
