@@ -162,20 +162,21 @@ internal sealed partial class PipelineRun
         var plan = node.Evaluate(probeResult, values);
         var summary = node.Redacted || _suppressSummaries || plan.Summary is null
             ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
-        var changed = plan.Changed;
-        if (!Planning && changed)
+        var change = new ChangeResult(plan.Changed);
+        if (!Planning && change.Changed)
         {
             var apply = node.BuildApply(plan.State, values);
             if (!PipelineChecker.ValidReconcileCommand(apply))
                 throw new StepException("RECONCILE_APPLY", "The reconcile apply command is invalid.");
             var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
-                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
+                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true,
+                includeExitCode: !node.Redacted && !_suppressSummaries).ConfigureAwait(false);
             if (node.Result is { } map)
-                changed = (map(result) ?? throw new StepException("RECONCILE_RESULT",
-                    "The reconcile result callback returned no change result.")).Changed;
+                change = map(result) ?? throw new StepException("RECONCILE_RESULT",
+                    "The reconcile result callback returned no change result.");
         }
 
-        return SetChange(host, node.Output, changed) with { Summary = summary };
+        return SetChange(host, node.Output, change) with { Summary = summary };
     }
 
     private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
@@ -877,22 +878,25 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<CommandResult> RunCommand(HostContext host, ShellCommand command, string code, string message,
-        CancellationToken? token = null, bool inActiveShell = false)
+        CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false)
     {
         var session = inActiveShell ? host.Session : host.ControlSession;
         var result = await session.ExecuteAsync(command, token ?? cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0)
-            throw new StepException(code, message);
+            throw new StepException(code, includeExitCode ? $"{message} Exit code: {result.ExitCode}." : message);
         return result;
     }
 
-    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed)
+    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed) =>
+        SetChange(host, output, new ChangeResult(changed));
+
+    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, ChangeResult change)
     {
         if (Planning)
             host.Defer(output);
         else
-            host.Set(output, new ChangeResult(changed));
-        return changed ? OperationResult.Change : OperationResult.NoChange;
+            host.Set(output, change);
+        return change.Changed ? OperationResult.Change : OperationResult.NoChange;
     }
 
     private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true, bool knownDirectory = false)

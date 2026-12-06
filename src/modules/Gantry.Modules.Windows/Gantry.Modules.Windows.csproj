@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Windows installer and feature reconciliation for Gantry.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gantry.Tests" />
+    <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
+  </ItemGroup>
+</Project>

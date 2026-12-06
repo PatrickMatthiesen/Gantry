@@ -199,6 +199,39 @@ Pipeline secret references reject whitespace in the short key. For values contai
 
 The host's `check` command recognizes the registered `cyberark` kind but does not construct custom providers or validate their settings. Provider configuration, authentication and connectivity are checked when a plan or apply first resolves a secret. Do not log secret references, CCP responses or client certificate passphrases.
 
+### Windows packages and features
+
+Add the standalone `Gantry.Modules.Windows` NuGet package to your pipeline project. Use it in a scope that selects Windows targets.
+
+```csharp
+using Gantry.Core.Ir;
+using Gantry.Modules.Windows;
+
+// In a Windows target scope:
+var package = s.EnsurePackage(new WindowsInstaller(@"C:\Installers\example.msi")
+{
+    ProductCode = "{C8FBEA5B-CF27-4DE9-A522-D36A41B9902B}"
+});
+
+var feature = s.EnsureWindowsFeature(new WindowsFeature("Web-Server")
+{
+    IncludeManagementTools = true
+});
+
+// Reboot only when a successful operation reports that a reboot is required.
+var reboot = s.Compute(package, feature,
+    (p, f) => new ChangeResult(p.RebootRequired || f.RebootRequired));
+s.Reboot(ifChanged: [reboot]);
+```
+
+Both extensions return `ValueRef<ChangeResult>`. Server Manager can report that a reboot might be needed. Gantry treats that result as `RebootRequired = true` to avoid skipping a needed reboot. Use the returned values directly in `s.Reboot(ifChanged: [package, feature])` to reboot after any actual change instead. Neither operation automatically reboots. Plan probes state without installing or removing anything. Apply probes again before making a change.
+
+`EnsurePackage` supports machine-wide MSI and EXE installers. Supply exactly one MSI `ProductCode` or exact `UninstallKeyName` (not a display name). Gantry checks both registry views. Presence of the key is the desired state, not a version or installation health check. MSI always uses `/quiet /norestart`; supply additional public MSI properties as separate `NAME=value` strings. Redundant silent switches are accepted. Other MSI switches, reboot overrides, literal double quotes in property values and values containing whitespace with a trailing backslash are rejected. For an EXE, supply the vendor's silent arguments as separate strings. The default accepted exit codes are 0 and 3010. Gantry verifies the registry key after an ordinary successful installation. Code 3010 sets `RebootRequired` and permits the key to appear after reboot. Run another plan after reboot to verify convergence. Gantry reserves exit codes 65536 and 65537 for a rejected installer exit code of zero and an accepted ordinary exit with a missing registry key, respectively. If an installer itself returns either reserved code, Gantry reports 65538.
+
+Use a trusted installer on a fixed local drive in a directory tree controlled by administrators. `RunAsAdmin = true` uses a temporary SYSTEM task from an already elevated administrator session. It does not bypass UAC. The installer must wait for completion, return its exit code, and suppress automatic reboot. Do not put secrets in arguments. The default installer timeout is 30 minutes. The scheduled task has an execution limit and expires. After a disconnected apply, verify state before retrying.
+
+`EnsureWindowsFeature` uses Server Manager by default. Set `Installed = false` to remove a feature. Use `IncludeManagementTools`, `IncludeAllSubFeature` and `Source` as installation options. Set `Backend = WindowsFeatureBackend.Dism` for Windows optional features, such as `NetFx3`. The DISM backend does not support the Server Manager management tools or subfeature switches. An elevated session with the selected feature API installed is required. Feature mutations have a 30-minute default `Timeout`, which you can override.
+
 ## Unit test your pipelines with `Gantry.Testing`
 
 Use `Gantry.Testing` in a test project to run the real pipeline engine against in-memory targets. Tests need no SSH connection or secret provider.

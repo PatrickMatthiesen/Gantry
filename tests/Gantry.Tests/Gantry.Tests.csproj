@@ -9,6 +9,7 @@
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Secrets.CyberArk/Gantry.Secrets.CyberArk.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Modules.Windows/Gantry.Modules.Windows.csproj" />
     <ProjectReference Include="../../src/Gantry.Engine/Gantry.Engine.csproj" />
     <ProjectReference Include="../../src/Gantry.Testing/Gantry.Testing.csproj" />
     <ProjectReference Include="../../src/Gantry.Host/Gantry.Host.csproj" />
