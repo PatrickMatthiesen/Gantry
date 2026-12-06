@@ -3,6 +3,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
+using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -24,7 +25,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
             .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)))
             .Concat(ProxyProvenance(request.Environment, source));
-        return (new CheckResult(validation.Diagnostics.ToArray()) { Provenance = provenance.ToArray() },
+        var redactor = new SecretRedactor();
+        var diagnostics = validation.Diagnostics.Select(diagnostic => diagnostic with
+        {
+            Message = redactor.Redact(diagnostic.Message),
+            Suggestion = diagnostic.Suggestion is { } suggestion ? redactor.Redact(suggestion) : null
+        }).ToArray();
+        return (new CheckResult(diagnostics) { Provenance = provenance.ToArray() },
             Stopwatch.GetElapsedTime(started));
     }
 

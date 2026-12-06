@@ -531,6 +531,50 @@ public sealed class CliTests
         }
     }
 
+    [Theory]
+    [InlineData("check", false)]
+    [InlineData("check", true)]
+    [InlineData("show", false)]
+    [InlineData("show", true)]
+    [InlineData("plan", false)]
+    [InlineData("plan", true)]
+    [InlineData("apply", false)]
+    [InlineData("apply", true)]
+    public async Task InvalidReconcileDeclarationRedactsDiagnosticPath(string phase, bool json)
+    {
+        const string token = "ghp_exampletargettoken1234567890";
+        var directory = Directory.CreateTempSubdirectory("gantry-reconcile-invalid-");
+        try
+        {
+            var manifest = Path.GetFullPath(Path.Combine(directory.FullName, "gantry.solution.yaml"));
+            File.WriteAllText(manifest, "name: test\nenvironments: [home.yaml]");
+            File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"),
+                "targets: [{id: node, address: node.example.com, os: linux}]");
+            using var terminal = new StringWriter();
+            using var output = new StringWriter();
+            string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+            var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
+                .AddPipeline("verify", () => PipelineBuilder.Build("verify", graph =>
+                    graph.Reconcile("setting", $"Update {token}", new ShellCommand(" "),
+                        (_, _) => new ReconcilePlan<bool>(false, false),
+                        (_, _) => throw new InvalidOperationException())))
+                .RunAsync(ConsoleFor(terminal), output,
+                    serviceFactory: new InMemoryServiceFactory(new InMemoryTargetTransport()));
+
+            var display = json ? output.ToString() : terminal.ToString();
+            Assert.NotEqual(0, exit);
+            Assert.Contains("RECONCILE_PROBE", display);
+            Assert.Contains("Update [redacted]", display);
+            Assert.Contains("requires a valid Linux probe command",
+                string.Join(" ", display.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+            Assert.DoesNotContain(token, display);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void JsonApplySummaryHasStableOutcomeAndDurationFields()
     {
