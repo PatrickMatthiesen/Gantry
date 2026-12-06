@@ -322,14 +322,18 @@ public static class LinuxConfigurationExtensions
     private static InvalidOperationException AmbiguousKeyOptions(int lineNumber) =>
         new($"A requested key has unrecognized or malformed authorized_keys options on line {lineNumber}.");
 
-    private static (string Type, string Blob)? ExistingKeyIdentity(ReadOnlySpan<byte> type, ReadOnlySpan<byte> blob)
-    {
-        var name = Encoding.ASCII.GetString(type) switch
+    private static string NormalizeExistingKeyType(ReadOnlySpan<byte> type) =>
+        Encoding.ASCII.GetString(type) switch
         {
             "rsa-sha2-256" or "rsa-sha2-512" => "ssh-rsa",
             "rsa-sha2-256-cert-v01@openssh.com" or "rsa-sha2-512-cert-v01@openssh.com" => "ssh-rsa-cert-v01@openssh.com",
+            "webauthn-sk-ecdsa-sha2-nistp256@openssh.com" => "sk-ecdsa-sha2-nistp256@openssh.com",
             var other => other
         };
+
+    private static (string Type, string Blob)? ExistingKeyIdentity(ReadOnlySpan<byte> type, ReadOnlySpan<byte> blob)
+    {
+        var name = NormalizeExistingKeyType(type);
         // OpenSSH's base64 decoder ignores ASCII whitespace, including vertical tab and form feed.
         var encoded = string.Concat(Encoding.ASCII.GetString(blob).Where(c => c is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f')));
         var bytes = new byte[encoded.Length];
@@ -337,22 +341,38 @@ public static class LinuxConfigurationExtensions
             Convert.ToBase64String(bytes, 0, written) != encoded)
             return null;
         var wire = bytes.AsSpan(0, written);
-        if (name is "ssh-rsa" or "ssh-dss")
-        {
-            // Existing keys can contain redundant positive mpint sign bytes. Declarations cannot.
-            var normalized = NormalizeMpints(name, wire);
-            return normalized is null ? null : (name, Convert.ToBase64String(normalized));
-        }
-        return ValidKeyBlob(name, wire) || ValidCertificateBlob(name, wire)
+        var normalized = NormalizeExistingKeyBlob(name, wire);
+        if (normalized is not null)
+            return (name, Convert.ToBase64String(normalized));
+        return ValidCertificateBlob(name, wire)
             ? (name, Convert.ToBase64String(wire)) : null;
+    }
+
+    private static byte[]? NormalizeExistingKeyBlob(string type, ReadOnlySpan<byte> blob)
+    {
+        var fields = blob;
+        if (!ReadString(ref fields, out var wireType) || NormalizeExistingKeyType(wireType) != type)
+            return null;
+        // Existing keys can contain redundant positive mpint sign bytes. Declarations cannot.
+        if (type is "ssh-rsa" or "ssh-dss")
+            return NormalizeMpints(type, fields);
+
+        var remaining = fields;
+        if (!ReadKeyFields(type, ref remaining) || !remaining.IsEmpty)
+            return null;
+        var canonicalType = Encoding.ASCII.GetBytes(type);
+        if (wireType.SequenceEqual(canonicalType))
+            return blob.ToArray();
+        using var output = new MemoryStream();
+        WriteWireString(output, canonicalType);
+        output.Write(fields);
+        return output.ToArray();
     }
 
     private static byte[]? NormalizeMpints(string type, ReadOnlySpan<byte> blob)
     {
-        if (!ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)))
-            return null;
         using var output = new MemoryStream();
-        WriteWireString(output, wireType);
+        WriteWireString(output, Encoding.ASCII.GetBytes(type));
         for (var i = 0; i < (type == "ssh-rsa" ? 2 : 4); i++)
         {
             if (!ReadString(ref blob, out var value) || !NormalizePositiveMpint(ref value))
@@ -487,7 +507,7 @@ public static class LinuxConfigurationExtensions
     {
         const string suffix = "-cert-v01@openssh.com";
         if (!type.EndsWith(suffix, StringComparison.Ordinal) ||
-            !ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)) ||
+            !ReadString(ref blob, out var wireType) || NormalizeExistingKeyType(wireType) != type ||
             !ReadString(ref blob, out _)) // nonce
             return false;
         var keyType = type[..^suffix.Length];
@@ -510,11 +530,10 @@ public static class LinuxConfigurationExtensions
         var signingFields = signingKey;
         if (!ReadString(ref signingFields, out var signingType))
             return false;
-        var signingName = Encoding.ASCII.GetString(signingType);
+        var signingName = NormalizeExistingKeyType(signingType);
         // Signature formats vary by algorithm. Only the outer wire string matters for
         // recognizing the certificate's comment boundary, not signature verification.
-        return (ValidKeyBlob(signingName, signingKey) ||
-                (signingName is "ssh-rsa" or "ssh-dss" && NormalizeMpints(signingName, signingKey) is not null)) &&
+        return NormalizeExistingKeyBlob(signingName, signingKey) is not null &&
             !signature.IsEmpty;
     }
 

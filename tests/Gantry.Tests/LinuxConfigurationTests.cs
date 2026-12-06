@@ -151,20 +151,37 @@ public sealed class LinuxConfigurationTests
     }
 
     [Theory]
-    [InlineData("rsa-sha2-256")]
-    [InlineData("rsa-sha2-512")]
-    public async Task NonExclusiveAuthorizedKeysDoesNotDuplicateRestrictedRsaAliases(string alias)
+    [InlineData("ssh-rsa", "rsa-sha2-256", "ssh-rsa")]
+    [InlineData("ssh-rsa", "rsa-sha2-512", "ssh-rsa")]
+    [InlineData("ssh-rsa", "ssh-rsa", "rsa-sha2-256")]
+    [InlineData("ssh-rsa", "ssh-rsa", "rsa-sha2-512")]
+    [InlineData("ssh-rsa", "rsa-sha2-256", "rsa-sha2-256")]
+    [InlineData("ssh-rsa", "rsa-sha2-512", "rsa-sha2-512")]
+    [InlineData("ssh-rsa", "rsa-sha2-256", "rsa-sha2-512")]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com")]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com")]
+    public async Task NonExclusiveAuthorizedKeysDoesNotDuplicateRestrictedAliases(string type, string outerType, string wireType)
     {
         var fixture = Fixture();
-        var key = WireKey("ssh-rsa", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 });
-        var existing = "restrict " + key.Replace("ssh-rsa", alias) + " restricted";
+        byte[][] fields = type == "ssh-rsa"
+            ? [[1, 0, 1], [0, 128]]
+            : ["nistp256"u8.ToArray(), EcPoint(65), "ssh:"u8.ToArray()];
+        var key = WireKey(type, type, fields);
+        var equivalent = WireKey(outerType, wireType, fields);
+        var existing = "\tcommand=\"echo restricted\",no-pty\t" + equivalent + " original comment";
         var target = fixture.Target("linux").WithFile(KeysPath, existing);
-        var pipeline = PipelineBuilder.Build("Restricted RSA key", builder =>
+        var pipeline = PipelineBuilder.Build("Restricted key alias", builder =>
             builder.EnsureAuthorizedKeys("alice", "alice", Home, [key], name: "Keys", exclusive: false));
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
         target.AssertFile(KeysPath, existing);
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
         target.AssertFile(KeysPath, existing);
+
+        var builder = new PipelineBuilder("Invalid declared alias");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [equivalent]));
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [equivalent], exclusive: false));
+        Assert.Empty(builder.Build().Body);
     }
 
     [Theory]
@@ -304,6 +321,36 @@ public sealed class LinuxConfigurationTests
         var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
         var target = fixture.Target("linux").WithFile(KeysPath, existing);
         var pipeline = PipelineBuilder.Build("Comments", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing + Key + "\n");
+
+        var builder = new PipelineBuilder("Invalid certificate declaration");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [certificate]));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Theory]
+    [InlineData("rsa-sha2-256-cert-v01@openssh.com", "ssh-rsa-cert-v01@openssh.com", "ssh-rsa")]
+    [InlineData("ssh-rsa-cert-v01@openssh.com", "rsa-sha2-512-cert-v01@openssh.com", "ssh-rsa")]
+    [InlineData("rsa-sha2-512-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com", "rsa-sha2-256")]
+    public async Task NonExclusiveAuthorizedKeysDoesNotTreatCertificateAliasCommentsAsKeys(string type, string wireType, string signingType)
+    {
+        var prefix = Convert.FromBase64String(WireKey(type, wireType, [1], [1, 0, 1], [0, 128]).Split(' ')[1]);
+        var signingKey = Convert.FromBase64String(WireKey(signingType, signingType, [1, 0, 1], [0, 128]).Split(' ')[1]);
+        var signingLength = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(signingLength, (uint)signingKey.Length);
+        byte[] blob = [.. prefix,
+            .. new byte[8], 0, 0, 0, 1, // serial and certificate type
+            .. new byte[8], // empty key ID and principals
+            .. new byte[16], // validity timestamps
+            .. new byte[12], // empty critical options, extensions and reserved field
+            .. signingLength, .. signingKey, 0, 0, 0, 1, 1]; // opaque signature
+        var certificate = type + " " + Convert.ToBase64String(blob);
+        var fixture = Fixture();
+        var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Certificate alias comments", builder =>
             builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], exclusive: false));
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
         target.AssertFile(KeysPath, existing + Key + "\n");
