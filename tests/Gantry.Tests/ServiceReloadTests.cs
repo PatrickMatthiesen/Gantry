@@ -5,6 +5,7 @@ using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
 using Gantry.Engine.Testing;
+using Gantry.Secrets;
 using Gantry.Testing;
 using Gantry.Transport.Ssh;
 using Xunit;
@@ -97,6 +98,7 @@ public sealed class ServiceReloadTests
     [InlineData(ServiceState.Running, ServiceState.Running, true, ServiceAction.Restart)]
     [InlineData(ServiceState.Running, ServiceState.Running, false, ServiceAction.Reload)]
     [InlineData(ServiceState.Stopped, ServiceState.Running, true, ServiceAction.Start)]
+    [InlineData(ServiceState.Stopped, ServiceState.Running, false, ServiceAction.Start)]
     [InlineData(ServiceState.Running, ServiceState.Stopped, true, ServiceAction.Stop)]
     [InlineData(ServiceState.Stopped, ServiceState.Stopped, true, null)]
     public async Task EnsurePrioritizesStateAndRestartOverReload(ServiceState initial, ServiceState desired,
@@ -112,6 +114,12 @@ public sealed class ServiceReloadTests
                 name: Step, reloadOnChange: [reload]);
         });
 
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep(TargetId, Step,
+            expected is null ? PlanDisposition.NoChange : PlanDisposition.Change);
+        Assert.Equal(expected == ServiceAction.Reload,
+            Assert.Single(plan.Steps, step => step.Path[^1] == Step).Summary == "Will reload.");
+        Assert.Empty(target.ServiceActions);
+
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep(TargetId, Step,
             expected is null ? StepOutcome.Unchanged : StepOutcome.Changed);
         target.AssertService(Name, desired);
@@ -119,6 +127,81 @@ public sealed class ServiceReloadTests
             Assert.Equal((Name, action), Assert.Single(target.ServiceActions));
         else
             Assert.Empty(target.ServiceActions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EnsureReconcilesSettingsBeforeReload(bool restartRequired)
+    {
+        var target = Host(TargetId, TargetOs.Linux);
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(target);
+        var service = new SystemdServiceSpec(Name, User: "app", WorkingDirectory: "/app", Enabled: true);
+        host.Services[Name] = ServiceState.Running;
+        host.ServiceSettings[Name] = restartRequired
+            ? service with { User = "old", WorkingDirectory = "/old" }
+            : service with { Enabled = false };
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([]));
+        var pipeline = PipelineBuilder.Build("settings and reload", graph =>
+        {
+            var reload = graph.WriteFile(graph.Platform.Linux(Config), "new"u8.ToArray());
+            graph.ServiceEnsure(graph.Platform.Linux(service), name: Step, reloadOnChange: [reload]);
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [target] });
+
+        var plan = (await engine.PlanAsync(request)).AssertSucceeded().AssertChanged(TargetId, Step);
+        Assert.Equal(restartRequired ? "Service settings need updating." : "Service settings need updating. Will reload.",
+            Assert.Single(plan.Steps, step => step.Path[^1] == Step).Summary);
+        Assert.Empty(host.ServiceActions);
+
+        (await engine.ApplyAsync(request)).AssertSucceeded().AssertChanged(TargetId, Step);
+        Assert.Equal(service, host.ServiceSettings[Name]);
+        Assert.Equal(ServiceState.Running, host.Services[Name]);
+        if (restartRequired)
+            Assert.Equal([(Name, ServiceAction.Stop), (Name, ServiceAction.Start)], host.ServiceActions);
+        else
+            Assert.Equal((Name, ServiceAction.Reload), Assert.Single(host.ServiceActions));
+    }
+
+    [Fact]
+    public async Task DeferredReloadWithRestartableSettingsMakesLaterTransformProvisional()
+    {
+        var target = Host(TargetId, TargetOs.Linux);
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(target);
+        var service = Service with { WorkingDirectory = "/app" };
+        host.Services[Name] = ServiceState.Running;
+        host.ServiceSettings[Name] = service with { WorkingDirectory = "/old" };
+        host.Files[Config] = "old"u8.ToArray();
+        host.ServiceStopped = (stoppedHost, _, _) =>
+        {
+            stoppedHost.Files[Config] = "flushed"u8.ToArray();
+            return ValueTask.CompletedTask;
+        };
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([]));
+        var pipeline = PipelineBuilder.Build("deferred reload with settings", graph =>
+        {
+            var reload = graph.LocalAction(_ => ValueTask.FromResult(new ChangeResult(true)), name: "Configure");
+            graph.Scope(new AllTargets(), scope =>
+            {
+                scope.ServiceEnsure(scope.Platform.Linux(service), name: Step, reloadOnChange: [reload]);
+                scope.TransformFile(scope.Platform.Linux(Config),
+                    value => value.GetValueOrDefault().ToArray().Concat(" edited"u8.ToArray()).ToArray(), name: "Transform");
+            });
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [target] });
+
+        (await engine.PlanAsync(request)).AssertSucceeded()
+            .AssertStep(TargetId, Step, PlanDisposition.Deferred)
+            .AssertStep(TargetId, "Transform", PlanDisposition.Deferred);
+        Assert.Equal("old"u8.ToArray(), host.Files[Config]);
+        Assert.Empty(host.ServiceActions);
+
+        (await engine.ApplyAsync(request)).AssertSucceeded().AssertChanged(TargetId, Step)
+            .AssertChanged(TargetId, "Transform");
+        Assert.Equal("flushed edited"u8.ToArray(), host.Files[Config]);
+        Assert.Equal([(Name, ServiceAction.Stop), (Name, ServiceAction.Start)], host.ServiceActions);
     }
 
     [Fact]
@@ -193,6 +276,68 @@ public sealed class ServiceReloadTests
         Assert.Single(target.ServiceActions);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnresolvedControllerTriggerDefersBeforeServiceProbesEvenWithKnownChange(bool deferredRestart)
+    {
+        var fixture = LinuxFixture(ServiceState.Running);
+        var target = fixture.Target(TargetId);
+        var pipeline = PipelineBuilder.Build("deferred controller trigger", graph =>
+        {
+            var pending = graph.LocalAction(_ => ValueTask.FromResult(new ChangeResult(true)), name: "Configure");
+            graph.Scope(new AllTargets(), scope =>
+            {
+                var changed = scope.WriteFile(scope.Platform.Linux(Config), "new"u8.ToArray(), name: "Config");
+                scope.ServiceEnsure(scope.Platform.Linux(Service),
+                    restartOnChange: [deferredRestart ? pending : changed],
+                    reloadOnChange: [deferredRestart ? changed : pending], name: Step);
+            });
+        });
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertStep("controller", "Configure", PlanDisposition.Deferred)
+            .AssertChanged(TargetId, "Config")
+            .AssertStep(TargetId, Step, PlanDisposition.Deferred);
+        Assert.Empty(target.Commands);
+        Assert.Empty(target.ServiceActions);
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged(TargetId, Step);
+        Assert.Equal((Name, ServiceAction.Restart), Assert.Single(target.ServiceActions));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task HostLocalTriggerDeferralRespectsRestartPrecedence(bool deferredRestart)
+    {
+        var secret = new SecretRef("test", "config");
+        var fixture = LinuxFixture(ServiceState.Running).WithSecret(secret, "secret");
+        var target = fixture.Target(TargetId);
+        var pipeline = PipelineBuilder.Build("known change with provisional secret", graph =>
+        {
+            var changed = graph.WriteFile(graph.Platform.Linux("/unit.conf"), "new"u8.ToArray(), name: "Unit");
+            var path = graph.Platform.Linux(Config);
+            graph.WriteFile(path, "initial"u8.ToArray());
+            var pending = graph.WriteSecretFile(path, secret,
+                graph.Platform.Linux(new PosixFileAccess(null, null, UnixFileMode.UserRead)), name: "Secret");
+            graph.ServiceEnsure(graph.Platform.Linux(Service),
+                restartOnChange: [deferredRestart ? pending : changed],
+                reloadOnChange: [deferredRestart ? changed : pending], name: Step);
+        });
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertChanged(TargetId, "Unit")
+            .AssertStep(TargetId, "Secret", PlanDisposition.Deferred)
+            .AssertStep(TargetId, Step, deferredRestart ? PlanDisposition.Deferred : PlanDisposition.Change);
+        Assert.NotEqual("Will reload.", Assert.Single(plan.Steps, step => step.Path[^1] == Step).Summary);
+        target.AssertCommandInvoked(LinuxOsCommands.ReadServiceState(Service).Script, deferredRestart ? 0 : 1);
+        Assert.Empty(target.ServiceActions);
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged(TargetId, Step);
+        Assert.Equal((Name, ServiceAction.Restart), Assert.Single(target.ServiceActions));
+    }
+
     [Fact]
     public void UndefinedReloadDependencyIsRejectedByChecker()
     {
@@ -207,12 +352,20 @@ public sealed class ServiceReloadTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void WindowsOnlyReloadDeclarationFailsStaticCheck(bool ensure)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void WindowsOnlyReloadDeclarationFailsStaticCheck(bool ensure, bool windowsOnlyProfile)
     {
-        var pipeline = ReloadDeclaration(ensure);
-        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [Host("windows", TargetOs.Windows)] });
+        var pipeline = ReloadDeclaration(ensure, windowsOnlyProfile: windowsOnlyProfile);
+        var environment = new EnvironmentConfig("test")
+        {
+            Targets = windowsOnlyProfile
+                ? [Host("windows", TargetOs.Windows), Host("linux", TargetOs.Linux)]
+                : [Host("windows", TargetOs.Windows)]
+        };
+        var request = new EngineRequest(pipeline, environment);
 
         var check = new PipelineChecker().Check(request);
 
@@ -242,14 +395,42 @@ public sealed class ServiceReloadTests
         var apply = await fixture.ApplyAsync(pipeline);
         Assert.False(apply.Succeeded);
         Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_RELOAD_UNSUPPORTED");
+        Assert.Empty(apply.Steps);
         Assert.Empty(windows.Commands);
         Assert.Empty(windows.ServiceActions);
-        if (ensure)
-            Assert.Empty(linux.ServiceActions);
-        else
-            Assert.All(linux.ServiceActions, action => Assert.Equal((Name, ServiceAction.Reload), action));
+        Assert.Empty(linux.ServiceActions);
         windows.AssertService(Name, ServiceState.Running);
         linux.AssertService(Name, ServiceState.Running);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeferredConditionalReloadFailsOnWindowsDuringApply(bool ensure)
+    {
+        var environment = new EnvironmentConfig("test")
+        {
+            Targets = [Host("linux", TargetOs.Linux), Host("windows", TargetOs.Windows)]
+        };
+        var fixture = new PipelineFixture(environment);
+        fixture.Target("linux").WithService(Name, ServiceState.Running).WithFile(Config, "new");
+        var windows = fixture.Target("windows").WithService(Name, ServiceState.Running).WithFile(@"C:\app.conf", "new");
+        var pipeline = ReloadDeclaration(ensure, conditional: true);
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertStep("windows", Step, PlanDisposition.Deferred);
+        Assert.Empty(windows.Commands);
+
+        var apply = await fixture.ApplyAsync(pipeline);
+        Assert.False(apply.Succeeded);
+        Assert.NotEmpty(apply.Steps);
+        apply.AssertStep("controller", "Enable reload", StepOutcome.Changed)
+            .AssertStep("windows", Step, StepOutcome.Failed);
+        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_RELOAD_UNSUPPORTED" &&
+            diagnostic.Message.Contains("'windows'", StringComparison.Ordinal));
+        Assert.Empty(windows.Commands);
+        Assert.Empty(windows.ServiceActions);
+        windows.AssertService(Name, ServiceState.Running);
     }
 
     [Fact]
@@ -293,18 +474,34 @@ public sealed class ServiceReloadTests
         Assert.Equal([(Name, ServiceAction.Reload), (Name, ServiceAction.Restart)], host.ServiceActions);
     }
 
-    private static Pipeline ReloadDeclaration(bool ensure) => PipelineBuilder.Build("mixed reload", graph =>
-        graph.Scope(new AllTargets(), scope =>
+    private static Pipeline ReloadDeclaration(bool ensure, bool conditional = false, bool windowsOnlyProfile = false) =>
+        PipelineBuilder.Build("mixed reload", graph =>
         {
-            var service = scope.Platform.Select(Service, WindowsService);
-            if (ensure)
+            var condition = conditional
+                ? graph.LocalAction(_ => ValueTask.FromResult(true), name: "Enable reload")
+                : null;
+            graph.Scope(new AllTargets(), scope =>
             {
-                var changed = scope.WriteFile(scope.Platform.Select(Config, @"C:\app.conf"), "new"u8.ToArray());
-                scope.ServiceEnsure(service, name: Step, reloadOnChange: [changed]);
+                if (condition is null)
+                    Declare(scope);
+                else
+                    scope.When(condition, Declare);
+            });
+
+            void Declare(ScopeBuilder scope)
+            {
+                var service = windowsOnlyProfile
+                    ? scope.Platform.Windows(WindowsService)
+                    : scope.Platform.Select(Service, WindowsService);
+                if (ensure)
+                {
+                    var changed = scope.WriteFile(scope.Platform.Select(Config, @"C:\app.conf"), "new"u8.ToArray());
+                    scope.ServiceEnsure(service, name: Step, reloadOnChange: [changed]);
+                }
+                else
+                    scope.ServiceAction(service, ServiceAction.Reload, Step);
             }
-            else
-                scope.ServiceAction(service, ServiceAction.Reload, Step);
-        }));
+        });
 
     private static PipelineFixture LinuxFixture(ServiceState state) => new PipelineFixture()
         .WithTarget(Host(TargetId, TargetOs.Linux), target => target.WithService(Name, state));

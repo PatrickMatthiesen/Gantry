@@ -687,9 +687,13 @@ internal sealed partial class PipelineRun
         {
             plannedRestart = ChangeTriggerDisposition(host, node.RestartOnChange);
             plannedReload = ChangeTriggerDisposition(host, node.ReloadOnChange);
-            // A pending restart could take precedence over a known reload. Do not probe a
-            // service that may depend on unresolved prior work.
-            if (plannedRestart == PlanDisposition.Deferred || plannedReload == PlanDisposition.Deferred)
+            // An unresolved dependency without a host-local plan may establish the service.
+            // A known restart supersedes a pending host-local reload, but not the need to defer
+            // probes until those unresolved dependencies are available.
+            if (node.RestartOnChange.Concat(node.ReloadOnChange)
+                    .Any(trigger => !host.CanRead(trigger) && !host.PlannedChanges.ContainsKey(trigger)) ||
+                plannedRestart == PlanDisposition.Deferred ||
+                plannedReload == PlanDisposition.Deferred && plannedRestart != PlanDisposition.Change)
                 throw new DeferredValueException();
         }
         else
@@ -740,7 +744,7 @@ internal sealed partial class PipelineRun
         {
             host.Defer(node.Output);
             return new OperationResult(PlanDisposition.Change,
-                action == ServiceAction.Reload ? "Will reload." : "Service settings need updating.",
+                action == ServiceAction.Reload ? "Service settings need updating. Will reload." : "Service settings need updating.",
                 StopsService: plannedStopsService);
         }
         if (settingsWrite is not null && action != ServiceAction.Stop)
@@ -978,8 +982,10 @@ internal sealed partial class PipelineRun
                 MarkService(action.Service.Select(host.Os), action.Action is ServiceAction.Stop or ServiceAction.Restart);
                 break;
             case ServiceEnsureNode ensure:
-                MarkService(ensure.Service.Select(host.Os), stopsService ?? (ensure.DesiredState == ServiceState.Stopped ||
-                    ensure.RestartOnChange.Count > 0));
+                var service = ensure.Service.Select(host.Os);
+                MarkService(service, stopsService ?? (ensure.DesiredState == ServiceState.Stopped ||
+                    ensure.RestartOnChange.Count > 0 || ensure.ReloadOnChange.Count > 0 &&
+                    service is (SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null })));
                 break;
             case RebootNode reboot when potentiallyChanged && RebootDisposition(host, reboot) != PlanDisposition.NoChange:
                 host.Plan.Mutations++;

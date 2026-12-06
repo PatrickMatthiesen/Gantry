@@ -504,9 +504,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 IEnumerable<TargetOs> OperatingSystems() =>
                     targets.Select(target => target.Os).Where(os => Enum.IsDefined(os)).Distinct();
 
-                void ServiceReload(PlatformProfile<ServiceSpec> profile)
+                void ServiceReload(PlatformProfile<ServiceSpec>? profile)
                 {
-                    if (!profile.HasLinux || targets.Count > 0 && targets.All(target => target.Os == TargetOs.Windows))
+                    if (profile is null || !profile.HasLinux || targets.Count > 0 && targets.All(target => target.Os == TargetOs.Windows))
                         Error("SERVICE_RELOAD_UNSUPPORTED", $"{path} can only reload Linux systemd services.");
                 }
 
