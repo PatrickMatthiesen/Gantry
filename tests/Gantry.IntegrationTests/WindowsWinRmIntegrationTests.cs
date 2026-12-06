@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -240,11 +241,13 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
         var path = directory + @"\credential";
         try
         {
+            var access = new NtfsFileAccess([], [], [account, "SYSTEM"]);
+            await DiagnoseStagedNtfsAccess(session, directory + @"\acl-probe", access);
             var provider = new InMemorySecretProvider("fixture", new Dictionary<string, string> { [secretKey] = value });
             var engine = new GantryEngine(transport, new CompositeSecretResolver([provider]));
             var request = SshFixture.Request(target, "Write fixture secret", graph =>
                 graph.WriteSecretFile(graph.Platform.Windows(path), new SecretRef("fixture", secretKey),
-                    graph.Platform.Windows(new NtfsFileAccess([], [], [account, "SYSTEM"])), "Write credentials"));
+                    graph.Platform.Windows(access), "Write credentials"));
             request = request with
             {
                 Environment = request.Environment with { SecretProviders = [new SecretProviderConfig("fixture", "custom")] }
@@ -282,6 +285,46 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
         finally
         {
             await SshFixture.RunAsync(session, $"Remove-Item -LiteralPath {Literal(directory)} -Recurse -Force");
+        }
+    }
+
+    private async Task DiagnoseStagedNtfsAccess(ITargetSession session, string path, NtfsFileAccess access)
+    {
+        var stage = await session.GetFileStagePathAsync(path, Guid.NewGuid());
+        try
+        {
+            await session.StageFileAsync(stage, "ordinary ACL probe"u8.ToArray());
+            var command = TargetCommands.SetNtfs(stage, access);
+            var result = await session.ExecuteAsync(command with
+            {
+                Script = $$"""
+                    try {
+                    {{command.Script}}
+                    } catch {
+                        $exception = $_.Exception
+                        $cause = $exception.GetBaseException()
+                        # Subtract the opening try line to report a line in the original command.
+                        $line = [Math]::Max(0, $_.InvocationInfo.ScriptLineNumber - 1)
+                        'category={0}; type={1}; HResult={2}; cause={3}; causeHResult={4}; scriptLine={5}' -f `
+                            $_.CategoryInfo.Category, $exception.GetType().FullName, $exception.HResult, `
+                            $cause.GetType().FullName, $cause.HResult, $line
+                        $global:LASTEXITCODE = 1
+                    }
+                    """
+            });
+            // Never include the raw remote output or error in the assertion.
+            var diagnostics = result.StandardOutput.Trim();
+            if (!Regex.IsMatch(diagnostics, @"\Acategory=[A-Za-z]+; type=[A-Za-z0-9_.]+; HResult=-?[0-9]+; cause=[A-Za-z0-9_.]+; causeHResult=-?[0-9]+; scriptLine=[0-9]+\z"))
+                diagnostics = "no structured exception diagnostic";
+            var failure = $"Staged NTFS access probe failed (exit {result.ExitCode}): {diagnostics}.";
+            if (result.ExitCode != 0)
+                output.WriteLine(failure);
+            Assert.True(result.ExitCode == 0, failure);
+            output.WriteLine("Staged NTFS access probe succeeded.");
+        }
+        finally
+        {
+            await session.DeleteStagedFileAsync(stage);
         }
     }
 
