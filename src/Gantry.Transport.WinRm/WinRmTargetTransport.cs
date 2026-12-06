@@ -115,7 +115,7 @@ public sealed class WinRmTargetTransport : ITargetTransport
         // The explicit pin may replace an unknown trust anchor, but does not waive
         // hostname, validity, usage or other certificate errors.
         if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0 &&
-            (chain is null || chain.ChainStatus.Any(status =>
+            (chain is null || chain.ChainStatus.Length == 0 || chain.ChainStatus.Any(status =>
                 (status.Status & ~(X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain)) != 0)))
             return false;
 
@@ -150,16 +150,23 @@ public sealed class WinRmTargetTransport : ITargetTransport
             return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         }
 
-        var session = new WinRmTargetSession(target, endpoint, CreateClient, OpenSessionAsync);
-        try
+        // Reboot reconnects to this validated endpoint without resolving the target again.
+        async ValueTask<ITargetSession> OpenResolvedSessionAsync(CancellationToken token)
         {
-            await session.InitializeAsync(cancellationToken).ConfigureAwait(false);
-            return session;
+            token.ThrowIfCancellationRequested();
+            var session = new WinRmTargetSession(target, endpoint, CreateClient, OpenResolvedSessionAsync);
+            try
+            {
+                await session.InitializeAsync(token).ConfigureAwait(false);
+                return session;
+            }
+            catch
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
-        catch
-        {
-            await session.DisposeAsync().ConfigureAwait(false);
-            throw;
-        }
+
+        return await OpenResolvedSessionAsync(cancellationToken).ConfigureAwait(false);
     }
 }

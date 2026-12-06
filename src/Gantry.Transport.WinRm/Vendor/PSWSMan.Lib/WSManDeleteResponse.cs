@@ -3,7 +3,7 @@ using System;
 namespace PSWSMan.Lib;
 
 /// <summary>The response to a WS-Transfer Delete request.</summary>
-public sealed class WSManDeleteResponse : IWSManPayload<WSManDeleteResponse>
+internal sealed class WSManDeleteResponse : IWSManPayload<WSManDeleteResponse>
 {
     private WSManDeleteResponse()
     { }

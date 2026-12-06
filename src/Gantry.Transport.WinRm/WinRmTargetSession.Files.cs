@@ -35,6 +35,7 @@ internal sealed partial class WinRmTargetSession
     public async ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content,
         CancellationToken cancellationToken = default)
     {
+        ValidateFileSize(content);
         var path = await WindowsAbsolutePathAsync(stagedPath, cancellationToken, file: true).ConfigureAwait(false);
         var directory = ShellProtocol.QuotePowerShell(StagingDirectory(path));
         // Like SSH's Windows file operations, staging requires a trusted parent directory.
@@ -61,8 +62,11 @@ internal sealed partial class WinRmTargetSession
     {
         if (expected?.Sha256 is { } digest && (digest.Length != 64 || !digest.All(char.IsAsciiHexDigit)))
             throw new ArgumentException("Expected a SHA-256 digest.", nameof(expected));
-        var command = WindowsFileCommands.WindowsPublishCommand(
-            await WindowsPathAsync(stagedPath, cancellationToken, file: true).ConfigureAwait(false),
+        var source = await WindowsAbsolutePathAsync(stagedPath, cancellationToken, file: true).ConfigureAwait(false);
+        if (backup)
+            _ = StagingDirectory(source);
+        var command = WindowsPublishCommand(
+            ShellProtocol.QuotePowerShell(source),
             await WindowsPathAsync(destinationPath, cancellationToken, file: true).ConfigureAwait(false),
             expected, preserveStagedAccess, backup);
         var result = await ExecuteFileAsync(command, cancellationToken).ConfigureAwait(false);
@@ -77,13 +81,22 @@ internal sealed partial class WinRmTargetSession
     {
         var path = await WindowsAbsolutePathAsync(stagedPath, cancellationToken, file: true).ConfigureAwait(false);
         var directory = ShellProtocol.QuotePowerShell(StagingDirectory(path));
-        await RequireFileCommandAsync(WindowsFileCommands.DeleteStagedFileCommand(directory,
-            ShellProtocol.QuotePowerShell(path)), cancellationToken).ConfigureAwait(false);
+        await RequireFileCommandAsync(DeleteStagedFileCommand(directory), cancellationToken)
+            .ConfigureAwait(false);
     }
+
+    internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected,
+        bool preserveStagedAccess = false, bool backup = false) =>
+        WindowsFileCommands.WindowsPublishCommand(source, destination, expected, preserveStagedAccess, backup,
+            backupInStage: true);
+
+    internal static ShellCommand DeleteStagedFileCommand(string directory) =>
+        WindowsFileCommands.DeleteWinRmStagedFileCommand(directory);
 
     public async ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content,
         CancellationToken cancellationToken = default)
     {
+        ValidateFileSize(content);
         // Use a single absolute destination for the stage and publication.
         var destination = await WindowsAbsolutePathAsync(path, cancellationToken, file: true).ConfigureAwait(false);
         var staged = await GetFileStagePathAsync(destination, Guid.NewGuid(), cancellationToken).ConfigureAwait(false);
@@ -199,6 +212,12 @@ internal sealed partial class WinRmTargetSession
         return directory;
     }
 
+    private static void ValidateFileSize(ReadOnlyMemory<byte> content)
+    {
+        if (content.Length > MaxFileSize)
+            throw new IOException("WinRM file exceeds the configured size limit.");
+    }
+
     private async ValueTask<string> WindowsAbsolutePathAsync(string path, CancellationToken token, bool file = false)
     {
         token.ThrowIfCancellationRequested();
@@ -230,6 +249,8 @@ internal sealed partial class WinRmTargetSession
             throw new NotSupportedException("Windows file operations require a drive-qualified path.");
         if (path.Any(char.IsControl) || path.Split('\\').Contains(".."))
             throw new IOException("Could not resolve the Windows file path.");
+        if (file && path[(path.LastIndexOf('\\') + 1)..] is "" or ".")
+            throw new ArgumentException("The path must name a file.", nameof(path));
         return path;
     }
 

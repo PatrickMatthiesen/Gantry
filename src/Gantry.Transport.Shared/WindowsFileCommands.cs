@@ -61,7 +61,7 @@ internal static class WindowsFileCommands
             """));
 
     internal static ShellCommand WindowsPublishCommand(string source, string destination, FileRevision? expected,
-        bool preserveStagedAccess = false, bool backup = false) =>
+        bool preserveStagedAccess = false, bool backup = false, bool backupInStage = false) =>
         new(WindowsScript($$"""
             {{WindowsPathGuard}}
             $source = Get-GantryFullPath {{source}}
@@ -79,6 +79,7 @@ internal static class WindowsFileCommands
                 try { $locked = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
                 catch [Threading.AbandonedMutexException] { $locked = $true }
                 if (!$locked) { throw 'Could not lock the destination directory.' }
+                {{(backup && backupInStage ? WindowsWinRmBackupGuard : "")}}
                 $sourceItem = Get-Item -LiteralPath $source -Force
                 $target = $null
                 try { $target = Get-Item -LiteralPath $destination -Force }
@@ -99,7 +100,7 @@ internal static class WindowsFileCommands
                     try { [Gantry.AtomicFile]::SetInheritedDacl($source, $file.SafeFileHandle) }
                     finally { $file.Dispose() }
                     """)}}
-                {{(backup ? WindowsBackupFile : "")}}
+                {{(backup ? WindowsBackupFile(backupInStage) : "")}}
                 # REPLACE_EXISTING, without COPY_ALLOWED. This renames the staged file with its own DACL.
                 if (![Gantry.AtomicFile]::Move($source, $destination, 1)) {
                     throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
@@ -111,13 +112,28 @@ internal static class WindowsFileCommands
             }
             """));
 
-    private static string WindowsBackupFile => $$"""
+    private static string WindowsWinRmBackupGuard => $$"""
+        {{WindowsDirectoryWalk}}
+        {{WindowsStageDirectoryGuard}}
+        $backupDirectory = [IO.Path]::GetDirectoryName($source)
+        Assert-GantryStageDirectory $backupDirectory
+        if ([IO.Path]::GetFileName($source) -cne 'file' -or
+            ![string]::Equals([IO.Path]::GetPathRoot($source), [IO.Path]::GetPathRoot($destination), [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Backup requires a private staging file on the destination volume.'
+        }
+        if (Walk-GantryDirectory $backupDirectory $false) { throw 'The staging directory must exist.' }
+        if (Walk-GantryDirectory $parent $false) { throw 'The backup parent must exist.' }
+        """;
+
+    private static string WindowsBackupFile(bool backupInStage) => $$"""
         if ($sourceItem.Attributes -band [IO.FileAttributes]::ReadOnly) {
             throw 'Backup publication requires a writable staged file.'
         }
         if ($null -ne $target) {
-            {{WindowsDirectoryWalk}}
-            if (Walk-GantryDirectory $parent $false) { throw 'The backup parent must exist.' }
+            {{(backupInStage ? "" : $$"""
+                {{WindowsDirectoryWalk}}
+                if (Walk-GantryDirectory $parent $false) { throw 'The backup parent must exist.' }
+                """)}}
             $backup = $destination + '.bak'
             function Assert-GantryBackupPath([string] $path, [bool] $required) {
                 $item = Find-GantryItem $path
@@ -129,12 +145,18 @@ internal static class WindowsFileCommands
             }
             Assert-GantryBackupPath $destination $true
             Assert-GantryBackupPath $backup $false
-            $backupDirectory = [IO.Path]::Combine($parent, '.gantry-backup-' + [Guid]::NewGuid().ToString('N'))
-            $backupStage = [IO.Path]::Combine($backupDirectory, 'file')
-            $current = [Security.Principal.WindowsIdentity]::GetCurrent()
-            try { [Gantry.AtomicFile]::CreatePrivateDirectory($backupDirectory, $current.User.Value) }
-            finally { $current.Dispose() }
-            try {
+            {{(backupInStage ? """
+                # The controller knows this path even if the file channel is forcibly closed.
+                # DeleteStagedFileAsync owns cleanup; it also runs after a failed publication.
+                $backupStage = [IO.Path]::Combine($backupDirectory, 'backup')
+                """ : """
+                $backupDirectory = [IO.Path]::Combine($parent, '.gantry-backup-' + [Guid]::NewGuid().ToString('N'))
+                $backupStage = [IO.Path]::Combine($backupDirectory, 'file')
+                $current = [Security.Principal.WindowsIdentity]::GetCurrent()
+                try { [Gantry.AtomicFile]::CreatePrivateDirectory($backupDirectory, $current.User.Value) }
+                finally { $current.Dispose() }
+                try {
+                """)}}
                 # Require the complete security descriptor, including the audit ACL.
                 # If copying or reading it needs privileges we do not have, fail before publication.
                 $acl = Get-Acl -LiteralPath $destination -Audit -WarningAction Stop
@@ -164,13 +186,15 @@ internal static class WindowsFileCommands
                 if (![Gantry.AtomicFile]::Move($backupStage, $backup, 1)) {
                     throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
                 }
-            } finally {
-                if ([IO.File]::Exists($backupStage)) {
-                    [IO.File]::SetAttributes($backupStage, [IO.FileAttributes]::Normal)
-                    [IO.File]::Delete($backupStage)
+            {{(backupInStage ? "" : """
+                } finally {
+                    if ([IO.File]::Exists($backupStage)) {
+                        [IO.File]::SetAttributes($backupStage, [IO.FileAttributes]::Normal)
+                        [IO.File]::Delete($backupStage)
+                    }
+                    [IO.Directory]::Delete($backupDirectory, $false)
                 }
-                [IO.Directory]::Delete($backupDirectory, $false)
-            }
+                """)}}
         }
         """;
 
@@ -372,6 +396,39 @@ internal static class WindowsFileCommands
                 [IO.Directory]::Delete({{path}}, $false)
             }
             """));
+
+    internal static ShellCommand DeleteWinRmStagedFileCommand(string path) => new(WindowsScript($$"""
+            {{WindowsPathGuard}}
+            {{WindowsDirectoryWalk}}
+            {{WindowsStageDirectoryGuard}}
+            $directory = Get-GantryFullPath {{path}}
+            Assert-GantryStageDirectory $directory
+            if (Walk-GantryDirectory $directory $false) { return }
+            $file = [IO.Path]::Combine($directory, 'file')
+            $backupStage = [IO.Path]::Combine($directory, 'backup')
+            foreach ($path in @($file, $backupStage)) {
+                $item = Find-GantryItem $path
+                if ($null -ne $item -and ($item -isnot [IO.FileInfo] -or
+                    ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+                    throw 'Invalid staging file.'
+                }
+            }
+            $backupItem = Find-GantryItem $backupStage
+            if ($null -ne $backupItem) {
+                if ($backupItem.IsReadOnly) { $backupItem.IsReadOnly = $false }
+                [IO.File]::Delete($backupStage)
+            }
+            [IO.File]::Delete($file)
+            [IO.Directory]::Delete($directory, $false)
+            """));
+
+    private const string WindowsStageDirectoryGuard = """
+        function Assert-GantryStageDirectory([string] $directory) {
+            if ([IO.Path]::GetFileName($directory) -cnotmatch '^\.gantry-[0-9a-fA-F]{32}$') {
+                throw 'Invalid staging directory.'
+            }
+        }
+        """;
 
     private const string WindowsPathGuard = """
         function Get-GantryFullPath([string] $path) {

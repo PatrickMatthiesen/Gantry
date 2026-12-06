@@ -5,16 +5,17 @@ using System.Xml;
 using System.Security.Cryptography;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 
 namespace PSWSMan.Lib;
 
 /// <summary>One rsp:Stream element of a Receive response.</summary>
 /// <param name="Name">The name of the stream, e.g. stdout.</param>
 /// <param name="Data">The decoded bytes of the chunk.</param>
-public sealed record WSManStreamChunk(string Name, byte[] Data);
+internal sealed record WSManStreamChunk(string Name, byte[] Data);
 
 /// <summary>The response to a WinRS Receive request.</summary>
-public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
+internal sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
 {
     /// <summary>The state URI of the command, if returned, see <see cref="CommandState"/> for known values.</summary>
     public string? State { get; }
@@ -34,10 +35,14 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
 
     /// <inheritdoc />
     public static WSManReceiveResponse Parse(ReadOnlySpan<byte> data, Guid? relatesTo = null)
+        => Parse(data, relatesTo, null);
+
+    /// <summary>Parses a Receive response and checks the command identifier when provided.</summary>
+    public static WSManReceiveResponse Parse(ReadOnlySpan<byte> data, Guid? relatesTo, Guid? expectedCommandId)
     {
         // Read stream content directly into mutable bytes, without creating an XML
         // tree or string containing the base64 file payload.
-        if (data.IsEmpty || data.Length > 150 * 1024)
+        if (data.IsEmpty || data.Length > WSManEnvelope.MaxEnvelopeSize)
             throw new WSManProtocolException("Invalid WSMan response envelope size.");
         List<WSManStreamChunk> chunks = new();
         byte[] buffer = new byte[data.Length];
@@ -48,24 +53,14 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
                 fixed (byte* ptr = data)
                 {
                     using UnmanagedMemoryStream stream = new(ptr, data.Length);
-                    using XmlReader reader = XmlReader.Create(stream, new XmlReaderSettings
-                    {
-                        DtdProcessing = DtdProcessing.Prohibit,
-                        XmlResolver = null,
-                        IgnoreWhitespace = true,
-                        MaxCharactersInDocument = 150 * 1024
-                    });
+                    using XmlReader reader = WSManEnvelope.CreateBoundedReader(stream);
                     reader.MoveToContent();
                     reader.ReadStartElement("Envelope", WSManNamespace.s.NamespaceName);
                     reader.MoveToContent();
                     if (!reader.IsStartElement("Header", WSManNamespace.s.NamespaceName))
                         throw new WSManProtocolException("Missing WSMan response header.");
                     var header = (XElement)XNode.ReadFrom(reader);
-                    var action = header.Element(WSManNamespace.wsa + "Action")?.Value;
-                    if (relatesTo is not null &&
-                        (header.Element(WSManNamespace.wsa + "RelatesTo") is not { } related ||
-                         WSManEnvelope.ParseUuid(related.Value) != relatesTo))
-                        throw new WSManProtocolException("WSMan response correlation mismatch.");
+                    string action = WSManEnvelope.ParseHeader(header, relatesTo);
 
                     reader.MoveToContent();
                     reader.ReadStartElement("Body", WSManNamespace.s.NamespaceName);
@@ -74,18 +69,9 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
                     {
                         if (!reader.IsStartElement("Fault", WSManNamespace.s.NamespaceName))
                             throw new WSManProtocolException("Missing WSMan fault.");
-                        int? code = null;
-                        using (var fault = reader.ReadSubtree())
-                        {
-                            while (fault.Read())
-                            {
-                                if (fault.IsStartElement("WSManFault", WSManNamespace.wsmanfault.NamespaceName) &&
-                                    uint.TryParse(fault.GetAttribute("Code"), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed))
-                                    code = unchecked((int)parsed);
-                            }
-                        }
-
-                        throw new WSManFault("Received a WSMan fault.", null, null, null, null, code, null, null);
+                        var fault = (XElement)XNode.ReadFrom(reader);
+                        ReadEnvelopeEnd(reader);
+                        throw WSManFault.FromPayload(new XElement(WSManNamespace.s + "Body", fault));
                     }
                     if (action != WSManAction.ReceiveResponse)
                         throw new WSManProtocolException("Unexpected WSMan response action.");
@@ -104,6 +90,7 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
                                 if (name is not ("stdout" or "stderr"))
                                     throw new WSManProtocolException("Unexpected WinRS stream.");
 
+                                ValidateCommandId(reader.GetAttribute("CommandId"), expectedCommandId);
                                 int length = 0;
                                 int read;
                                 do
@@ -118,27 +105,29 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
                             }
                             else if (reader.IsStartElement("CommandState", WSManNamespace.rsp.NamespaceName))
                             {
+                                if (state is not null)
+                                    throw new WSManProtocolException("Duplicate WinRS command state.");
                                 var command = (XElement)XNode.ReadFrom(reader);
-                                state = command.Attribute("State")?.Value;
-                                var raw = command.Element(WSManNamespace.rsp + "ExitCode")?.Value;
-                                if (!string.IsNullOrWhiteSpace(raw))
+                                ValidateCommandId((string?)command.Attribute("CommandId"), expectedCommandId);
+                                state = (string?)command.Attribute("State");
+                                if (state is not (CommandState.Done or CommandState.Pending or CommandState.Running))
+                                    throw new WSManProtocolException("Invalid WinRS command state.");
+                                XElement? raw = WSManEnvelope.OptionalElement(command, WSManNamespace.rsp + "ExitCode");
+                                if (command.Elements().Count() != (raw is null ? 0 : 1))
+                                    throw new WSManProtocolException("Unexpected WinRS command state content.");
+                                if (raw is not null)
                                 {
-                                    if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var exit))
+                                    if (!int.TryParse(WSManEnvelope.Scalar(raw), NumberStyles.Integer, CultureInfo.InvariantCulture, out var exit))
                                         throw new WSManProtocolException("Invalid WinRS exit status.");
                                     exitCode = exit;
                                 }
                             }
                             else
-                                reader.Skip();
+                                throw new WSManProtocolException("Unexpected WinRS ReceiveResponse element.");
                         }
                         reader.ReadEndElement();
                     }
-                    reader.MoveToContent();
-                    reader.ReadEndElement(); // Body
-                    reader.MoveToContent();
-                    reader.ReadEndElement(); // Envelope
-                    if (reader.MoveToContent() != XmlNodeType.None)
-                        throw new WSManProtocolException("Unexpected content after WSMan envelope.");
+                    ReadEnvelopeEnd(reader);
 
                     return new(state, exitCode, chunks);
                 }
@@ -148,7 +137,7 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
         {
             foreach (var chunk in chunks)
                 CryptographicOperations.ZeroMemory(chunk.Data);
-            if (error is WSManFault)
+            if (error is WSManFault or WSManProtocolException)
                 throw;
             // Never expose XML parser details or server data.
             throw new WSManProtocolException("Invalid WinRS Receive response.");
@@ -157,5 +146,30 @@ public sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
         {
             CryptographicOperations.ZeroMemory(buffer);
         }
+    }
+
+    private static void ValidateCommandId(string? value, Guid? expected)
+    {
+        // CommandId is absent for shell-level output, but is mandatory for
+        // output or status pertaining to a command.
+        Guid? actual = value is null ? null : WSManEnvelope.ParseUuid(value);
+        if (expected is not null && actual != expected)
+            throw new WSManProtocolException("WinRS command identifier mismatch.");
+    }
+
+    private static void ReadEnvelopeEnd(XmlReader reader)
+    {
+        reader.MoveToContent();
+        if (reader.NodeType != XmlNodeType.EndElement || reader.LocalName != "Body" ||
+            reader.NamespaceURI != WSManNamespace.s.NamespaceName)
+            throw new WSManProtocolException("Invalid WSMan body structure.");
+        reader.ReadEndElement();
+        reader.MoveToContent();
+        if (reader.NodeType != XmlNodeType.EndElement || reader.LocalName != "Envelope" ||
+            reader.NamespaceURI != WSManNamespace.s.NamespaceName)
+            throw new WSManProtocolException("Invalid WSMan envelope structure.");
+        reader.ReadEndElement();
+        if (reader.MoveToContent() != XmlNodeType.None)
+            throw new WSManProtocolException("Unexpected content after WSMan envelope.");
     }
 }

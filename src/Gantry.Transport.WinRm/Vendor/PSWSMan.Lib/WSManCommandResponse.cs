@@ -1,10 +1,11 @@
 using System;
+using System.Linq;
 using System.Xml.Linq;
 
 namespace PSWSMan.Lib;
 
 /// <summary>The response to a WinRS Command request.</summary>
-public sealed class WSManCommandResponse : IWSManPayload<WSManCommandResponse>
+internal sealed class WSManCommandResponse : IWSManPayload<WSManCommandResponse>
 {
     /// <summary>The identifier of the command that was started.</summary>
     public Guid CommandId { get; }
@@ -19,9 +20,11 @@ public sealed class WSManCommandResponse : IWSManPayload<WSManCommandResponse>
     {
         XElement body = WSManEnvelope.Parse(data, relatesTo, WSManAction.CommandResponse);
 
-        Guid commandId = WSManEnvelope.ParseUuid(body.Element(WSManNamespace.rsp + "CommandResponse")
-            ?.Element(WSManNamespace.rsp + "CommandId")?.Value
-            ?? throw new WSManProtocolException("CommandResponse is missing the rsp:CommandId element"));
+        XElement command = WSManEnvelope.RequireElement(body, WSManNamespace.rsp + "CommandResponse");
+        XElement id = WSManEnvelope.RequireElement(command, WSManNamespace.rsp + "CommandId");
+        if (body.Elements().Count() != 1 || command.Elements().Count() != 1)
+            throw new WSManProtocolException("Invalid WinRS CommandResponse body.");
+        Guid commandId = WSManEnvelope.ParseUuid(WSManEnvelope.Scalar(id));
 
         return new(commandId);
     }

@@ -156,7 +156,7 @@ WinRM supports direct Windows targets. SSH proxy configuration does not apply to
 
 The transport sets the process-wide `System.Net.Security.UseManagedNtlm` switch on Linux. Set the same switch before any other .NET NTLM client starts if the host also uses NTLM outside Gantry. On Windows, the runtime uses Windows authentication. WinRM uses separate PowerShell shells for commands and file operations. Cancellation closes the affected shell after bounded attempts to signal and delete it. If the network is unavailable, the server controls when the abandoned shell expires.
 
-WinRM sends and receives file contents in chunks. Each command output stream has a 64 MiB limit, which allows file reads of just under 48 MiB after base64 encoding and framing.
+WinRM sends and receives file contents in chunks. Files are limited to 47 MiB for both reads and writes. Command output streams have a 64 MiB limit.
 
 ### APT package management
 

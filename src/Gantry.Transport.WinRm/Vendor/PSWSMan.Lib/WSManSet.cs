@@ -5,7 +5,7 @@ using System.Xml.Linq;
 namespace PSWSMan.Lib;
 
 /// <summary>The base class for a WSMan set of named values in the message header.</summary>
-public abstract class WSManSet
+internal abstract class WSManSet
 {
     private readonly string _label;
     private readonly string _valueLabel;
@@ -81,7 +81,7 @@ public abstract class WSManSet
 }
 
 /// <summary>A wsman:SelectorSet used to identify a specific resource instance.</summary>
-public sealed class SelectorSet : WSManSet
+internal sealed class SelectorSet : WSManSet
 {
     /// <summary>Creates an empty selector set.</summary>
     public SelectorSet() : base("SelectorSet", "Selector", false)
@@ -92,7 +92,7 @@ public sealed class SelectorSet : WSManSet
 }
 
 /// <summary>A wsman:OptionSet used to pass extra options with a request.</summary>
-public sealed class OptionSet : WSManSet
+internal sealed class OptionSet : WSManSet
 {
     /// <summary>Creates an empty option set.</summary>
     public OptionSet() : base("OptionSet", "Option", true)

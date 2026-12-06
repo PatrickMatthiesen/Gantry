@@ -81,10 +81,35 @@ public sealed class WindowsWinRmIntegrationTests
                 await session.DeleteStagedFileAsync(stage, token);
             }
             Assert.Null(await session.StatAsync(stage, token));
+            Assert.Null(await session.StatAsync(stage[..stage.LastIndexOf('\\')], token));
+            Assert.Equal("0", (await Run($$"""
+                @(Get-ChildItem -LiteralPath {{Literal(directory)}} -Force -Filter '.gantry-*').Count
+                """)).StandardOutput.Trim());
             Assert.Equal("True", await HasInheritedUsersRule(path));
             Assert.Equal(payload, (await session.ReadFileAsync(path, token))!.Value.ToArray());
             Assert.Equal(original, (await session.ReadFileAsync(path + ".bak", token))!.Value.ToArray());
             Assert.Equal(payload.LongLength, (await session.StatAsync(path, token))!.Length);
+
+            // Model a leftover backup copy in the controller-known stage after an interrupted publication.
+            var interruptedStage = await session.GetFileStagePathAsync(path, Guid.NewGuid(), token);
+            var interruptedDirectory = interruptedStage[..interruptedStage.LastIndexOf('\\')];
+            var backupStage = interruptedDirectory + @"\backup";
+            await session.StageFileAsync(interruptedStage, original, token);
+            try
+            {
+                await Run($$"""
+                    [IO.File]::Copy({{Literal(path)}}, {{Literal(backupStage)}}, $false)
+                    (Get-Item -LiteralPath {{Literal(backupStage)}}).IsReadOnly = $true
+                    """);
+                Assert.Equal(payload, (await session.ReadFileAsync(backupStage, token))!.Value.ToArray());
+            }
+            finally
+            {
+                await session.DeleteStagedFileAsync(interruptedStage, token);
+            }
+            Assert.Null(await session.StatAsync(interruptedDirectory, token));
+            await session.DeleteStagedFileAsync(interruptedStage, token);
+            Assert.Equal(original, (await session.ReadFileAsync(path + ".bak", token))!.Value.ToArray());
 
             using (var secret = await session.ReadSecretFileAsync(path, token))
             {

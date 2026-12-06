@@ -117,6 +117,9 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          function Write-TestEnvironment([string] $name, [string] $value) {
+            [IO.File]::AppendAllText($env:GITHUB_ENV, "$name=$value`n", [Text.UTF8Encoding]::new($false))
+          }
           Start-Service WinRM
 
           # Remove any inherited listeners. Do not enable HTTP, Basic, CredSSP,
@@ -128,12 +131,13 @@ jobs:
           Set-Item WSMan:\localhost\Service\Auth\Negotiate -Value $true
           Set-Item WSMan:\localhost\Service\IPv4Filter -Value '127.0.0.1'
           Set-Item WSMan:\localhost\Service\IPv6Filter -Value ''
-          Get-NetFirewallRule -Name 'WINRM*' | Disable-NetFirewallRule
+          $existingRules = @(Get-NetFirewallRule -Name 'WINRM*' -ErrorAction SilentlyContinue)
+          if ($existingRules.Count -gt 0) { $existingRules | Disable-NetFirewallRule }
           New-NetFirewallRule -Name 'GantryWinRmLoopback' -DisplayName 'Gantry WinRM loopback' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1 | Out-Null
 
           $certificate = New-SelfSignedCertificate -Type SSLServerAuthentication -DnsName localhost `
             -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(2)
-          "GANTRY_TEST_WINRM_CERT_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_THUMBPRINT' $certificate.Thumbprint
           $hasher = [Security.Cryptography.SHA256]::Create()
           try { $sha256 = [BitConverter]::ToString($hasher.ComputeHash($certificate.RawData)).Replace('-', '') }
           finally { $hasher.Dispose() }
@@ -154,14 +158,15 @@ jobs:
           $bytes = New-Object byte[] 32
           try { $random.GetBytes($bytes) }
           finally { $random.Dispose() }
-          $password = 'Gantry!aA1' + [Convert]::ToBase64String($bytes)
+          try { $password = 'Gantry!aA1' + [Convert]::ToBase64String($bytes) }
+          finally { [Array]::Clear($bytes, 0, $bytes.Length) }
           Write-Output "::add-mask::$password"
-          "GANTRY_TEST_WINRM_USER=$($administrator.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_USER' $administrator.Name
           Set-LocalUser -Name $administrator.Name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
           Enable-LocalUser -Name $administrator.Name
-          "GANTRY_TEST_WINRM_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "GANTRY_TEST_WINRM_DOMAIN=$env:COMPUTERNAME" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "GANTRY_TEST_WINRM_CERT_SHA256=$sha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_PASSWORD' $password
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_DOMAIN' $env:COMPUTERNAME
+          Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_SHA256' $sha256
       - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm"
       - name: Remove test listener and disable ephemeral credentials
         if: always()

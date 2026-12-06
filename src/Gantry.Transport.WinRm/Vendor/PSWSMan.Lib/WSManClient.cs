@@ -7,7 +7,7 @@ using System.Xml.Linq;
 namespace PSWSMan.Lib;
 
 /// <summary>Builds WSMan request envelopes.</summary>
-public class WSManClient
+internal class WSManClient
 {
     private static readonly XmlWriterSettings s_writerSettings = new()
     {

@@ -1,10 +1,11 @@
 using System;
+using System.Linq;
 using System.Xml.Linq;
 
 namespace PSWSMan.Lib;
 
 /// <summary>The response to a WinRS shell Create request.</summary>
-public sealed class WSManCreateResponse : IWSManPayload<WSManCreateResponse>
+internal sealed class WSManCreateResponse : IWSManPayload<WSManCreateResponse>
 {
     /// <summary>The selectors that identify the created shell.</summary>
     public SelectorSet Selectors { get; }
@@ -27,18 +28,38 @@ public sealed class WSManCreateResponse : IWSManPayload<WSManCreateResponse>
     {
         XElement body = WSManEnvelope.Parse(data, relatesTo, WSManAction.CreateResponse);
 
-        XElement selectors = body.Element(WSManNamespace.wst + "ResourceCreated")
-            ?.Element(WSManNamespace.wsa + "ReferenceParameters")
-            ?.Element(WSManNamespace.wsman + "SelectorSet")
-            ?? throw new WSManProtocolException("CreateResponse is missing the wsman:SelectorSet element");
+        XElement created = WSManEnvelope.RequireElement(body, WSManNamespace.wst + "ResourceCreated");
+        XElement reference = WSManEnvelope.RequireElement(created, WSManNamespace.wsa + "ReferenceParameters");
+        string resourceUri = WSManEnvelope.Scalar(WSManEnvelope.RequireElement(reference, WSManNamespace.wsman + "ResourceURI"));
+        if (resourceUri != WSManNamespace.rsp.NamespaceName + "/cmd")
+            throw new WSManProtocolException("Unexpected WinRS resource URI.");
 
-        XElement shell = body.Element(WSManNamespace.rsp + "Shell")
-            ?? throw new WSManProtocolException("CreateResponse is missing the rsp:Shell element");
-        Guid shellId = WSManEnvelope.ParseUuid(shell.Element(WSManNamespace.rsp + "ShellId")?.Value
-            ?? throw new WSManProtocolException("CreateResponse is missing the rsp:ShellId element"));
-        string resourceUri = shell.Element(WSManNamespace.rsp + "ResourceUri")?.Value
-            ?? throw new WSManProtocolException("CreateResponse is missing the rsp:ResourceUri element");
+        XElement selectors = WSManEnvelope.RequireElement(reference, WSManNamespace.wsman + "SelectorSet");
+        WSManEnvelope.RequireContainer(selectors);
+        XElement[] entries = selectors.Elements().ToArray();
+        if (entries.Length != 1 || entries[0].Name != WSManNamespace.wsman + "Selector" ||
+            !string.Equals((string?)entries[0].Attribute("Name"), "ShellId", StringComparison.OrdinalIgnoreCase))
+            throw new WSManProtocolException("Invalid WinRS shell selector.");
 
-        return new(new SelectorSet(selectors), shellId, resourceUri);
+        string selectorValue = WSManEnvelope.Scalar(entries[0]);
+        Guid shellId = WSManEnvelope.ParseUuid(selectorValue);
+
+        XElement? shell = WSManEnvelope.OptionalElement(body, WSManNamespace.rsp + "Shell");
+        if (body.Elements().Count() != (shell is null ? 1 : 2))
+            throw new WSManProtocolException("Invalid WinRS CreateResponse body.");
+        if (shell is not null)
+        {
+            XElement? id = WSManEnvelope.OptionalElement(shell, WSManNamespace.rsp + "ShellId");
+            XElement? uri = WSManEnvelope.OptionalElement(shell, WSManNamespace.rsp + "ResourceUri");
+            if (id is not null && WSManEnvelope.ParseUuid(WSManEnvelope.Scalar(id)) != shellId)
+                throw new WSManProtocolException("WinRS shell identifier mismatch.");
+            if (uri is not null && WSManEnvelope.Scalar(uri) != resourceUri)
+                throw new WSManProtocolException("WinRS shell resource URI mismatch.");
+        }
+
+        // Copy only the validated selector, not arbitrary response attributes.
+        SelectorSet result = new();
+        result.Add((string)entries[0].Attribute("Name")!, selectorValue);
+        return new(result, shellId, resourceUri);
     }
 }

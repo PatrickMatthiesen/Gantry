@@ -6,7 +6,7 @@ using System.Xml.Linq;
 namespace PSWSMan.Lib;
 
 /// <summary>Builds WinRS (Windows Remote Shell) messages on top of a <see cref="WSManClient"/>.</summary>
-public class WinRSClient
+internal class WinRSClient
 {
     private readonly WSManClient _wsman;
 

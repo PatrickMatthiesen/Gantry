@@ -3,7 +3,7 @@ using System;
 namespace PSWSMan.Lib;
 
 /// <summary>An exception raised when a WSMan response is malformed or not what was expected.</summary>
-public class WSManProtocolException : WSManException
+internal class WSManProtocolException : WSManException
 {
     /// <summary>Creates a new WSMan protocol exception.</summary>
     public WSManProtocolException() { }

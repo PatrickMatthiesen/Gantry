@@ -1,7 +1,7 @@
 namespace PSWSMan.Lib;
 
 /// <summary>The signal code URIs that can be sent to a WinRS shell or command.</summary>
-public static class SignalCode
+internal static class SignalCode
 {
     /// <summary>Sends a Ctrl+C to the command.</summary>
     public const string CtrlC = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/signal/ctrl_c";

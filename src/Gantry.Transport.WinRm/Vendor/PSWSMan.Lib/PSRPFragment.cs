@@ -10,7 +10,7 @@ using System.Xml.Linq;
 namespace PSWSMan.Lib;
 
 /// <summary>Known PSRP message types, see MS-PSRP 2.2.1.</summary>
-public static class PSRPMessageType
+internal static class PSRPMessageType
 {
     /// <summary>SESSION_CAPABILITY, the first message each side sends to open a runspace pool.</summary>
     public const int SessionCapability = 0x00010002;
@@ -29,7 +29,7 @@ public static class PSRPMessageType
 }
 
 /// <summary>Reads the fragment framing of a PSRP data stream, see MS-PSRP 2.2.4.</summary>
-public static class PSRPFragment
+internal static class PSRPFragment
 {
     // ObjectId (8) FragmentId (8) Flags (1) BlobLength (4), big endian.
     private const int HeaderLength = 21;
@@ -120,7 +120,7 @@ public static class PSRPFragment
 }
 
 /// <summary>Reads PSRP messages, see MS-PSRP 2.2.1.</summary>
-public static class PSRPMessage
+internal static class PSRPMessage
 {
     // Destination (4) MessageType (4) RPID (16) PID (16).
     private const int HeaderLength = 40;
@@ -146,19 +146,14 @@ public static class PSRPMessage
         XElement obj;
         try
         {
-            if (data.IsEmpty || data.Length > 150 * 1024)
+            if (data.IsEmpty || data.Length > WSManEnvelope.MaxEnvelopeSize)
                 throw new FormatException("Invalid SESSION_CAPABILITY message size.");
             unsafe
             {
                 fixed (byte* ptr = data)
                 {
                     using var stream = new UnmanagedMemoryStream(ptr, data.Length);
-                    using var reader = XmlReader.Create(stream, new XmlReaderSettings
-                    {
-                        DtdProcessing = DtdProcessing.Prohibit,
-                        XmlResolver = null,
-                        MaxCharactersInDocument = 150 * 1024
-                    });
+                    using var reader = WSManEnvelope.CreateBoundedReader(stream);
                     obj = XElement.Load(reader);
                     if (reader.MoveToContent() != XmlNodeType.None)
                         throw new FormatException("Unexpected content after SESSION_CAPABILITY XML.");
@@ -170,10 +165,12 @@ public static class PSRPMessage
             throw new FormatException("The SESSION_CAPABILITY message is not valid XML.");
         }
 
-        string? rawVersion = obj.Descendants()
-            .FirstOrDefault(e => e.Name.LocalName == "Version" && (string?)e.Attribute("N") == "protocolversion")
-            ?.Value;
-        return Version.TryParse(rawVersion, out Version? version)
+        XElement[] versions = obj.Descendants()
+            .Where(e => e.Name.LocalName == "Version" && (string?)e.Attribute("N") == "protocolversion")
+            .Take(2).ToArray();
+        if (versions.Length != 1 || versions[0].HasElements)
+            throw new FormatException("Invalid SESSION_CAPABILITY protocol version.");
+        return Version.TryParse(versions[0].Value, out Version? version)
             ? version
             : throw new FormatException("Invalid SESSION_CAPABILITY protocol version.");
     }

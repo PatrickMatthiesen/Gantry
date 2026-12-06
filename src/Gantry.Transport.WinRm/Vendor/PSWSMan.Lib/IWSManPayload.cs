@@ -4,7 +4,7 @@ namespace PSWSMan.Lib;
 
 /// <summary>Defines a WSMan payload type that can be parsed from a raw response.</summary>
 /// <typeparam name="TSelf">The payload type that is parsed.</typeparam>
-public interface IWSManPayload<TSelf> where TSelf : IWSManPayload<TSelf>
+internal interface IWSManPayload<TSelf> where TSelf : IWSManPayload<TSelf>
 {
     /// <summary>Parses a raw WSMan response into this payload type.</summary>
     /// <param name="data">The raw response from the server.</param>

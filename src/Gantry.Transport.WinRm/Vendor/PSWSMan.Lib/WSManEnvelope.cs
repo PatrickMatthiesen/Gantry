@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -8,44 +9,52 @@ namespace PSWSMan.Lib;
 /// <summary>Helpers for parsing and validating the common parts of a WSMan response envelope.</summary>
 internal static class WSManEnvelope
 {
+    internal const int MaxEnvelopeSize = 150 * 1024;
+    private const int MaxXmlDepth = 64;
+
     private static readonly XmlReaderSettings s_readerSettings = new()
     {
         DtdProcessing = DtdProcessing.Prohibit,
         XmlResolver = null,
         IgnoreWhitespace = true,
-        MaxCharactersInDocument = 150 * 1024,
+        MaxCharactersInDocument = MaxEnvelopeSize,
     };
 
+    // Check depth before building any XML tree or decoding stream data. The first
+    // pass never reads node values, so it does not create a string of stream data.
+    internal static XmlReader CreateBoundedReader(Stream stream)
+    {
+        using (XmlReader check = XmlReader.Create(stream, s_readerSettings))
+        {
+            while (check.Read())
+            {
+                if (check.Depth > MaxXmlDepth)
+                    throw new XmlException("XML depth exceeds the protocol limit.");
+            }
+        }
+
+        stream.Position = 0;
+        return XmlReader.Create(stream, s_readerSettings);
+    }
+
     /// <summary>Parses a raw WSMan response and validates the common header values.</summary>
-    /// <param name="data">The raw response from the server.</param>
-    /// <param name="relatesTo">The MessageId of the request, if set the response RelatesTo must match it.</param>
-    /// <param name="expectedAction">The wsa:Action URI expected, if set the response action must match it.</param>
-    /// <returns>The s:Body element of the response.</returns>
-    /// <exception cref="WSManFault">The server returned a WSMan fault.</exception>
-    /// <exception cref="WSManProtocolException">
-    /// The response was not valid XML, was not the expected message, or did not relate to the request.
-    /// </exception>
     public static XElement Parse(
         ReadOnlySpan<byte> data,
         Guid? relatesTo = null,
         string? expectedAction = null)
     {
-        if (data.IsEmpty || data.Length > 150 * 1024)
-        {
+        if (data.IsEmpty || data.Length > MaxEnvelopeSize)
             throw new WSManProtocolException("Invalid WSMan response envelope size.");
-        }
 
         XElement envelope;
         try
         {
-            // There is no XmlReader that can read from a span so pin the data and read it as a stream, the parsing
-            // is synchronous so the pin is released once the envelope has been loaded.
             unsafe
             {
                 fixed (byte* ptr = data)
                 {
                     using UnmanagedMemoryStream stream = new(ptr, data.Length);
-                    using XmlReader reader = XmlReader.Create(stream, s_readerSettings);
+                    using XmlReader reader = CreateBoundedReader(stream);
                     envelope = XElement.Load(reader);
                     if (reader.MoveToContent() != XmlNodeType.None)
                         throw new WSManProtocolException("Unexpected content after WSMan envelope.");
@@ -60,51 +69,69 @@ internal static class WSManEnvelope
         if (envelope.Name != WSManNamespace.s + "Envelope")
             throw new WSManProtocolException("Invalid WSMan envelope root.");
 
-        XElement header = envelope.Element(WSManNamespace.s + "Header")
-            ?? throw new WSManProtocolException("WSMan envelope is missing the s:Header element");
-        XElement body = envelope.Element(WSManNamespace.s + "Body")
-            ?? throw new WSManProtocolException("WSMan envelope is missing the s:Body element");
+        XElement header = RequireElement(envelope, WSManNamespace.s + "Header");
+        XElement body = RequireElement(envelope, WSManNamespace.s + "Body");
+        if (!envelope.Elements().SequenceEqual(new[] { header, body }))
+            throw new WSManProtocolException("Invalid WSMan envelope structure.");
 
-        string action = header.Element(WSManNamespace.wsa + "Action")?.Value
-            ?? throw new WSManProtocolException("WSMan envelope is missing the wsa:Action header");
-        if (relatesTo is not null)
-        {
-            string? rawRelatesTo = header.Element(WSManNamespace.wsa + "RelatesTo")?.Value;
-            Guid? actualRelatesTo = rawRelatesTo is null ? null : ParseUuid(rawRelatesTo);
-            if (actualRelatesTo != relatesTo)
-            {
-                throw new WSManProtocolException("WSMan response correlation mismatch.");
-            }
-        }
-
+        RequireContainer(body);
+        string action = ParseHeader(header, relatesTo);
         if (action == WSManAction.Fault || action == WSManAction.FaultAddressing)
-        {
             throw WSManFault.FromPayload(body);
-        }
-        else if (expectedAction is not null && action != expectedAction)
-        {
+        if (expectedAction is not null && action != expectedAction)
             throw new WSManProtocolException("Unexpected WSMan response action.");
-        }
 
         return body;
     }
 
-    /// <summary>Parses a uuid:XXX reference value into a Guid.</summary>
-    /// <param name="value">The raw value to parse.</param>
-    /// <returns>The parsed Guid.</returns>
-    /// <exception cref="WSManProtocolException">The value is not a valid uuid reference.</exception>
+    internal static string ParseHeader(XElement header, Guid? relatesTo)
+    {
+        string action = Scalar(RequireElement(header, WSManNamespace.wsa + "Action"));
+        XElement? related = OptionalElement(header, WSManNamespace.wsa + "RelatesTo");
+        Guid? actual = related is null ? null : ParseUuid(Scalar(related));
+        if (relatesTo is not null && actual != relatesTo)
+            throw new WSManProtocolException("WSMan response correlation mismatch.");
+        return action;
+    }
+
+    internal static void RequireContainer(XElement element)
+    {
+        if (element.Nodes().OfType<XText>().Any(t => !string.IsNullOrWhiteSpace(t.Value)))
+            throw new WSManProtocolException("Invalid WSMan element content.");
+    }
+
+    internal static XElement? OptionalElement(XElement parent, XName name)
+    {
+        RequireContainer(parent);
+        using var matches = parent.Elements(name).GetEnumerator();
+        if (!matches.MoveNext())
+            return null;
+        XElement result = matches.Current;
+        if (matches.MoveNext())
+            throw new WSManProtocolException("Duplicate WSMan element.");
+        return result;
+    }
+
+    internal static XElement RequireElement(XElement parent, XName name)
+        => OptionalElement(parent, name)
+            ?? throw new WSManProtocolException("Missing required WSMan element.");
+
+    internal static string Scalar(XElement element)
+    {
+        if (element.HasElements || string.IsNullOrWhiteSpace(element.Value))
+            throw new WSManProtocolException("Invalid WSMan scalar value.");
+        return element.Value.Trim();
+    }
+
+    /// <summary>Parses a uuid:XXX reference value into a nonempty Guid.</summary>
     public static Guid ParseUuid(string value)
     {
         ReadOnlySpan<char> raw = value.AsSpan().Trim();
         if (raw.StartsWith("uuid:", StringComparison.OrdinalIgnoreCase))
-        {
             raw = raw[5..];
-        }
 
-        if (!Guid.TryParse(raw, out Guid result))
-        {
+        if (!Guid.TryParse(raw, out Guid result) || result == Guid.Empty)
             throw new WSManProtocolException("Invalid WSMan UUID.");
-        }
 
         return result;
     }

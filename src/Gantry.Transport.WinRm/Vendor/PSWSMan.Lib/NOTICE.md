@@ -6,7 +6,10 @@ Copyright Jordan Borean. See LICENSE for the MIT license.
 
 Gantry changes: bounded, streaming WinRS Receive parsing avoids materializing
 file payloads as immutable strings; response correlation is checked before
-processing faults. XML readers prohibit DTDs and bound input; parser exceptions
-do not include server response data. WinRS Send supports byte-based base64 encoding without
-materializing file payloads as strings. The vendored codec has no network
-or authentication code. Gantry uses the .NET HTTPS authentication stack.
+processing faults. XML readers prohibit DTDs and limit input size and depth.
+Parser exceptions do not include server response data. Shell creation validates
+the resource URI and selector in the endpoint reference. Receive validates
+command identifiers when called for a specific command. The vendored types are
+internal to Gantry. WinRS Send supports byte-based base64 encoding without
+materializing file payloads as strings. The vendored codec has no network or
+authentication code. Gantry uses the .NET HTTPS authentication stack.

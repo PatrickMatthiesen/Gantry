@@ -3,7 +3,7 @@ using System;
 namespace PSWSMan.Lib;
 
 /// <summary>The response to a WinRS Send request.</summary>
-public sealed class WSManSendResponse : IWSManPayload<WSManSendResponse>
+internal sealed class WSManSendResponse : IWSManPayload<WSManSendResponse>
 {
     private WSManSendResponse()
     { }

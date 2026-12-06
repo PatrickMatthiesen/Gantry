@@ -30,6 +30,8 @@ public sealed class WinRmTests
     [InlineData("https://user:password@localhost:5986/wsman")]
     [InlineData("https://localhost:5985/wsman")]
     [InlineData("https://localhost:5986/wsman?password=secret")]
+    [InlineData("https://localhost:5986/wsman#fragment")]
+    [InlineData("https://localhost:443/wsman")]
     public async Task UnsupportedEndpointIsRejectedBeforeCreatingHandler(string uri)
     {
         var transport = new WinRmTargetTransport(_ => new Uri(uri),
@@ -161,9 +163,10 @@ public sealed class WinRmTests
         request.CertificateExtensions.Add(san.Build());
         using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(5));
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        using var listener = new TcpListener(IPAddress.Loopback, 5986);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        Assert.NotEqual(Endpoint.Port, port);
         var server = Task.Run(async () =>
         {
             using var connection = await listener.AcceptTcpClientAsync(timeout.Token);
@@ -197,17 +200,28 @@ public sealed class WinRmTests
             "mismatch" => new string('0', 64),
             _ => null
         };
-        var transport = new WinRmTargetTransport(_ => new Uri($"https://localhost:{port}/wsman"),
-            _ => new NetworkCredential(username, password), certificateSha256: _ => pin);
-        var error = await Record.ExceptionAsync(() => transport.OpenSessionAsync(Target, timeout.Token).AsTask());
-        Assert.NotNull(error);
-        Assert.False(timeout.IsCancellationRequested);
+        // Configure the real handler against the production endpoint. The loopback
+        // request tests TLS only, and credentials must not match the ephemeral URI.
+        using var handler = WinRmTargetTransport.CreateHandler(Endpoint,
+            new NetworkCredential(username, password), WinRmAuthentication.Ntlm, pin);
+        var testUri = new Uri($"https://localhost:{port}/wsman");
+        Assert.NotNull(handler.Credentials);
+        Assert.Null(handler.Credentials.GetCredential(testUri, "NTLM"));
+        Assert.Null(handler.Credentials.GetCredential(testUri, "Negotiate"));
+        using var client = new HttpClient(handler);
         if (accepted)
-            Assert.IsType<UnauthorizedAccessException>(error);
+        {
+            using var response = await client.PostAsync(testUri, null, timeout.Token);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        }
         else
-            Assert.Equal(HttpRequestError.SecureConnectionError, Assert.IsType<HttpRequestException>(error).HttpRequestError);
-        Assert.DoesNotContain(username, error.ToString());
-        Assert.DoesNotContain(password, error.ToString());
+        {
+            var error = await Assert.ThrowsAsync<HttpRequestException>(() => client.PostAsync(testUri, null, timeout.Token));
+            Assert.Equal(HttpRequestError.SecureConnectionError, error.HttpRequestError);
+            Assert.DoesNotContain(username, error.ToString());
+            Assert.DoesNotContain(password, error.ToString());
+        }
+        Assert.False(timeout.IsCancellationRequested);
         Assert.Equal(accepted, await server);
     }
 
@@ -238,8 +252,43 @@ public sealed class WinRmTests
         Assert.Null(handler.Credentials.GetCredential(Endpoint, "Negotiate"));
         Assert.Null(handler.Credentials.GetCredential(new Uri("http://localhost:5985/wsman"), "Basic"));
         Assert.Null(handler.Credentials.GetCredential(new Uri("https://different.example:5986/wsman"), "Basic"));
+        Assert.Null(handler.Credentials.GetCredential(new Uri("https://localhost:5986/wsman/other"), "Basic"));
         Assert.Throws<NotSupportedException>(() =>
             WinRmTargetTransport.CreateHandler(new Uri("http://localhost:5985/wsman"), credentials, WinRmAuthentication.Basic, null));
+    }
+
+    [Fact]
+    public void PinDoesNotWaiveMissingChainStatusOrCertificateValidity()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(5));
+        using var chain = new X509Chain();
+        var pin = certificate.GetCertHash(HashAlgorithmName.SHA256);
+        Assert.True(WinRmTargetTransport.ValidatePinnedCertificate(certificate, chain, SslPolicyErrors.None, pin));
+        Assert.False(WinRmTargetTransport.ValidatePinnedCertificate(certificate, chain, SslPolicyErrors.RemoteCertificateChainErrors, pin));
+        Assert.False(WinRmTargetTransport.ValidatePinnedCertificate(certificate, null, SslPolicyErrors.RemoteCertificateChainErrors, pin));
+        using var expired = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.False(WinRmTargetTransport.ValidatePinnedCertificate(expired, null, SslPolicyErrors.None,
+            expired.GetCertHash(HashAlgorithmName.SHA256)));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not-a-pin")]
+    public void MalformedCertificatePinIsRejected(string pin)
+    {
+        Assert.Throws<ArgumentException>(() => WinRmTargetTransport.CreateHandler(Endpoint,
+            new NetworkCredential("fixture-user", "fixture-password"), WinRmAuthentication.Basic, pin));
+    }
+
+    [Fact]
+    public void ExplicitCredentialsAreRequired()
+    {
+        Assert.Throws<ArgumentException>(() => WinRmTargetTransport.CreateHandler(Endpoint,
+            CredentialCache.DefaultNetworkCredentials, WinRmAuthentication.Ntlm, null));
+        Assert.Throws<ArgumentException>(() => WinRmTargetTransport.CreateHandler(Endpoint,
+            new NetworkCredential("", "fixture-password"), WinRmAuthentication.Basic, null));
     }
 
     [Fact]
@@ -271,6 +320,103 @@ public sealed class WinRmTests
         Assert.DoesNotContain("private-soap-value", error.ToString());
         Assert.DoesNotContain(WSManAction.Command, handler.Actions);
         Assert.True(handler.Disposed);
+    }
+
+    [WinRmPowerShellFact]
+    public async Task ReceiveHttpErrorRetainsStatusButNotResponseDetails()
+    {
+        var handler = new LocalWinRs();
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var session = await transport.OpenSessionAsync(Target, deadline.Token);
+        handler.OverrideResponse = (action, _) => action == WSManAction.Receive
+            ? new HttpResponseMessage(HttpStatusCode.BadGateway)
+            {
+                Content = new StringContent("private-response-value")
+            }
+            : null;
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            session.ExecuteAsync(new ShellCommand("'unused'"), deadline.Token).AsTask());
+        Assert.Equal("Unexpected WinRM HTTP response status 502.", error.Message);
+        Assert.DoesNotContain("private-response-value", error.ToString());
+        Assert.True(handler.Disposed);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task HttpAuthenticationFailuresAreNotRetried(HttpStatusCode status)
+    {
+        var handler = new LocalWinRs
+        {
+            OverrideResponse = (_, _) => new HttpResponseMessage(status)
+            {
+                Content = new StringContent("private-auth-response")
+            }
+        };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(() => transport.OpenSessionAsync(Target).AsTask());
+        Assert.Equal("WinRM authentication or authorization failed.", error.Message);
+        Assert.DoesNotContain("private-auth-response", error.ToString());
+        Assert.Equal(new[] { WSManAction.Create }, handler.Actions);
+        Assert.True(handler.Disposed);
+    }
+
+    [Fact]
+    public async Task RawIoErrorDoesNotExposeTransportDetails()
+    {
+        var handler = new LocalWinRs
+        {
+            OverrideResponse = (_, _) => throw new IOException("private-io-value")
+        };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        var error = await Assert.ThrowsAsync<IOException>(() => transport.OpenSessionAsync(Target).AsTask());
+        Assert.Equal("WinRM received an invalid or incomplete response.", error.Message);
+        Assert.DoesNotContain("private-io-value", error.ToString());
+    }
+
+    [Fact]
+    public async Task OperationTimeoutSoapFaultIsNotRetriedForCreate()
+    {
+        var handler = new LocalWinRs { OverrideResponse = (_, related) => OperationTimeoutFault(related) };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        var error = await Assert.ThrowsAsync<IOException>(() => transport.OpenSessionAsync(Target).AsTask());
+        Assert.Equal("WinRM returned SOAP fault 0x80338029.", error.Message);
+        Assert.Equal(new[] { WSManAction.Create }, handler.Actions);
+        Assert.True(handler.Disposed);
+    }
+
+    [WinRmPowerShellFact]
+    public async Task OperationTimeoutSoapFaultIsRetriedForReceive()
+    {
+        var handler = new LocalWinRs();
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var session = await transport.OpenSessionAsync(Target, deadline.Token);
+        var faultCount = 0;
+        handler.OverrideResponse = (action, related) => action == WSManAction.Receive && faultCount++ == 0
+            ? OperationTimeoutFault(related)
+            : null;
+        var result = await session.ExecuteAsync(new ShellCommand("'receive retry worked'"), deadline.Token);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal("receive retry worked", result.StandardOutput.Trim());
+        Assert.True(faultCount >= 2);
+    }
+
+    private static HttpResponseMessage OperationTimeoutFault(string relatesTo)
+    {
+        var fault = new XElement(s + "Envelope",
+            new XElement(s + "Header", new XElement(wsa + "Action", WSManAction.Fault),
+                new XElement(wsa + "RelatesTo", relatesTo)),
+            new XElement(s + "Body", new XElement(s + "Fault",
+                new XElement(s + "Code", new XElement(s + "Value", "Receiver")),
+                new XElement(s + "Reason", new XElement(s + "Text", new XAttribute(xml + "lang", "en-US"), "Operation timeout")),
+                new XElement(s + "Detail", new XElement(wsmanfault + "WSManFault",
+                    new XAttribute("Code", 0x80338029u))))));
+        return new HttpResponseMessage(HttpStatusCode.InternalServerError)
+        {
+            Content = new StringContent(fault.ToString(), Encoding.UTF8, "application/soap+xml")
+        };
     }
 
     [WinRmPowerShellFact]
@@ -311,7 +457,12 @@ public sealed class WinRmTests
     public async Task RebootRequiresChangedBootIdentityAndRejectsChildSessions()
     {
         var handlers = new List<LocalWinRs>();
-        var transport = new WinRmTargetTransport(_ => Endpoint, _ =>
+        var endpointResolutions = 0;
+        var transport = new WinRmTargetTransport(_ =>
+        {
+            endpointResolutions++;
+            return Endpoint;
+        }, _ =>
         {
             var handler = new LocalWinRs { BootTicks = handlers.Count < 3 ? 100 : 200 };
             handlers.Add(handler);
@@ -331,12 +482,38 @@ public sealed class WinRmTests
         // boot identity; handler 3 reports the new identity.
         await using var replacement = await root.RebootAsync(TimeSpan.FromSeconds(15), token);
         Assert.Equal(4, handlers.Count);
+        Assert.Equal(1, endpointResolutions);
         Assert.Equal(1, handlers[0].RebootRequests);
         Assert.Equal(0, handlers[2].RebootRequests);
         Assert.True(handlers[0].Disposed);
         Assert.True(handlers[2].Disposed);
         Assert.False(handlers[3].Disposed);
         Assert.Equal("replacement", (await replacement.ExecuteAsync(new ShellCommand("'replacement'"), token)).StandardOutput.Trim());
+    }
+
+    [WinRmPowerShellFact]
+    public async Task RebootRejectsChangedMachineIdentityEvenWithDifferentBootTime()
+    {
+        var handlers = new List<LocalWinRs>();
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ =>
+        {
+            var handler = new LocalWinRs
+            {
+                BootTicks = handlers.Count == 0 ? 100 : 200,
+                MachineId = handlers.Count == 0 ? Guid.Parse("00000000-0000-0000-0000-000000000001") : Guid.Parse("00000000-0000-0000-0000-000000000002")
+            };
+            handlers.Add(handler);
+            return handler;
+        });
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var root = await transport.OpenSessionAsync(Target, deadline.Token);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            root.RebootAsync(TimeSpan.FromSeconds(10), deadline.Token).AsTask());
+        Assert.Contains("different machine identity", error.Message);
+        Assert.Equal(2, handlers.Count);
+        Assert.Equal(1, handlers[0].RebootRequests);
+        Assert.Equal(0, handlers[1].RebootRequests);
+        Assert.All(handlers, handler => Assert.True(handler.Disposed));
     }
 
     [WinRmPowerShellFact]
@@ -402,9 +579,11 @@ public sealed class WinRmTests
         private Process? _process;
         public List<string> Actions { get; } = [];
         public Func<string, string>? TransformCreateResponse { get; init; }
+        public Func<string, string, HttpResponseMessage?>? OverrideResponse { get; set; }
         public bool StallReceive { get; set; }
         public int ReceiveChunkSize { get; init; } = 97;
         public long? BootTicks { get; init; }
+        public Guid MachineId { get; init; } = Guid.Parse("00000000-0000-0000-0000-000000000001");
         public int RebootRequests { get; private set; }
         public bool Disposed { get; private set; }
         public TaskCompletionSource ReceiveStalled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -423,6 +602,9 @@ public sealed class WinRmTests
                 Assert.Equal(_shellId.ToString(), header.Element(wsman + "SelectorSet")!
                     .Element(wsman + "Selector")!.Value, ignoreCase: true);
 
+            if (OverrideResponse?.Invoke(action, relatesTo) is { } overridden)
+                return overridden;
+
             string responseAction;
             XElement? response;
             switch (action)
@@ -431,7 +613,9 @@ public sealed class WinRmTests
                     responseAction = WSManAction.CreateResponse;
                     response = new XElement("data",
                         new XElement(wst + "ResourceCreated",
+                            new XElement(wsa + "Address", Endpoint),
                             new XElement(wsa + "ReferenceParameters",
+                                new XElement(wsman + "ResourceURI", ShellUri),
                                 new XElement(wsman + "SelectorSet",
                                     new XElement(wsman + "Selector", new XAttribute("Name", "ShellId"), _shellId)))),
                         new XElement(rsp + "Shell",
@@ -460,7 +644,10 @@ public sealed class WinRmTests
                     if (script.Contains(bootProbe, StringComparison.Ordinal))
                     {
                         Assert.NotNull(BootTicks);
-                        script = script.Replace(bootProbe, $"[DateTime]::new({BootTicks}, [DateTimeKind]::Utc)", StringComparison.Ordinal);
+                        const string machineProbe = "Get-ItemPropertyValue -LiteralPath ''HKLM:\\SOFTWARE\\Microsoft\\Cryptography'' -Name MachineGuid -ErrorAction Stop";
+                        Assert.Contains(machineProbe, script, StringComparison.Ordinal);
+                        script = script.Replace(machineProbe, $"''{MachineId:D}''", StringComparison.Ordinal)
+                            .Replace(bootProbe, $"[DateTime]::new({BootTicks}, [DateTimeKind]::Utc)", StringComparison.Ordinal);
                         input = Encoding.UTF8.GetBytes(script);
                     }
                     // Never issue a real reboot, including when this mock runs on Windows.
@@ -488,8 +675,11 @@ public sealed class WinRmTests
                     responseAction = WSManAction.ReceiveResponse;
                     response = new XElement("data",
                         new XElement(rsp + "ReceiveResponse",
-                            new XElement(rsp + "Stream", new XAttribute("Name", "stdout"), Convert.ToBase64String(buffer, 0, count)),
-                            new XElement(rsp + "CommandState", new XAttribute("State", count == 0 ? CommandState.Done : CommandState.Running))));
+                            new XElement(rsp + "Stream", new XAttribute("Name", "stdout"), new XAttribute("CommandId", _commandId),
+                                Convert.ToBase64String(buffer, 0, count)),
+                            new XElement(rsp + "CommandState", new XAttribute("CommandId", _commandId),
+                                new XAttribute("State", count == 0 ? CommandState.Done : CommandState.Running),
+                                count == 0 ? new XElement(rsp + "ExitCode", "0") : null)));
                     break;
                 case WSManAction.Signal:
                     responseAction = WSManAction.SignalResponse;

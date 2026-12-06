@@ -3,7 +3,7 @@ using System;
 namespace PSWSMan.Lib;
 
 /// <summary>The base exception for all WSMan errors raised by this library.</summary>
-public class WSManException : Exception
+internal class WSManException : Exception
 {
     /// <summary>Creates a new WSMan exception.</summary>
     public WSManException() { }

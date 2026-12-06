@@ -3,7 +3,7 @@ using System.Xml.Linq;
 namespace PSWSMan.Lib;
 
 /// <summary>Common XML namespaces used in WSMan messages.</summary>
-public static class WSManNamespace
+internal static class WSManNamespace
 {
     public static readonly XNamespace s = "http://www.w3.org/2003/05/soap-envelope";
     public static readonly XNamespace xs = "http://www.w3.org/2001/XMLSchema";

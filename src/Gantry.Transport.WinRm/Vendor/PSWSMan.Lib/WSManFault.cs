@@ -1,10 +1,12 @@
 using System;
 using System.Xml.Linq;
+using System.Linq;
+using System.Globalization;
 
 namespace PSWSMan.Lib;
 
 /// <summary>An exception representing a fault returned by the WSMan server.</summary>
-public class WSManFault : WSManException
+internal class WSManFault : WSManException
 {
     /// <summary>The SOAP fault code.</summary>
     public string? Code { get; }
@@ -55,13 +57,21 @@ public class WSManFault : WSManException
 
     internal static WSManFault FromPayload(XElement body)
     {
-        XElement fault = body.Element(WSManNamespace.s + "Fault")
-            ?? throw new WSManProtocolException("WSMan fault response is missing the s:Fault element");
+        XElement fault = WSManEnvelope.RequireElement(body, WSManNamespace.s + "Fault");
+        if (body.Elements().Count() != 1)
+            throw new WSManProtocolException("Invalid WSMan fault body.");
 
-        XElement? wsmanFault = fault.Element(WSManNamespace.s + "Detail")?
-            .Element(WSManNamespace.wsmanfault + "WSManFault");
-        int? wsmanFaultCode = uint.TryParse(wsmanFault?.Attribute("Code")?.Value, out var tempCode)
-            ? (int?)tempCode : null;
+        XElement? detail = WSManEnvelope.OptionalElement(fault, WSManNamespace.s + "Detail");
+        XElement? wsmanFault = detail is null ? null :
+            WSManEnvelope.OptionalElement(detail, WSManNamespace.wsmanfault + "WSManFault");
+        int? wsmanFaultCode = null;
+        if (wsmanFault is not null)
+        {
+            if (!uint.TryParse((string?)wsmanFault.Attribute("Code"), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var parsed))
+                throw new WSManProtocolException("Invalid WSMan fault code.");
+            wsmanFaultCode = unchecked((int)parsed);
+        }
 
         return new WSManFault("Received a WSMan fault.", null, null, null, null, wsmanFaultCode, null, null);
     }

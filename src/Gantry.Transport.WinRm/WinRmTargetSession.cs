@@ -1,5 +1,4 @@
 using System.Buffers.Text;
-using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
@@ -14,9 +13,11 @@ namespace Gantry.Transport.WinRm;
 
 internal sealed partial class WinRmTargetSession : ITargetSession
 {
+    internal const int MaxFileSize = 47 * 1024 * 1024;
+
     private readonly Uri _uri;
     private readonly Func<HttpClient> _createClient;
-    private readonly Func<TargetHost, CancellationToken, ValueTask<ITargetSession>> _reopen;
+    private readonly Func<CancellationToken, ValueTask<ITargetSession>> _reopen;
     private readonly bool _isChild;
     private readonly SemaphoreSlim _lifetime = new(1);
     private readonly Dictionary<string, WinRmTargetSession> _children = new(StringComparer.Ordinal);
@@ -25,7 +26,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
     private bool _disposed;
 
     internal WinRmTargetSession(TargetHost target, Uri uri, Func<HttpClient> createClient,
-        Func<TargetHost, CancellationToken, ValueTask<ITargetSession>> reopen, bool isChild = false)
+        Func<CancellationToken, ValueTask<ITargetSession>> reopen, bool isChild = false)
     {
         Target = target;
         _uri = uri;
@@ -157,26 +158,6 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             .Append(_shell.CloseAsync())
             .Append(_fileShell?.CloseAsync() ?? Task.CompletedTask));
 
-    internal static CommandResult? ParseFrame(string text, string nonce)
-    {
-        var start = $"\u001e{nonce}:out\u001f";
-        var error = $"\u001e{nonce}:err\u001f";
-        var end = $"\u001e{nonce}:exit:";
-        var i = text.IndexOf(start, StringComparison.Ordinal);
-        if (i < 0) return null;
-        i += start.Length;
-        var j = text.IndexOf(error, i, StringComparison.Ordinal);
-        if (j < 0) return null;
-        var k = text.IndexOf(end, j + error.Length, StringComparison.Ordinal);
-        if (k < 0) return null;
-        var finish = text.IndexOf('\u001f', k + end.Length);
-        if (finish < 0) return null;
-        if (!int.TryParse(text.AsSpan(k + end.Length, finish - k - end.Length), NumberStyles.AllowLeadingSign,
-            CultureInfo.InvariantCulture, out var code))
-            throw new InvalidDataException("Invalid WinRM command exit status.");
-        return new CommandResult(code, text[i..j], text[(j + error.Length)..k]);
-    }
-
     private sealed class Channel
     {
         private const int EnvelopeSize = 150 * 1024;
@@ -232,7 +213,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             try
             {
                 if (request.Content.Length > EnvelopeSize)
-                    throw new IOException("WinRM request exceeds the envelope limit.");
+                    throw new TransportIOException("WinRM request exceeds the envelope limit.");
                 using var message = new HttpRequestMessage(HttpMethod.Post, _uri)
                 {
                     Content = new ByteArrayContent(request.Content),
@@ -245,10 +226,10 @@ internal sealed partial class WinRmTargetSession : ITargetSession
                     throw new UnauthorizedAccessException("WinRM authentication or authorization failed.");
                 if (!string.Equals(response.Content.Headers.ContentType?.MediaType, "application/soap+xml", StringComparison.OrdinalIgnoreCase) ||
                     (!response.IsSuccessStatusCode && response.StatusCode != HttpStatusCode.InternalServerError))
-                    throw new IOException($"Unexpected WinRM HTTP response status {(int)response.StatusCode}.");
+                    throw new TransportIOException($"Unexpected WinRM HTTP response status {(int)response.StatusCode}.");
 
                 if (response.Content.Headers.ContentLength > EnvelopeSize)
-                    throw new IOException("WinRM response exceeds the envelope limit.");
+                    throw new TransportIOException("WinRM response exceeds the envelope limit.");
                 buffer = new byte[EnvelopeSize + 1];
                 await using var stream = await response.Content.ReadAsStreamAsync(operation.Token).ConfigureAwait(false);
                 var length = 0;
@@ -259,20 +240,22 @@ internal sealed partial class WinRmTargetSession : ITargetSession
                     length += read;
                 }
                 if (length > EnvelopeSize)
-                    throw new IOException("WinRM response exceeds the envelope limit.");
+                    throw new TransportIOException("WinRM response exceeds the envelope limit.");
 
-                var parsed = T.Parse(buffer.AsSpan(0, length), request.MessageId);
+                var parsed = typeof(T) == typeof(WSManReceiveResponse)
+                    ? (T)(object)WSManReceiveResponse.Parse(buffer.AsSpan(0, length), request.MessageId, _command)
+                    : T.Parse(buffer.AsSpan(0, length), request.MessageId);
                 if (!response.IsSuccessStatusCode)
                 {
                     if (parsed is WSManReceiveResponse receive)
                         foreach (var chunk in receive.Chunks)
                             CryptographicOperations.ZeroMemory(chunk.Data);
-                    throw new IOException("WinRM returned a failed HTTP response.");
+                    throw new TransportIOException("WinRM returned a failed HTTP response.");
                 }
 
                 return parsed;
             }
-            catch (WSManFault fault) when (fault.WSManFaultCode == unchecked((int)0x80338029))
+            catch (WSManFault fault) when (typeof(T) == typeof(WSManReceiveResponse) && fault.WSManFaultCode == unchecked((int)0x80338029))
             {
                 // A Receive operation timeout is normal while a command is running.
                 throw new ReceiveTimeoutException();
@@ -294,6 +277,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             }
             catch (UnauthorizedAccessException) { throw new UnauthorizedAccessException("WinRM authentication or authorization failed."); }
             catch (TimeoutException) { throw new TimeoutException("WinRM HTTP operation timed out."); }
+            catch (TransportIOException error) { throw new IOException(error.Message); }
             catch (Exception) { throw new IOException("WinRM received an invalid or incomplete response."); }
             finally
             {
@@ -417,6 +401,8 @@ internal sealed partial class WinRmTargetSession : ITargetSession
                             var encoded = output.Slice(start, error - start);
                             if (Base64.DecodeFromUtf8InPlace(encoded, out var count) != System.Buffers.OperationStatus.Done)
                                 throw new InvalidDataException("The WinRM target returned invalid file data.");
+                            if (count > MaxFileSize)
+                                throw new IOException("WinRM file exceeds the configured size limit.");
                             return (new(code, "", ""), new ZeroingBuffer(encoded[..count].ToArray()));
                         }
                         if (input.HasValue)
@@ -493,6 +479,8 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             }
         }
 
+        // Only errors authored inside this exchange may preserve their message.
+        private sealed class TransportIOException(string message) : IOException(message);
         private sealed class ReceiveTimeoutException : IOException;
     }
 

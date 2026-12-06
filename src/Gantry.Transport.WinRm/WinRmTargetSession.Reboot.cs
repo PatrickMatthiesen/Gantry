@@ -7,9 +7,10 @@ namespace Gantry.Transport.WinRm;
 internal sealed partial class WinRmTargetSession
 {
     private static readonly ShellCommand BootIdentityCommand = new("""
+        $machine = Get-ItemPropertyValue -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop
         $boot = (Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
         if ($null -eq $boot) { throw 'Missing LastBootUpTime.' }
-        $boot.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
+        $machine + '|' + $boot.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)
         """, Timeout: TimeSpan.FromSeconds(30));
 
     public async ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
@@ -26,7 +27,7 @@ internal sealed partial class WinRmTargetSession
         var phase = "checking for active child sessions";
         try
         {
-            string before;
+            BootIdentity before;
             await _lifetime.WaitAsync(token).ConfigureAwait(false);
             try
             {
@@ -62,7 +63,7 @@ internal sealed partial class WinRmTargetSession
             }
             finally { _lifetime.Release(); }
 
-            phase = "reconnecting and verifying a new boot identity and required elevation";
+            phase = "reconnecting and verifying the machine identity, new boot identity and required elevation";
             var delay = TimeSpan.FromMilliseconds(250);
             while (true)
             {
@@ -70,9 +71,11 @@ internal sealed partial class WinRmTargetSession
                 ITargetSession? candidate = null;
                 try
                 {
-                    candidate = await _reopen(Target, token).ConfigureAwait(false);
+                    candidate = await _reopen(token).ConfigureAwait(false);
                     var after = ParseBootIdentity(await candidate.ExecuteAsync(BootIdentityCommand, token).ConfigureAwait(false));
-                    if (before == after)
+                    if (before.MachineId != after.MachineId)
+                        throw new InvalidOperationException("The WinRM endpoint reported a different machine identity after reboot.");
+                    if (before.BootTicks == after.BootTicks)
                         throw new BootIdentityException();
                     if (Target.Elevate && !await candidate.CheckElevationAsync(token).ConfigureAwait(false))
                         throw new UnauthorizedAccessException("Could not verify required elevation after the WinRM target rebooted.");
@@ -102,13 +105,17 @@ internal sealed partial class WinRmTargetSession
         }
     }
 
-    private static string ParseBootIdentity(CommandResult result)
+    private readonly record struct BootIdentity(Guid MachineId, long BootTicks);
+
+    private static BootIdentity ParseBootIdentity(CommandResult result)
     {
-        if (result.ExitCode != 0 ||
-            !long.TryParse(result.StandardOutput.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) ||
+        var fields = result.StandardOutput.Trim().Split('|');
+        if (result.ExitCode != 0 || fields.Length != 2 ||
+            !Guid.TryParseExact(fields[0], "D", out var machineId) || machineId == Guid.Empty ||
+            !long.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var ticks) ||
             ticks <= 0 || ticks > DateTime.MaxValue.Ticks)
             throw new BootIdentityException();
-        return ticks.ToString(CultureInfo.InvariantCulture);
+        return new(machineId, ticks);
     }
 
     private static bool IsTransientReconnectFailure(Exception error) =>

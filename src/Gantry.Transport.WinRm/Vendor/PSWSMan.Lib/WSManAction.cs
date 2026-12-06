@@ -1,7 +1,7 @@
 namespace PSWSMan.Lib;
 
 /// <summary>The known WSMan action URIs used in the wsa:Action header.</summary>
-public static class WSManAction
+internal static class WSManAction
 {
     /// <summary>WS-Transfer Get.</summary>
     public const string Get = "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get";

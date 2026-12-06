@@ -10,7 +10,7 @@ namespace PSWSMan.Lib;
 /// expands <c>%VAR%</c>, removes <c>^</c> escapes and acts on its operators, then the process splits what is left
 /// with the Microsoft C runtime rules used by <c>CommandLineToArgvW</c>.
 /// </remarks>
-public static class WinRSCommandLine
+internal static class WinRSCommandLine
 {
     private static readonly char[] s_invalidChars = ['\0', '\r', '\n'];
 
