@@ -1,6 +1,7 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -23,6 +24,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public IReadOnlyList<PipelineNode>? Then { get; init; }
     public IReadOnlyList<PipelineNode>? Otherwise { get; init; }
     public PipelineRescue? TryRescue { get; init; }
+    public string? ReconcileKind { get; init; }
     public double? IntervalMs { get; init; }
     public double? TimeoutMs { get; init; }
 }
@@ -35,6 +37,7 @@ public static class PipelineInspector
     public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default)
     {
         var selection = new TargetSelection(request);
+        var redactor = new SecretRedactor();
         var selected = new HashSet<string>(StringComparer.Ordinal);
         var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>());
         var targets = selection.Targets.Where(target => selected.Contains(target.Id)).Select(target =>
@@ -44,7 +47,7 @@ public static class PipelineInspector
                     ResolvedValueInfo.FromValue(entry.Key, target.Id, entry.Value,
                         target.VariableOrigins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(ConfigLayer.Target, null, null))
                         .DisplayValue, StringComparer.Ordinal))).ToArray();
-        return new PipelineInspection(request.Pipeline.Name, targets, tree);
+        return new PipelineInspection(redactor.Redact(request.Pipeline.Name), targets, tree);
 
         PipelineNode[] Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> hosts,
             IReadOnlyDictionary<string, ShellKind> parentShells) =>
@@ -53,6 +56,7 @@ public static class PipelineInspector
         PipelineNode Describe(IrNode node, IReadOnlyList<TargetHost> hosts, IReadOnlyDictionary<string, ShellKind> parentShells)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var name = redactor.Redact(node.Name);
             switch (node)
             {
                 case ScopeNode scope:
@@ -61,7 +65,7 @@ public static class PipelineInspector
                     selected.UnionWith(ids);
                     var scopeShells = scoped.Where(host => parentShells.ContainsKey(host.Id))
                         .ToDictionary(host => host.Id, host => parentShells[host.Id], StringComparer.Ordinal);
-                    return new PipelineNode("scope", scope.Name)
+                    return new PipelineNode("scope", name)
                     {
                         Dispatch = scope.Dispatch switch
                         {
@@ -81,7 +85,7 @@ public static class PipelineInspector
                     var shells = hosts.ToDictionary(host => host.Id, host => session.Shell ??
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
-                    return new PipelineNode("session", session.Name)
+                    return new PipelineNode("session", name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
                         ShellByTarget = shells,
@@ -91,18 +95,25 @@ public static class PipelineInspector
                     };
 
                 case WhenNode conditional:
-                    return new PipelineNode("when", conditional.Name)
+                    return new PipelineNode("when", name)
                     {
                         Then = Block(conditional.ThenBody, hosts, parentShells),
                         Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
                     };
 
                 case LocalStepNode local:
-                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", local.Name);
+                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", name);
+
+                case ReconcileNode reconcile:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    return new PipelineNode("reconcile", name)
+                    {
+                        ReconcileKind = redactor.Redact(reconcile.Kind)
+                    };
 
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));
-                    return new PipelineNode("waitUntil", wait.Name)
+                    return new PipelineNode("waitUntil", name)
                     {
                         IntervalMs = wait.Interval.TotalMilliseconds,
                         TimeoutMs = wait.Timeout.TotalMilliseconds
@@ -112,7 +123,7 @@ public static class PipelineInspector
                     selected.UnionWith(hosts.Select(host => host.Id));
                     var typeName = node.GetType().Name;
                     var kind = node is ComputeNode ? "compute" : char.ToLowerInvariant(typeName[0]) + typeName[1..^4];
-                    return new PipelineNode(kind, node.Name);
+                    return new PipelineNode(kind, name);
             }
         }
 

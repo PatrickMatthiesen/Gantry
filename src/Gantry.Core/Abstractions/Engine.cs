@@ -98,6 +98,13 @@ public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, Pl
 
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
     public string? Diff { get; init; }
+    public string? ReconcileKind { get; init; }
+    public bool? Changed => ReconcileKind is null ? null : Disposition switch
+    {
+        PlanDisposition.Change => true,
+        PlanDisposition.NoChange => false,
+        _ => null
+    };
 }
 
 /// <summary>Contains sanitized display text only.</summary>
@@ -107,6 +114,13 @@ public sealed record AppliedStep(string TargetId, IReadOnlyList<string> Path, St
     public bool IsController { get; init; }
 
     public string? Summary { get; init; }
+    public string? ReconcileKind { get; init; }
+    public bool? Changed => ReconcileKind is null ? null : Outcome switch
+    {
+        StepOutcome.Changed => true,
+        StepOutcome.Unchanged => false,
+        _ => null
+    };
 }
 
 public enum ExecutionPhase
@@ -146,4 +160,11 @@ public sealed record ExecutionEvent(
 
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
     public string? Diff { get; init; }
+    public string? ReconcileKind { get; init; }
+    public bool? Changed => ReconcileKind is null ? null : (Disposition, Outcome) switch
+    {
+        (PlanDisposition.Change, _) or (_, StepOutcome.Changed) => true,
+        (PlanDisposition.NoChange, _) or (_, StepOutcome.Unchanged) => false,
+        _ => null
+    };
 }

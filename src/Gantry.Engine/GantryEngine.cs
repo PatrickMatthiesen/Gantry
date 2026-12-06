@@ -1,5 +1,6 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -56,7 +57,7 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
     {
         if (events is null)
             return;
-        string[] path = [request.Pipeline.Name];
+        string[] path = [new SecretRedactor().Redact(request.Pipeline.Name)];
         events.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, ExecutionEventKind.RunStarted, path));
         foreach (var diagnostic in diagnostics)
             events.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, ExecutionEventKind.Diagnostic, path,

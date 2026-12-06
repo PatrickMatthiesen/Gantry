@@ -351,6 +351,15 @@ internal sealed partial class PipelineRun(
                     DeferBlock(conditional.ThenBody, hosts, excluded, [.. path, "Then"], reason);
                     DeferBlock(conditional.OtherwiseBody, hosts, excluded, [.. path, "Otherwise"], reason);
                     break;
+                case ReconcileNode reconcile:
+                    foreach (var host in hosts)
+                    {
+                        host.Defer(reconcile.Output);
+                        RecordPlannedChange(reconcile, host, PlanDisposition.Deferred);
+                        MarkMutation(reconcile, host);
+                        RecordPlan(host, path, PlanDisposition.Deferred, reason, reconcileKind: reconcile.Kind);
+                    }
+                    break;
                 case WaitUntilNode wait:
                     foreach (var host in hosts)
                     {
@@ -427,16 +436,19 @@ internal sealed partial class PipelineRun(
                 Interlocked.Exchange(ref failed, 1);
                 var target = targetId(item);
                 var reason = exception;
+                string? reconcileKind = null;
                 if (exception is TimedStepFailure timed)
                 {
                     reason = timed.InnerException!;
+                    reconcileKind = timed.ReconcileKind;
                     if (Planning)
-                        Report(ExecutionEventKind.StepCompleted, path, target, StepOutcome.Failed, timed.Duration);
+                        Report(ExecutionEventKind.StepCompleted, path, target, StepOutcome.Failed, timed.Duration,
+                            reconcileKind: reconcileKind);
                     else
-                        RecordApply(target, path, StepOutcome.Failed, timed.Duration);
+                        RecordApply(target, path, StepOutcome.Failed, timed.Duration, reconcileKind: reconcileKind);
                 }
                 var stepError = reason as StepException;
-                failures.Enqueue(new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message));
+                failures.Enqueue(new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message, reconcileKind));
             }
             finally
             {
@@ -477,32 +489,34 @@ internal sealed partial class PipelineRun(
             _redactor.Redact($"{path} on '{target}': {failure.Message}"));
         Diagnostics.Add(diagnostic);
         Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic,
-            isController: failure.IsController);
+            isController: failure.IsController, reconcileKind: failure.ReconcileKind);
     }
 
     private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null) =>
-        RecordPlan(host.Id, path, disposition, summary, duration, diff);
+        TimeSpan? duration = null, string? diff = null, string? reconcileKind = null) =>
+        RecordPlan(host.Id, path, disposition, summary, duration, diff, reconcileKind: reconcileKind);
 
     private void RecordPlan(string target, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null, bool isController = false)
+        TimeSpan? duration = null, string? diff = null, bool isController = false, string? reconcileKind = null)
     {
         PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(target), RedactPath(path), disposition, ReportSummary(summary))
         {
             Diff = _suppressSummaries ? null : diff,
-            IsController = isController
+            IsController = isController,
+            ReconcileKind = RedactText(reconcileKind)
         });
         Report(ExecutionEventKind.StepCompleted, path, target, duration: duration, disposition: disposition, summary: summary,
-            diff: diff, isController: isController);
+            diff: diff, isController: isController, reconcileKind: reconcileKind);
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
         TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null,
-        string? diff = null, bool isController = false) =>
+        string? diff = null, bool isController = false, string? reconcileKind = null) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
             diagnostic, disposition)
         {
-            Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff, IsController = isController
+            Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff,
+            IsController = isController, ReconcileKind = RedactText(reconcileKind)
         });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
@@ -529,7 +543,8 @@ internal sealed partial class PipelineRun(
         public void Dispose() => Permit.Dispose();
     }
 
-    private sealed record Failure(string Target, string[] Path, string Code, string Message, bool IsController = false);
+    private sealed record Failure(string Target, string[] Path, string Code, string Message, string? ReconcileKind = null,
+        bool IsController = false);
 
     private sealed class BlockResult
     {
@@ -559,9 +574,10 @@ internal sealed partial class PipelineRun(
         public string Code { get; } = code;
     }
 
-    private sealed class TimedStepFailure(Exception inner, TimeSpan duration) : Exception(null, inner)
+    private sealed class TimedStepFailure(Exception inner, TimeSpan duration, string? reconcileKind) : Exception(null, inner)
     {
         public TimeSpan Duration { get; } = duration;
+        public string? ReconcileKind { get; } = reconcileKind;
     }
 
     private sealed class DeferredValueException : Exception;

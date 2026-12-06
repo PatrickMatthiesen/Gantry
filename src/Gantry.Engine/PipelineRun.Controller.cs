@@ -125,6 +125,7 @@ internal sealed partial class PipelineRun
                 WhenNode conditional => HasRedactedValue(conditional.ThenBody) ||
                     HasRedactedValue(conditional.OtherwiseBody),
                 ReadExecNode read => read.Redacted,
+                ReconcileNode reconcile => reconcile.Redacted,
                 WaitUntilNode { Probe: ReadExecNode read } => read.Redacted,
                 _ => false
             };

@@ -15,8 +15,9 @@ internal sealed partial class PipelineRun
     private async Task Leaf(IrNode node, HostContext host, string[] path)
     {
         var started = Stopwatch.GetTimestamp();
+        var reconcileKind = (node as ReconcileNode)?.Kind;
         Report(ExecutionEventKind.StepStarted, path, host.Id,
-            summary: !Planning && node is WaitUntilNode wait ? DescribeWait(wait) : null);
+            summary: !Planning && node is WaitUntilNode wait ? DescribeWait(wait) : null, reconcileKind: reconcileKind);
         try
         {
             var result = await Operation(node, host).ConfigureAwait(false);
@@ -25,12 +26,12 @@ internal sealed partial class PipelineRun
                 RecordPlannedChange(node, host, result.Disposition);
                 MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange,
                     knownDirectory: node is EnsureDirectoryNode && result.Disposition == PlanDisposition.Change);
-                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff);
+                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff, reconcileKind);
             }
             else
             {
                 RecordApply(host.Id, path, result.Disposition == PlanDisposition.Change ? StepOutcome.Changed : StepOutcome.Unchanged,
-                    Stopwatch.GetElapsedTime(started), result.Summary);
+                    Stopwatch.GetElapsedTime(started), result.Summary, reconcileKind);
             }
         }
         catch (DeferredValueException) when (Planning)
@@ -41,11 +42,12 @@ internal sealed partial class PipelineRun
                 host.Plan.DeferredChecks++;
             RecordPlannedChange(node, host, PlanDisposition.Deferred);
             MarkMutation(node, host);
-            RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.", Stopwatch.GetElapsedTime(started));
+            RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.", Stopwatch.GetElapsedTime(started),
+                reconcileKind: reconcileKind);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new TimedStepFailure(exception, Stopwatch.GetElapsedTime(started));
+            throw new TimedStepFailure(exception, Stopwatch.GetElapsedTime(started), reconcileKind);
         }
     }
 
@@ -94,6 +96,8 @@ internal sealed partial class PipelineRun
                 }
                 host.Set(read.Output, command);
                 return new OperationResult(PlanDisposition.NoChange, summary);
+            case ReconcileNode reconcile:
+                return await Reconcile(reconcile, host).ConfigureAwait(false);
             case WaitUntilNode wait:
                 return await WaitUntil(wait, host).ConfigureAwait(false);
             case WriteFileNode write:
@@ -131,6 +135,56 @@ internal sealed partial class PipelineRun
                 return OperationResult.Change;
             default:
                 throw new InvalidOperationException("An unsupported node reached execution.");
+        }
+    }
+
+    private async Task<OperationResult> Reconcile(ReconcileNode node, HostContext host)
+    {
+        // A probe can read arbitrary state. Unlike ReadExec, do not execute it if its result
+        // could be provisional or if it depends on the shell state of a pending command.
+        if (node.Dependencies.Any(reference => !host.CanRead(reference)))
+        {
+            if (Planning)
+                throw new DeferredValueException();
+            throw new StepException("RECONCILE_DEPENDENCY", "A declared reconcile dependency is unavailable.");
+        }
+
+        if (Planning && (host.Shell.DeferredCommand || host.Plan.PendingReboot ||
+            host.Plan.UnknownEffects || host.Plan.StoppedService || host.Plan.Files.Count > 0 ||
+            host.Plan.FileTrees.Count > 0 || host.Plan.Services.Count > 0))
+            throw new DeferredValueException();
+
+        var probe = node.Probe.Resolve(host.Os, host);
+        if (!PipelineChecker.ValidReconcileCommand(probe))
+            throw new StepException("RECONCILE_PROBE", "The reconcile probe command is invalid.");
+        var probeResult = await host.Session.ExecuteAsync(probe, cancellationToken).ConfigureAwait(false);
+        var values = new ReconcileValueReader(host, node.Dependencies);
+        var plan = node.Evaluate(probeResult, values);
+        var summary = node.Redacted || _suppressSummaries || plan.Summary is null
+            ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
+        var changed = plan.Changed;
+        if (!Planning && changed)
+        {
+            var apply = node.BuildApply(plan.State, values);
+            if (!PipelineChecker.ValidReconcileCommand(apply))
+                throw new StepException("RECONCILE_APPLY", "The reconcile apply command is invalid.");
+            var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
+                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
+            if (node.Result is { } map)
+                changed = (map(result) ?? throw new StepException("RECONCILE_RESULT",
+                    "The reconcile result callback returned no change result.")).Changed;
+        }
+
+        return SetChange(host, node.Output, changed) with { Summary = summary };
+    }
+
+    private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
+    {
+        public T Read<T>(ValueRef<T> reference)
+        {
+            if (!dependencies.Contains(reference))
+                throw new StepException("RECONCILE_DEPENDENCY", "The reconcile callback read an undeclared dependency.");
+            return host.Read(reference);
         }
     }
 
@@ -233,7 +287,6 @@ internal sealed partial class PipelineRun
 
     private string? SummarizeReadExec(CommandResult result, bool pending)
     {
-        const int maxLength = 240;
         var output = result.StandardOutput;
         if (result.ExitCode != 0 && !string.IsNullOrWhiteSpace(result.StandardError))
         {
@@ -248,6 +301,12 @@ internal sealed partial class PipelineRun
                 summary.Append(": ");
             summary.Append($"Exit code {result.ExitCode}");
         }
+        return SummarizeDisplayText(output, summary, showPrefixWhenBlank: result.ExitCode != 0);
+    }
+
+    private string? SummarizeDisplayText(string output, StringBuilder summary, bool showPrefixWhenBlank = false)
+    {
+        const int maxLength = 240;
         var prefixLength = summary.Length;
         var separator = prefixLength > 0 ? ": " : "";
         // Scrub first so trimming cannot leave part of a secret in the summary.
@@ -269,7 +328,7 @@ internal sealed partial class PipelineRun
             }
         }
 
-        return result.ExitCode == 0 && summary.Length == prefixLength ? null : summary.ToString();
+        return !showPrefixWhenBlank && summary.Length == prefixLength ? null : summary.ToString();
     }
 
     private static void RequireValues(HostContext host, IEnumerable<ValueRef> references)
@@ -872,6 +931,7 @@ internal sealed partial class PipelineRun
                 host.Plan.UnknownEffects = true;
                 host.Plan.PendingReboot = true;
                 break;
+            case ReconcileNode when potentiallyChanged:
             case ExecWriteNode:
                 host.Plan.Mutations++;
                 host.Plan.UnknownEffects = true;
@@ -1004,6 +1064,7 @@ internal sealed partial class PipelineRun
         ReadServiceNode read => read.Output,
         ReadExecNode read => read.Output,
         WaitUntilNode wait => wait.Output,
+        ReconcileNode reconcile => reconcile.Output,
         WriteFileNode write => write.Output,
         TransformFileNode transform => transform.Output,
         EnsureDirectoryNode directory => directory.Output,
@@ -1018,14 +1079,16 @@ internal sealed partial class PipelineRun
     };
 
     private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null,
-        bool isController = false)
+        string? reconcileKind = null, bool isController = false)
     {
         AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration)
         {
             Summary = ReportSummary(summary),
-            IsController = isController
+            IsController = isController,
+            ReconcileKind = RedactText(reconcileKind)
         });
-        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary, isController: isController);
+        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary,
+            isController: isController, reconcileKind: reconcileKind);
     }
 
     private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null)

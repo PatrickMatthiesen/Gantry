@@ -3,6 +3,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
+using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -24,7 +25,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
             .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)))
             .Concat(ProxyProvenance(request.Environment, source));
-        return (new CheckResult(validation.Diagnostics.ToArray()) { Provenance = provenance.ToArray() },
+        var redactor = new SecretRedactor();
+        var diagnostics = validation.Diagnostics.Select(diagnostic => diagnostic with
+        {
+            Message = redactor.Redact(diagnostic.Message),
+            Suggestion = diagnostic.Suggestion is { } suggestion ? redactor.Redact(suggestion) : null
+        }).ToArray();
+        return (new CheckResult(diagnostics) { Provenance = provenance.ToArray() },
             Stopwatch.GetElapsedTime(started));
     }
 
@@ -80,6 +87,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         reference.Provider.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.') &&
         reference.Key.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character)) &&
         reference.Version.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character));
+
+    internal static bool ValidReconcileCommand(ShellCommand? command) =>
+        command is not null && !string.IsNullOrWhiteSpace(command.Script) && !command.Script.Contains('\0') &&
+        command.Environment?.All(entry => ShellCommand.IsValidEnvironmentName(entry.Key) &&
+            entry.Value is not null && !entry.Value.Contains('\0')) != false &&
+        (command.Timeout is null || command.Timeout > TimeSpan.Zero &&
+            command.Timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1));
 
     private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
         Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
@@ -355,6 +369,33 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case ReadExecNode read:
                         Profile(read.Command);
                         Define(read.Output);
+                        break;
+                    case ReconcileNode reconcile:
+                        if (string.IsNullOrWhiteSpace(reconcile.Kind) || reconcile.Kind.Any(char.IsControl))
+                            Error("RECONCILE_KIND", $"{path} requires a nonblank reconcile kind without control characters.");
+                        if (string.IsNullOrWhiteSpace(reconcile.Name) || reconcile.Name.Any(char.IsControl))
+                            Error("RECONCILE_NAME", $"{path} requires a nonblank reconcile name without control characters.");
+                        if (reconcile.Probe is null)
+                            Error("RECONCILE_PROBE", $"{path} requires a read-only probe profile.");
+                        else
+                        {
+                            Profile(reconcile.Probe);
+                            foreach (var os in OperatingSystems())
+                            {
+                                if (reconcile.Probe.TrySelect(os, out var probe) && !ValidReconcileCommand(probe))
+                                    Error("RECONCILE_PROBE", $"{path} requires a valid {os} probe command.");
+                            }
+                        }
+                        if (!reconcile.HasDecide || !reconcile.HasApply)
+                            Error("RECONCILE_CALLBACK", $"{path} requires decision and apply callbacks.");
+                        if (reconcile.Dependencies is null || reconcile.Dependencies.Any(reference => reference is null))
+                            Error("RECONCILE_DEPENDENCIES", $"{path} requires non-null dependency references.");
+                        else
+                            Dependencies(reconcile.Dependencies);
+                        if (reconcile.Output is null || reconcile.Output.IsTargetValue)
+                            Error("RECONCILE_OUTPUT", $"{path} requires a non-inventory change output reference.");
+                        else
+                            Define(reconcile.Output);
                         break;
                     case WaitUntilNode wait:
                         if (!wait.HasPredicate)

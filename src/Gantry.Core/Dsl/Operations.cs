@@ -28,6 +28,52 @@ public abstract partial class StepBuilder
     public ValueRef<CommandResult> ReadExec(ValueRef<ShellCommand> command, string? name = null, bool redacted = false) =>
         ReadExec(PlatformProfile<ShellCommand>.FromValue(command), name, redacted);
 
+    /// <summary>Probes current target state and conditionally reconciles it with a shell command.</summary>
+    /// <remarks>
+    /// Like ReadExec, the probe must be read-only. The decision receives the full probe result, including its exit code.
+    /// Plan evaluates the decision without building or executing the apply command. Apply probes again, evaluates the
+    /// decision with fresh state, and builds and executes the apply command only when Changed is true. The engine
+    /// checks its exit code. A successful command reports a change unless the optional result callback maps its
+    /// successful result to a different ChangeResult. Plan defers the probe when a prior mutation or dependency
+    /// is pending. The returned value represents the actual apply result, not a predicted change from plan.
+    /// Callbacks must declare every value reference they read in dependencies. Decision summaries are for display,
+    /// must not contain sensitive data, and are suppressed when redacted is true.
+    /// </remarks>
+    public ValueRef<ChangeResult> Reconcile<TState>(
+        string kind, string name, PlatformProfile<ShellCommand> probe,
+        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
+        Func<TState, IValueReader, ShellCommand> apply,
+        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
+        Func<CommandResult, ChangeResult>? result = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(kind);
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentNullException.ThrowIfNull(probe);
+        ArgumentNullException.ThrowIfNull(decide);
+        ArgumentNullException.ThrowIfNull(apply);
+        return AddOutput<ChangeResult>(name, name,
+            output => new ReconcileNode<TState>(output.Name, kind, probe, decide, apply,
+                dependencies?.ToImmutableArray() ?? [], output) { Redacted = redacted, Result = result });
+    }
+
+    /// <summary>Reconciles state with the same read-only probe on all platforms.</summary>
+    public ValueRef<ChangeResult> Reconcile<TState>(
+        string kind, string name, ShellCommand probe,
+        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
+        Func<TState, IValueReader, ShellCommand> apply,
+        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
+        Func<CommandResult, ChangeResult>? result = null) =>
+        Reconcile(kind, name, Platform.Select(probe, probe), decide, apply, dependencies, redacted, result);
+
+    /// <summary>Reconciles state using a read-only probe command computed for the current target.</summary>
+    public ValueRef<ChangeResult> Reconcile<TState>(
+        string kind, string name, ValueRef<ShellCommand> probe,
+        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
+        Func<TState, IValueReader, ShellCommand> apply,
+        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
+        Func<CommandResult, ChangeResult>? result = null) =>
+        Reconcile(kind, name, PlatformProfile<ShellCommand>.FromValue(probe), decide, apply, dependencies, redacted, result);
+
     /// <summary>Polls a file and returns the contents that satisfy the predicate.</summary>
     public ValueRef<ReadOnlyMemory<byte>?> WaitUntil(
         PlatformProfile<string> probe, Func<ReadOnlyMemory<byte>?, bool> predicate,

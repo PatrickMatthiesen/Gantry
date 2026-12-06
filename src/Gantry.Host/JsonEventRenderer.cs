@@ -36,7 +36,9 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         value.Diagnostic,
         value.Disposition,
         value.Summary,
-        value.Diff
+        value.Diff,
+        value.ReconcileKind,
+        value.Changed
     });
 
     public void Render(CheckResult result, TimeSpan elapsed) => Render(result, elapsed, explain: false);
@@ -72,7 +74,9 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
             step.Path,
             step.Outcome,
             durationMs = step.Duration.TotalMilliseconds,
-            step.Summary
+            step.Summary,
+            step.ReconcileKind,
+            step.Changed
         }));
 
     public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) => Write(new

@@ -70,7 +70,9 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                 PlanDisposition.Skipped => "[grey]skipped[/]",
                 _ => "[grey]ok[/]"
             };
-            return $"{Escape(StepName(step.Path))} {label}";
+            if (step.ReconcileKind is not null && step.Disposition != PlanDisposition.Skipped)
+                label = ReconcileStatus(step.Changed, provisional: true);
+            return $"{StepLabel(step.Path, step.ReconcileKind)} {label}";
         }, (node, step) =>
         {
             RenderStepSummary(node, step.Summary);
@@ -88,7 +90,7 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         if (includeSteps)
         {
             RenderTree("Apply", result.Steps, step => step.Path, step => step.TargetId, step => step.IsController,
-                step => $"{Escape(StepName(step.Path))} {Outcome(step.Outcome)} {Milliseconds(step.Duration)}",
+                step => $"{StepLabel(step.Path, step.ReconcileKind)} {StepStatus(step.Outcome, step.ReconcileKind, step.Changed)} {Milliseconds(step.Duration)}",
                 (node, step) => RenderStepSummary(node, step.Summary));
         }
 
@@ -132,7 +134,9 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         {
             foreach (var node in nodes)
             {
-                var label = $"{node.Kind}: {node.Name}";
+                var label = node.ReconcileKind is { } reconcileKind
+                    ? $"{node.Kind}: {reconcileKind} {node.Name}"
+                    : $"{node.Kind}: {node.Name}";
                 if (node.Dispatch is { } dispatch)
                 {
                     if (node.BatchSize is { } size)
@@ -196,12 +200,13 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                 case ExecutionEventKind.ScopeCompleted:
                     console.MarkupLine($"{indent}{Outcome(value.Outcome)} [grey]scope:[/] {Escape(StepName(value.Path))}{target}{elapsed}");
                     break;
-                case ExecutionEventKind.StepStarted when value.Summary is { } startedSummary:
-                    console.MarkupLine($"{indent}[grey]starting:[/] {Escape(StepName(value.Path))}{target}");
-                    console.MarkupLine($"{indent}  [grey]{Escape(startedSummary)}[/]");
+                case ExecutionEventKind.StepStarted when value.Summary is not null || value.ReconcileKind is not null:
+                    console.MarkupLine($"{indent}[grey]starting:[/] {StepLabel(value.Path, value.ReconcileKind)}{target}");
+                    if (value.Summary is { } startedSummary)
+                        console.MarkupLine($"{indent}  [grey]{Escape(startedSummary)}[/]");
                     break;
                 case ExecutionEventKind.StepCompleted:
-                    console.MarkupLine($"{indent}{Outcome(value.Outcome)} {Escape(StepName(value.Path))}{target}{elapsed}");
+                    console.MarkupLine($"{indent}{StepStatus(value.Outcome, value.ReconcileKind, value.Changed)} {StepLabel(value.Path, value.ReconcileKind)}{target}{elapsed}");
                     if (value.Summary is { } summary)
                         console.MarkupLine($"{indent}  [grey]{Escape(summary)}[/]");
                     break;
@@ -296,6 +301,22 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         step.Disposition == PlanDisposition.Deferred && step.Summary?.StartsWith("Provisional ", StringComparison.OrdinalIgnoreCase) == true;
 
     private static string StepName(IReadOnlyList<string> path) => path.Count == 0 ? "(run)" : path[^1];
+
+    private static string StepLabel(IReadOnlyList<string> path, string? reconcileKind) =>
+        Escape(reconcileKind is null ? StepName(path) : $"{reconcileKind}: {StepName(path)}");
+
+    private static string ReconcileStatus(bool? changed, bool provisional = false) => changed switch
+    {
+        true when provisional => "[yellow]changed (provisional)[/]",
+        true => "[green]✓ changed[/]",
+        false => "[green]no change[/]",
+        null => "[yellow]pending[/]"
+    };
+
+    private static string StepStatus(StepOutcome? outcome, string? reconcileKind, bool? changed) =>
+        reconcileKind is not null && outcome is StepOutcome.Changed or StepOutcome.Unchanged
+            ? ReconcileStatus(changed)
+            : Outcome(outcome);
 
     private static string Escape(string value)
     {
