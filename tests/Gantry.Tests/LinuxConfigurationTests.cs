@@ -26,6 +26,21 @@ public sealed class LinuxConfigurationTests
     private const string Validator = "visudo -cf \"$GANTRY_VALIDATION_PATH\"";
 
     [Fact]
+    public void AuthorizedKeysRetainsOriginalSignature()
+    {
+        var method = typeof(LinuxConfigurationExtensions).GetMethod(nameof(LinuxConfigurationExtensions.EnsureAuthorizedKeys),
+            [typeof(StepBuilder), typeof(string), typeof(string), typeof(string), typeof(IEnumerable<string>),
+                typeof(LinuxResourceState), typeof(string)]);
+        Assert.NotNull(method);
+        Assert.Equal(typeof(ValueRef<ChangeResult>), method.ReturnType);
+        Assert.All(method.GetParameters(), parameter => Assert.False(parameter.IsOptional));
+
+        var builder = new PipelineBuilder("Original signature");
+        builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], LinuxResourceState.Present, "Keys");
+        Assert.IsType<WriteFileNode>(builder.Build().Body[1]);
+    }
+
+    [Fact]
     public async Task AuthorizedKeysCreatesExactFileAndRepairsDrift()
     {
         var fixture = Fixture();
@@ -72,6 +87,241 @@ public sealed class LinuxConfigurationTests
             builder.EnsureAuthorizedKeys("alice", "alice", Home, []));
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
         fixture.Target("linux").AssertFile(KeysPath, "");
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysPreservesAndAppendsDistinctKeys()
+    {
+        var fixture = Fixture();
+        var unrelated = WireKey("ssh-ed25519", "ssh-ed25519", Enumerable.Repeat((byte)2, 32).ToArray());
+        var existing = "# existing keys\r\n\r\n" + unrelated + " unrelated\n" +
+            "  \t" + Key.Replace(" alice", " original comment").Replace(" ", "\t") + "\r\n" +
+            "unrecognized line without final newline";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var builder = new PipelineBuilder("Append keys");
+        var output = builder.EnsureAuthorizedKeys("alice", "alice", Home,
+            [Key, OtherKey, OtherKey, OtherKey.Replace("second", "different comment")],
+            LinuxResourceState.Present, "Keys", false);
+        var pipeline = builder.Build();
+        Assert.Collection(pipeline.Body,
+            node =>
+            {
+                var directory = Assert.IsType<EnsureDirectoryNode>(node);
+                Assert.Equal(Ssh, directory.Path.Linux);
+                Assert.False(directory.Path.HasWindows);
+                AssertAccess(directory.Access, "alice", "alice", 0x1c0);
+            },
+            node =>
+            {
+                var file = Assert.IsType<TransformFileNode>(node);
+                Assert.Equal(KeysPath, file.Path.Linux);
+                Assert.False(file.Path.HasWindows);
+                AssertAccess(file.Access, "alice", "alice", 0x180);
+            },
+            node => Assert.Same(output, Assert.IsType<ComputeNode<ChangeResult>>(node).Output));
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Keys");
+        target.AssertFile(KeysPath, existing + "\n" + OtherKey + "\n");
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", PlanDisposition.NoChange);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded()
+            .AssertStep("linux", "Keys: .ssh directory", StepOutcome.Unchanged)
+            .AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing + "\n" + OtherKey + "\n");
+    }
+
+    [Theory]
+    [InlineData("restrict")]
+    [InlineData("from=\"192.0.2.1\",command=\"echo hello world\",no-pty")]
+    [InlineData("command=\"echo \\\"quoted string\\\"\"")]
+    [InlineData("RESTRICT,permitopen=\"localhost:22\",X11-forwarding")]
+    [InlineData("environment=\"A=x,y\",expiry-time=\"20300101Z\",no-touch-required,verify-required")]
+    public async Task NonExclusiveAuthorizedKeysDoesNotDuplicateRestrictedKeys(string options)
+    {
+        var fixture = Fixture();
+        // Preserve invalid UTF-8 in a comment and the missing final newline byte for byte.
+        byte[] existing = [.. "# "u8, 0xff, (byte)'\n',
+            .. Encoding.UTF8.GetBytes("\t" + options + "\t" + Key.Replace("alice", "restricted"))];
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Keys");
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing);
+    }
+
+    [Theory]
+    [InlineData("rsa-sha2-256")]
+    [InlineData("rsa-sha2-512")]
+    public async Task NonExclusiveAuthorizedKeysDoesNotDuplicateRestrictedRsaAliases(string alias)
+    {
+        var fixture = Fixture();
+        var key = WireKey("ssh-rsa", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 });
+        var existing = "restrict " + key.Replace("ssh-rsa", alias) + " restricted";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted RSA key", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing);
+    }
+
+    [Theory]
+    [InlineData("ssh-rsa")]
+    [InlineData("rsa-sha2-512")]
+    [InlineData("ssh-dss")]
+    public async Task NonExclusiveAuthorizedKeysMatchesEquivalentRestrictedMpints(string type)
+    {
+        var fixture = Fixture();
+        var key = type == "ssh-dss"
+            ? WireKey(type, type, [1], [2], [3], [0, 128])
+            : WireKey("ssh-rsa", "ssh-rsa", [1, 0, 1], [0, 128]);
+        var equivalent = type == "ssh-dss"
+            ? WireKey(type, type, [0, 1], [0, 2], [0, 0, 3], [0, 0, 128])
+            : WireKey(type, "ssh-rsa", [0, 1, 0, 1], [0, 0, 128]);
+        var existing = "restrict\t" + equivalent + " restricted";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted key", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing);
+
+        var builder = new PipelineBuilder("Invalid declared key");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [equivalent]));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysMatchesEquivalentRestrictedEd25519Encoding()
+    {
+        var fixture = Fixture();
+        var existing = "\tcommand=\"echo hello\",no-port-forwarding\t" +
+            Key.Replace("AAAAIA", "AAAA\r\v\fIA").Replace(" alice", "\tother comment");
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted key", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing);
+    }
+
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("restrict,unknown")]
+    [InlineData("restrict,")]
+    [InlineData("restrict, no-pty")]
+    [InlineData("restrict,\tcommand=\"echo hello\",no-pty")]
+    [InlineData("restrict,,no-pty")]
+    [InlineData("command=echo")]
+    [InlineData("command=\"echo hello\"extra")]
+    [InlineData("command=\"unterminated value")]
+    [InlineData("restrict=\"yes\"")]
+    public async Task NonExclusiveAuthorizedKeysRejectsAmbiguousMatchingOptions(string options)
+    {
+        var fixture = Fixture();
+        byte[] existing = [.. "# "u8, 0xff, (byte)'\n',
+            .. Encoding.UTF8.GetBytes(options + " " + Key)];
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var prepare = PipelineBuilder.Build("Prepare keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [], exclusive: false));
+        (await fixture.ApplyAsync(prepare)).AssertSucceeded();
+        var pipeline = PipelineBuilder.Build("Ambiguous keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, OtherKey], name: "Keys", exclusive: false));
+
+        var transform = Assert.IsType<TransformFileNode>(pipeline.Body[1]);
+        var failure = Assert.Throws<InvalidOperationException>(() => transform.Transform(existing, null!));
+        Assert.Contains("unrecognized or malformed authorized_keys options on line 2", failure.Message);
+        Assert.False((await fixture.PlanAsync(pipeline)).Succeeded);
+        Assert.False((await fixture.ApplyAsync(pipeline)).Succeeded);
+        target.AssertFile(KeysPath, existing);
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysRepairsFileAccessWithoutChangingContent()
+    {
+        var fixture = Fixture();
+        var existing = "# existing\r\nrestrict " + Key;
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", PlanDisposition.NoChange);
+
+        var drift = PipelineBuilder.Build("Access drift", builder =>
+            builder.WriteFile(builder.Platform.Linux(KeysPath), Encoding.UTF8.GetBytes(existing),
+                builder.Platform.Linux(new PosixFileAccess("root", "root", UnixFileMode.UserRead | UnixFileMode.OtherRead))));
+        (await fixture.ApplyAsync(drift)).AssertSucceeded();
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Keys");
+        Assert.Equal("File permissions change.", Assert.Single(plan.Steps, step => step.Path.Last() == "Keys").Summary);
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Keys");
+        target.AssertFile(KeysPath, existing);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysDoesNotTreatCommentTextAsKeys()
+    {
+        var fixture = Fixture();
+        var existing = $"  # {Key}\n{OtherKey} {Key}\nrestrict {OtherKey} {Key}\n" +
+            $"command=\"{Key}\" {OtherKey}\ndisabled {OtherKey} {Key}\n";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Comments", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing + Key + "\n");
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysDoesNotTreatCertificateCommentsAsKeys()
+    {
+        const string certificate = "ssh-ed25519-cert-v01@openssh.com " +
+            "AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIN1I+aK1PoqDrBAhmkiL93rTfgVJkBx3LI3cA1ztYzPx" +
+            "AAAAIMcSMrrKuZUoOGKNEp+cmg3DbRVinz5G1w7ACVjIQZKeAAAAAAAAAAAAAAABAAAABHRlc3QAAAAJAAAABWFsaWNl" +
+            "AAAAAAAAAAD//////////wAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcA" +
+            "AAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAz" +
+            "AAAAC3NzaC1lZDI1NTE5AAAAIMEpJNYDqKHZ5IE7bZQOrKwwX0A6u6aGqE8198cBW3XPAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEAscBmPKmD9" +
+            "TPlXxCTh6hQXrxsIp2+M6kF1Q1/tThg8nO9q92YSCz86Mcig9blEIBgixpFJLUdUXAi1bOtQZ+gK";
+        var fixture = Fixture();
+        var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Comments", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing + Key + "\n");
+
+        var builder = new PipelineBuilder("Invalid certificate declaration");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [certificate]));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NonExclusiveAuthorizedKeysCreatesMissingFile(bool empty)
+    {
+        var fixture = Fixture();
+        var pipeline = PipelineBuilder.Build("Create keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, empty ? [] : [Key, Key],
+                name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Keys");
+        fixture.Target("linux").AssertFile(KeysPath, empty ? "" : Key + "\n");
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysEmptyListPreservesExistingFile()
+    {
+        var fixture = Fixture();
+        var target = fixture.Target("linux").WithFile(KeysPath, Key);
+        var pipeline = PipelineBuilder.Build("Empty keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [], exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, Key);
     }
 
     [Theory]
@@ -129,6 +379,7 @@ public sealed class LinuxConfigurationTests
 
     [Theory]
     [InlineData("keys", KeysPath)]
+    [InlineData("keys-non-exclusive", KeysPath)]
     [InlineData("sudoers", SudoersPath)]
     [InlineData("cron", CronPath)]
     public async Task AbsentProbesAndRemovesOnlyManagedFile(string resource, string path)
@@ -317,11 +568,13 @@ public sealed class LinuxConfigurationTests
     [InlineData("ssh-ed25519 A")]
     [InlineData("ssh-ed25519 AAAA")]
     [InlineData("ssh-rsa AAAA")]
+    [InlineData("restrict " + Key)]
     [InlineData("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")]
     public void RejectsInvalidKeys(string key)
     {
         var builder = new PipelineBuilder("Invalid");
         Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, key]));
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, key], exclusive: false));
         Assert.Empty(builder.Build().Body);
     }
 
@@ -350,6 +603,8 @@ public sealed class LinuxConfigurationTests
     {
         var keys = new[]
         {
+            WireKey("rsa-sha2-256", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 }),
+            WireKey("rsa-sha2-512", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 }),
             WireKey("ssh-ed25519", "ssh-rsa", new byte[32]),
             WireKey("ssh-ed25519", "ssh-ed25519", new byte[31]),
             WireKey("ssh-ed25519", "ssh-ed25519", new byte[32], []),
@@ -409,6 +664,7 @@ public sealed class LinuxConfigurationTests
         var builder = new PipelineBuilder("Invalid absent declaration");
         const LinuxResourceState absent = LinuxResourceState.Absent;
         Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [], absent));
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [], absent, exclusive: false));
         Assert.Throws<ArgumentException>(() => builder.EnsureSudoersRule("maintenance", Rule, absent));
         Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", schedule: Schedule, state: absent));
         Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", user: "alice", state: absent));
@@ -484,7 +740,9 @@ public sealed class LinuxConfigurationTests
         switch (resource)
         {
             case "keys":
-                builder.EnsureAuthorizedKeys("alice", "alice", Home, state: LinuxResourceState.Absent, name: "Remove");
+            case "keys-non-exclusive":
+                builder.EnsureAuthorizedKeys("alice", "alice", Home, state: LinuxResourceState.Absent,
+                    name: "Remove", exclusive: resource == "keys");
                 break;
             case "sudoers":
                 builder.EnsureSudoersRule("maintenance", state: LinuxResourceState.Absent, name: "Remove");

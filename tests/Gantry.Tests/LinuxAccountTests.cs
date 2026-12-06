@@ -13,6 +13,19 @@ public sealed class LinuxAccountTests
     private const string Name = "Ensure account";
     private static readonly CommandResult Missing = Row("missing");
 
+    [Fact]
+    public void OriginalUserMethodSignatureRemainsAvailable()
+    {
+        var original = typeof(LinuxAccountExtensions).GetMethod(nameof(LinuxAccountExtensions.EnsureLinuxUser),
+            [typeof(StepBuilder), typeof(string), typeof(LinuxResourceState), typeof(int?), typeof(string),
+                typeof(IEnumerable<string>), typeof(string), typeof(string), typeof(string), typeof(bool), typeof(string)]);
+        Assert.NotNull(original);
+
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", LinuxResourceState.Present, null, null, null, null, null, null, false, Name));
+        Assert.Contains("useradd -- 'app' >/dev/null", Apply(pipeline, Missing));
+    }
+
     [Theory]
     [InlineData("missing", "groupadd -g '1200' -r -- 'app'", "Create group app.")]
     [InlineData("app:x:1000:", "groupmod -g '1200' -- 'app'", "Update group app: GID.")]
@@ -87,18 +100,39 @@ public sealed class LinuxAccountTests
         fixture.Target("node").AssertCommandInvoked(apply, 1);
     }
 
-    [Fact]
-    public async Task UserUpdatesOnlyDriftingFieldsAndIsIdempotent()
+    [Theory]
+    [InlineData(true, " -m")]
+    [InlineData(false, " -M")]
+    [InlineData(null, "")]
+    public async Task UserCreationControlsHomeDirectoryCreation(bool? createHome, string expectedOption)
+    {
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", home: "/srv/app", system: true, name: Name, createHome: createHome));
+        var fixture = Fixture(pipeline, Missing);
+        var apply = Apply(pipeline, Missing);
+        Assert.Contains($"useradd -r -d '/srv/app'{expectedOption} -- 'app' >/dev/null", apply);
+        fixture.Target("node").WithCommandResponse(apply, Row("app:x:2300:1200::/srv/app:/bin/sh"));
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "linux-user", true);
+        fixture.Target("node").AssertCommandInvoked(apply, 1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task UserUpdatesOnlyDriftingFieldsAndIsIdempotent(bool? createHome)
     {
         var pipeline = PipelineBuilder.Build("User", graph =>
             graph.EnsureLinuxUser("app", uid: 2300, primaryGroup: "app", groups: ["logs", "staff"],
-                home: "/srv/app", shell: "/bin/sh", comment: "", system: true, name: Name));
+                home: "/srv/app", shell: "/bin/sh", comment: "", system: true, name: Name, createHome: createHome));
         var before = Row("app:x:2200:1200:Old comment:/srv/app:/bin/bash\nold\nold\0logs\0extra\0");
         var after = Row("app:x:2300:1201::/srv/app:/bin/sh\napp\nstaff\0logs\0app\0");
         var apply = Apply(pipeline, before);
         Assert.Contains("usermod -u '2300' -g 'app' -G 'logs,staff' -s '/bin/sh' -c '' -- 'app'", apply);
         Assert.DoesNotContain(" -d ", apply);
         Assert.DoesNotContain(" -m ", apply);
+        Assert.DoesNotContain(" -M ", apply);
         Assert.DoesNotContain(" -r ", apply);
         var fixture = Fixture(pipeline, before, before, after);
         fixture.Target("node").WithCommandResponse(apply, after);
@@ -107,11 +141,14 @@ public sealed class LinuxAccountTests
         fixture.Target("node").AssertCommandInvoked(apply, 1);
     }
 
-    [Fact]
-    public async Task UnspecifiedAttributesAreUnmanaged()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)]
+    public async Task UserWithNoManagedAttributesIsUnchanged(bool? createHome)
     {
         var pipeline = PipelineBuilder.Build("User", graph =>
-            graph.EnsureLinuxUser("app", name: Name));
+            graph.EnsureLinuxUser("app", name: Name, createHome: createHome));
         var before = Row("app:x:2300:1200:Existing:/srv/app:/bin/bash");
         var fixture = Fixture(pipeline, before);
         Assert.DoesNotContain("id -", Probe(pipeline, "linux-user"));
@@ -254,7 +291,7 @@ public sealed class LinuxAccountTests
     public async Task UserAbsentPreservesHome(string snapshot, bool changed)
     {
         var pipeline = PipelineBuilder.Build("User", graph =>
-            graph.EnsureLinuxUser("app", LinuxResourceState.Absent, name: Name));
+            graph.EnsureLinuxUser("app", LinuxResourceState.Absent, name: Name, createHome: null));
         var before = Row(snapshot);
         var fixture = Fixture(pipeline, before);
         if (changed)
@@ -400,6 +437,8 @@ public sealed class LinuxAccountTests
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxGroup("app", LinuxResourceState.Absent, gid: 1200));
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", LinuxResourceState.Absent, home: "/home/app"));
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", LinuxResourceState.Absent, groups: []));
+        Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", LinuxResourceState.Absent, createHome: true));
+        Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", LinuxResourceState.Absent, createHome: false));
         Assert.Empty(builder.Build().Body);
     }
 

@@ -15,17 +15,27 @@ public static class LinuxConfigurationExtensions
     private const UnixFileMode SudoersMode = UnixFileMode.UserRead | UnixFileMode.GroupRead;
     private const UnixFileMode CronMode = PrivateFile | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
 
-    /// <summary>Manages the entire authorized_keys file in the explicit home directory, not individual keys.</summary>
+    /// <summary>Manages the entire authorized_keys file in the explicit home directory.</summary>
+    public static ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder,
+        string user, string group, string homePath, IEnumerable<string>? keys,
+        LinuxResourceState state, string? name) =>
+        EnsureAuthorizedKeys(builder, user, group, homePath, keys, state, name, exclusive: true);
+
+    /// <summary>Manages authorized_keys in the explicit home directory.</summary>
     /// <remarks>Present ensures the .ssh directory and file and returns their combined change result. Absent removes only
     /// authorized_keys and leaves the directory and other files intact. Present accepts bare RSA, DSA,
     /// Ed25519, ECDSA NIST curve and OpenSSH security-key public keys, with optional comments. Key
     /// validation checks wire format, not cryptographic strength, mathematical validity or sshd policy.
-    /// ECDSA points must use uncompressed encoding. Certificates and per-key options are not supported.
-    /// An explicit empty list writes an empty file. Removal refuses symlinks and requires every ancestor
+    /// ECDSA points must use uncompressed encoding. Certificates and per-key options are not accepted in
+    /// declarations. By default, Present replaces the entire file, and an explicit empty list writes an empty file.
+    /// With exclusive set to false, Present preserves existing bytes and appends missing keys by key type and
+    /// blob, regardless of comment or recognized existing key options. A matching key with ambiguous options
+    /// fails without changing the file. An empty list preserves existing content.
+    /// Absent removes the whole file regardless of exclusive. Removal refuses symlinks and requires every ancestor
     /// to be owned by root or the effective user without group or other write permissions.</remarks>
     public static ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder,
         string user, string group, string homePath, IEnumerable<string>? keys = null,
-        LinuxResourceState state = LinuxResourceState.Present, string? name = null)
+        LinuxResourceState state = LinuxResourceState.Present, string? name = null, bool exclusive = true)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ValidateState(state);
@@ -46,13 +56,15 @@ public static class LinuxConfigurationExtensions
 
         ArgumentNullException.ThrowIfNull(keys);
         var lines = keys.ToArray();
-        foreach (var key in lines)
-            ValidateKey(key);
-        var content = lines.Length == 0 ? "" : string.Join('\n', lines) + "\n";
+        var identities = lines.Select(ValidateKey).ToArray();
         var directoryChange = builder.EnsureDirectory(builder.Platform.Linux(directory),
             builder.Platform.Linux(new PosixFileAccess(user, group, PrivateDirectory)),
             $"{stepName}: .ssh directory");
-        var fileChange = WriteConfiguration(builder, path, content, user, group, PrivateFile, stepName);
+        var fileChange = exclusive
+            ? WriteConfiguration(builder, path, lines.Length == 0 ? "" : string.Join('\n', lines) + "\n",
+                user, group, PrivateFile, stepName)
+            : builder.TransformFile(builder.Platform.Linux(path), current => AppendAuthorizedKeys(current, lines, identities),
+                builder.Platform.Linux(new PosixFileAccess(user, group, PrivateFile)), stepName);
         return builder.Compute(directoryChange, fileChange, (directoryResult, fileResult) =>
             new ChangeResult(directoryResult.Changed || fileResult.Changed), $"{stepName}: combined changes");
     }
@@ -200,7 +212,7 @@ public static class LinuxConfigurationExtensions
             throw new ArgumentException("Use a nonempty single line without control characters.", parameter);
     }
 
-    private static void ValidateKey(string key)
+    private static (string Type, string Blob) ValidateKey(string key)
     {
         ValidateLine(key, "keys");
         // Accept bare public keys and optional comments. Do not accept per-key options.
@@ -209,25 +221,252 @@ public static class LinuxConfigurationExtensions
         {
             var type = match.Groups["type"].Value;
             var blob = match.Groups["blob"].Value;
-            var bytes = new byte[blob.Length];
-            if (Convert.TryFromBase64String(blob, bytes, out var written) &&
-                Convert.ToBase64String(bytes, 0, written) == blob &&
-                ValidKeyBlob(type, bytes.AsSpan(0, written)))
-                return;
+            if (ValidKeyTextBlob(type, blob))
+                return (type, blob);
         }
         throw new ArgumentException("Use a supported bare SSH public key with a valid key blob and optional comment.", "keys");
+    }
+
+    private static ReadOnlyMemory<byte> AppendAuthorizedKeys(ReadOnlyMemory<byte>? current, string[] lines,
+        (string Type, string Blob)[] identities)
+    {
+        var existing = current.GetValueOrDefault();
+        var requested = identities.ToHashSet();
+        var pending = new HashSet<(string Type, string Blob)>(requested);
+        var unread = existing.Span;
+        var lineNumber = 0;
+        while (!unread.IsEmpty && requested.Count > 0)
+        {
+            lineNumber++;
+            var newline = unread.IndexOf((byte)'\n');
+            var line = newline < 0 ? unread : unread[..newline];
+            unread = newline < 0 ? [] : unread[(newline + 1)..];
+            // SSH lines are LF-delimited, optionally terminated by CR before LF.
+            if (!line.IsEmpty && line[^1] == (byte)'\r')
+                line = line[..^1];
+            var nul = line.IndexOf((byte)0);
+            if (nul >= 0)
+                line = line[..nul];
+            line = TrimKeyWhitespace(line);
+            if (line.IsEmpty || line[0] == (byte)'#')
+                continue;
+
+            // A valid key starts either at the first field or after a single options field.
+            // Stop at an unrelated valid key before inspecting its comment.
+            var first = ReadKeyField(ref line, quoted: true, out var inQuote);
+            var second = ReadKeyField(ref line);
+            if (ExistingKeyIdentity(first, second) is { } bare)
+            {
+                pending.Remove(bare);
+                continue;
+            }
+            var third = ReadKeyField(ref line);
+            if (ExistingKeyIdentity(second, third) is { } withOptions)
+            {
+                if (requested.Contains(withOptions) && !ValidKeyOptions(first))
+                    throw AmbiguousKeyOptions(lineNumber);
+                pending.Remove(withOptions);
+                continue;
+            }
+
+            // Malformed options may contain whitespace between fields or an unclosed quote.
+            // In either case, fail rather than append an unrestricted matching key.
+            if (inQuote)
+            {
+                ReadKeyField(ref first);
+                if (ContainsRequestedIdentity(first, requested))
+                    throw AmbiguousKeyOptions(lineNumber);
+            }
+            else if (ContainsRequestedIdentity(line, requested, third))
+                throw AmbiguousKeyOptions(lineNumber);
+        }
+
+        if (pending.Count == 0)
+            return existing;
+
+        using var output = new MemoryStream();
+        output.Write(existing.Span);
+        if (!existing.IsEmpty && existing.Span[^1] != (byte)'\n')
+            output.WriteByte((byte)'\n');
+        for (var i = 0; i < lines.Length && pending.Count > 0; i++)
+        {
+            if (pending.Remove(identities[i]))
+            {
+                output.Write(Encoding.UTF8.GetBytes(lines[i]));
+                output.WriteByte((byte)'\n');
+            }
+        }
+        return output.ToArray();
+    }
+
+    private static ReadOnlySpan<byte> TrimKeyWhitespace(ReadOnlySpan<byte> line)
+    {
+        while (!line.IsEmpty && line[0] is (byte)' ' or (byte)'\t')
+            line = line[1..];
+        return line;
+    }
+
+    private static bool ContainsRequestedIdentity(ReadOnlySpan<byte> line,
+        HashSet<(string Type, string Blob)> requested, scoped ReadOnlySpan<byte> previous = default)
+    {
+        while (!line.IsEmpty)
+        {
+            var next = ReadKeyField(ref line);
+            if (ExistingKeyIdentity(previous, next) is { } identity && requested.Contains(identity))
+                return true;
+            previous = next;
+        }
+        return false;
+    }
+
+    private static InvalidOperationException AmbiguousKeyOptions(int lineNumber) =>
+        new($"A requested key has unrecognized or malformed authorized_keys options on line {lineNumber}.");
+
+    private static (string Type, string Blob)? ExistingKeyIdentity(ReadOnlySpan<byte> type, ReadOnlySpan<byte> blob)
+    {
+        var name = Encoding.ASCII.GetString(type) switch
+        {
+            "rsa-sha2-256" or "rsa-sha2-512" => "ssh-rsa",
+            "rsa-sha2-256-cert-v01@openssh.com" or "rsa-sha2-512-cert-v01@openssh.com" => "ssh-rsa-cert-v01@openssh.com",
+            var other => other
+        };
+        // OpenSSH's base64 decoder ignores ASCII whitespace, including vertical tab and form feed.
+        var encoded = string.Concat(Encoding.ASCII.GetString(blob).Where(c => c is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f')));
+        var bytes = new byte[encoded.Length];
+        if (!Convert.TryFromBase64String(encoded, bytes, out var written) ||
+            Convert.ToBase64String(bytes, 0, written) != encoded)
+            return null;
+        var wire = bytes.AsSpan(0, written);
+        if (name is "ssh-rsa" or "ssh-dss")
+        {
+            // Existing keys can contain redundant positive mpint sign bytes. Declarations cannot.
+            var normalized = NormalizeMpints(name, wire);
+            return normalized is null ? null : (name, Convert.ToBase64String(normalized));
+        }
+        return ValidKeyBlob(name, wire) || ValidCertificateBlob(name, wire)
+            ? (name, Convert.ToBase64String(wire)) : null;
+    }
+
+    private static byte[]? NormalizeMpints(string type, ReadOnlySpan<byte> blob)
+    {
+        if (!ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)))
+            return null;
+        using var output = new MemoryStream();
+        WriteWireString(output, wireType);
+        for (var i = 0; i < (type == "ssh-rsa" ? 2 : 4); i++)
+        {
+            if (!ReadString(ref blob, out var value) || !NormalizePositiveMpint(ref value))
+                return null;
+            WriteWireString(output, value);
+        }
+        return blob.IsEmpty ? output.ToArray() : null;
+    }
+
+    private static void WriteWireString(Stream output, ReadOnlySpan<byte> value)
+    {
+        Span<byte> length = stackalloc byte[sizeof(uint)];
+        BinaryPrimitives.WriteUInt32BigEndian(length, (uint)value.Length);
+        output.Write(length);
+        output.Write(value);
+    }
+
+    private static bool NormalizePositiveMpint(ref ReadOnlySpan<byte> value)
+    {
+        if (value.IsEmpty || (value[0] & 0x80) != 0)
+            return false;
+        while (value.Length > 1 && value[0] == 0 && (value[1] & 0x80) == 0)
+            value = value[1..];
+        return value[0] != 0 || value.Length > 1;
+    }
+
+    private static bool ValidKeyTextBlob(string type, string blob)
+    {
+        var bytes = new byte[blob.Length];
+        return Convert.TryFromBase64String(blob, bytes, out var written) &&
+            Convert.ToBase64String(bytes, 0, written) == blob &&
+            ValidKeyBlob(type, bytes.AsSpan(0, written));
+    }
+
+    private static bool ValidKeyOptions(ReadOnlySpan<byte> field)
+    {
+        // Recognize OpenSSH option names and field syntax only, not option values or policy.
+        while (!field.IsEmpty)
+        {
+            var separator = field.IndexOfAny((byte)'=', (byte)',');
+            var name = Encoding.ASCII.GetString(separator < 0 ? field : field[..separator]).ToLowerInvariant();
+            field = separator < 0 ? [] : field[separator..];
+            switch (name)
+            {
+                case "restrict" or "cert-authority" or "agent-forwarding" or "no-agent-forwarding" or
+                    "port-forwarding" or "no-port-forwarding" or "pty" or "no-pty" or "user-rc" or
+                    "no-user-rc" or "x11-forwarding" or "no-x11-forwarding" or "no-touch-required" or
+                    "verify-required":
+                    break;
+                case "command" or "environment" or "expiry-time" or "from" or "permitlisten" or
+                    "permitopen" or "principals" or "tunnel":
+                    if (!field.StartsWith("=\""u8))
+                        return false;
+                    var i = 2;
+                    for (; i < field.Length; i++)
+                    {
+                        if (field[i] == (byte)'\\' && i + 1 < field.Length && field[i + 1] == (byte)'"')
+                            i++;
+                        else if (field[i] == (byte)'"')
+                            break;
+                    }
+                    if (i == field.Length)
+                        return false;
+                    field = field[(i + 1)..];
+                    break;
+                default:
+                    return false;
+            }
+            if (field.IsEmpty)
+                return true;
+            if (field[0] != (byte)',')
+                return false;
+            field = field[1..];
+        }
+        return false;
+    }
+
+    private static ReadOnlySpan<byte> ReadKeyField(ref ReadOnlySpan<byte> line) =>
+        ReadKeyField(ref line, quoted: false, out _);
+
+    private static ReadOnlySpan<byte> ReadKeyField(ref ReadOnlySpan<byte> line, bool quoted, out bool inQuote)
+    {
+        line = TrimKeyWhitespace(line);
+        inQuote = false;
+        var i = 0;
+        for (; i < line.Length; i++)
+        {
+            if (quoted && line[i] == (byte)'\\' && i + 1 < line.Length && line[i + 1] == (byte)'"')
+                i++;
+            else if (quoted && line[i] == (byte)'"')
+                inQuote = !inQuote;
+            else if (!inQuote && line[i] is (byte)' ' or (byte)'\t')
+                break;
+        }
+        var field = line[..i];
+        line = line[i..];
+        return field;
     }
 
     private static bool ValidKeyBlob(string type, ReadOnlySpan<byte> blob)
     {
         if (!ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)))
             return false;
+        return ReadKeyFields(type, ref blob) && blob.IsEmpty;
+    }
+
+    private static bool ReadKeyFields(string type, ref ReadOnlySpan<byte> blob, bool allowRedundantMpints = false)
+    {
 
         var valid = type switch
         {
-            "ssh-rsa" => ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob),
-            "ssh-dss" => ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob) &&
-                ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob),
+            "ssh-rsa" => ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints),
+            "ssh-dss" => ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints) &&
+                ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints),
             "ssh-ed25519" or "sk-ssh-ed25519@openssh.com" =>
                 ReadString(ref blob, out var key) && key.Length == 32,
             "ecdsa-sha2-nistp256" or "sk-ecdsa-sha2-nistp256@openssh.com" =>
@@ -239,7 +478,53 @@ public static class LinuxConfigurationExtensions
         if (valid && type.StartsWith("sk-", StringComparison.Ordinal))
             valid = ReadString(ref blob, out var application) && !application.IsEmpty &&
                 !application.Contains((byte)0);
-        return valid && blob.IsEmpty;
+        return valid;
+    }
+
+    // Recognize certificate wire envelopes only when scanning existing entries. A certificate
+    // never matches a bare key declaration, even when it contains the same public key.
+    private static bool ValidCertificateBlob(string type, ReadOnlySpan<byte> blob)
+    {
+        const string suffix = "-cert-v01@openssh.com";
+        if (!type.EndsWith(suffix, StringComparison.Ordinal) ||
+            !ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)) ||
+            !ReadString(ref blob, out _)) // nonce
+            return false;
+        var keyType = type[..^suffix.Length];
+        if (keyType.StartsWith("sk-", StringComparison.Ordinal))
+            keyType += "@openssh.com";
+        if (!ReadKeyFields(keyType, ref blob, allowRedundantMpints: true) || blob.Length < 12 ||
+            BinaryPrimitives.ReadUInt32BigEndian(blob[8..]) is not (1 or 2))
+            return false;
+        blob = blob[12..]; // serial and certificate type
+        if (!ReadString(ref blob, out _) || !ReadString(ref blob, out var principals) ||
+            !ValidWireStringList(principals, paired: false) || blob.Length < 16)
+            return false;
+        blob = blob[16..]; // validity timestamps
+        if (!ReadString(ref blob, out var critical) || !ValidWireStringList(critical, paired: true) ||
+            !ReadString(ref blob, out var extensions) || !ValidWireStringList(extensions, paired: true) ||
+            !ReadString(ref blob, out _) || // reserved
+            !ReadString(ref blob, out var signingKey) || !ReadString(ref blob, out var signature) || !blob.IsEmpty)
+            return false;
+
+        var signingFields = signingKey;
+        if (!ReadString(ref signingFields, out var signingType))
+            return false;
+        var signingName = Encoding.ASCII.GetString(signingType);
+        return (ValidKeyBlob(signingName, signingKey) ||
+                (signingName is "ssh-rsa" or "ssh-dss" && NormalizeMpints(signingName, signingKey) is not null)) &&
+            ReadString(ref signature, out var algorithm) && !algorithm.IsEmpty &&
+            ReadString(ref signature, out var data) && !data.IsEmpty && signature.IsEmpty;
+    }
+
+    private static bool ValidWireStringList(ReadOnlySpan<byte> blob, bool paired)
+    {
+        while (!blob.IsEmpty)
+        {
+            if (!ReadString(ref blob, out _) || (paired && !ReadString(ref blob, out _)))
+                return false;
+        }
+        return true;
     }
 
     // SSH wire strings use an unsigned, big-endian 32-bit length followed by the bytes.
@@ -257,10 +542,14 @@ public static class LinuxConfigurationExtensions
         return true;
     }
 
-    private static bool ReadPositiveMpint(ref ReadOnlySpan<byte> blob) =>
-        ReadString(ref blob, out var value) && !value.IsEmpty &&
-        (value[0] & 0x80) == 0 &&
-        (value[0] != 0 || (value.Length > 1 && (value[1] & 0x80) != 0));
+    private static bool ReadPositiveMpint(ref ReadOnlySpan<byte> blob, bool allowRedundantZeros)
+    {
+        if (!ReadString(ref blob, out var value))
+            return false;
+        return allowRedundantZeros ? NormalizePositiveMpint(ref value) : !value.IsEmpty &&
+            (value[0] & 0x80) == 0 &&
+            (value[0] != 0 || (value.Length > 1 && (value[1] & 0x80) != 0));
+    }
 
     // OpenSSH emits an uncompressed SEC1 point. Check the curve identifier and
     // encoded length, but leave point-on-curve checks to SSH implementations.
