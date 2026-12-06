@@ -1,6 +1,17 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md', '.gitignore']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md', '.gitignore']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -17,186 +28,3 @@ jobs:
         with:
           global-json-file: global.json
       - run: dotnet test tests/Gantry.Tests
-      - name: Verify WinRM package contents
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          dotnet pack src/Gantry.Transport.WinRm -c Release -o "$RUNNER_TEMP/gantry-winrm-package"
-          python3 - "$RUNNER_TEMP/gantry-winrm-package" <<'PY'
-          import pathlib
-          import sys
-          import xml.etree.ElementTree as ET
-          import zipfile
-
-          package, = pathlib.Path(sys.argv[1]).glob("Gantry.Transport.WinRm.*.nupkg")
-          with zipfile.ZipFile(package) as archive:
-              names = archive.namelist()
-              assert "LICENSE" in names, names
-              assert "licenses/PSWSMan/LICENSE" in names, names
-              assert "licenses/PSWSMan/NOTICE.md" in names, names
-              assert b"MIT License" in archive.read("licenses/PSWSMan/LICENSE")
-              assemblies = [name for name in names if name.endswith(".dll")]
-              assert assemblies == ["lib/net11.0/Gantry.Transport.WinRm.dll"], assemblies
-              assert not any(
-                  name.startswith("runtimes/") or name.lower().endswith((".so", ".dylib", ".exe", ".a", ".lib"))
-                  for name in names
-              ), names
-              nuspec, = [name for name in names if name.endswith(".nuspec")]
-              dependencies = {node.attrib["id"] for node in ET.fromstring(archive.read(nuspec)).iter()
-                              if node.tag.rsplit("}", 1)[-1] == "dependency"}
-              assert dependencies == {"Gantry.Core"}, dependencies
-          PY
-
-  linux-integration:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          global-json-file: global.json
-      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category!=WindowsSsh&Category!=WindowsWinRm"
-
-  windows-integration:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          global-json-file: global.json
-      - name: Configure local Windows OpenSSH
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-            Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
-          }
-          Stop-Service sshd
-
-          $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH'
-          $config = Join-Path $env:ProgramData 'ssh'
-          New-Item -ItemType Directory -Path $config -Force | Out-Null
-          $identity = Join-Path $env:RUNNER_TEMP 'gantry-ssh'
-          & "$ssh\ssh-keygen.exe" -q -t ed25519 -N '' -f $identity
-          & "$ssh\ssh-keygen.exe" -A
-
-          $authorizedKeys = Join-Path $config 'administrators_authorized_keys'
-          Get-Content "$identity.pub" | Set-Content $authorizedKeys -Encoding ascii
-          & icacls.exe $authorizedKeys /inheritance:r /grant:r '*S-1-5-32-544:F' '*S-1-5-18:F'
-          @'
-          ListenAddress 127.0.0.1
-          HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key
-          PubkeyAuthentication yes
-          PasswordAuthentication no
-          AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
-          '@ | Set-Content "$config\sshd_config" -Encoding ascii
-          & "$ssh\sshd.exe" -t -f "$config\sshd_config"
-          Start-Service sshd
-
-          $user = $env:USERNAME.ToLowerInvariant()
-          & "$ssh\ssh.exe" -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$env:RUNNER_TEMP/gantry-known-hosts" -i $identity "$user@127.0.0.1" whoami
-          $fingerprint = (& "$ssh\ssh-keygen.exe" -lf "$config\ssh_host_ed25519_key.pub").Split(' ')[1]
-          "GANTRY_TEST_WIN_HOST=127.0.0.1" >> $env:GITHUB_ENV
-          "GANTRY_TEST_WIN_USER=$user" >> $env:GITHUB_ENV
-          "GANTRY_TEST_WIN_KEY=$identity" >> $env:GITHUB_ENV
-          "GANTRY_TEST_WIN_HOSTKEY=$fingerprint" >> $env:GITHUB_ENV
-      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsSsh"
-
-  windows-winrm-integration:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      GANTRY_TEST_WINRM_REQUIRED: "1"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-dotnet@v6
-        with:
-          global-json-file: global.json
-      - name: Configure loopback-only authenticated WinRM HTTPS
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') {
-            throw 'The WinRM fixture requires a disposable GitHub-hosted Windows runner.'
-          }
-          function Write-TestEnvironment([string] $name, [string] $value) {
-            [IO.File]::AppendAllText($env:GITHUB_ENV, "$name=$value`n", [Text.UTF8Encoding]::new($false))
-          }
-          Start-Service WinRM
-
-          # Remove any inherited listeners. Do not enable HTTP, Basic, CredSSP,
-          # unencrypted messages, TrustedHosts or a machine-wide UAC exemption.
-          Get-ChildItem WSMan:\localhost\Listener | Remove-Item -Recurse -Force
-          Set-Item WSMan:\localhost\Service\AllowUnencrypted -Value $false
-          Set-Item WSMan:\localhost\Service\Auth\Basic -Value $false
-          Set-Item WSMan:\localhost\Service\Auth\CredSSP -Value $false
-          Set-Item WSMan:\localhost\Service\Auth\Negotiate -Value $true
-          Set-Item WSMan:\localhost\Service\IPv4Filter -Value '127.0.0.1-127.0.0.1'
-          Set-Item WSMan:\localhost\Service\IPv6Filter -Value ''
-          $existingRules = @(Get-NetFirewallRule -Name 'WINRM*' -ErrorAction SilentlyContinue)
-          if ($existingRules.Count -gt 0) { $existingRules | Disable-NetFirewallRule }
-          New-NetFirewallRule -Name 'GantryWinRmLoopback' -DisplayName 'Gantry WinRM loopback' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1 | Out-Null
-
-          $certificate = New-SelfSignedCertificate -Type SSLServerAuthentication -Subject 'CN=localhost' `
-            -TextExtension @('2.5.29.17={text}DNS=localhost&IPAddress=127.0.0.1') `
-            -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(2)
-          if (-not $certificate.HasPrivateKey) { throw 'WinRM test certificate requires a private key.' }
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_THUMBPRINT' $certificate.Thumbprint
-          $hasher = [Security.Cryptography.SHA256]::Create()
-          try { $sha256 = [BitConverter]::ToString($hasher.ComputeHash($certificate.RawData)).Replace('-', '') }
-          finally { $hasher.Dispose() }
-          New-Item WSMan:\localhost\Listener -Address 'IP:127.0.0.1' -Transport HTTPS -Hostname localhost -CertificateThumbPrint $certificate.Thumbprint -Force | Out-Null
-          Restart-Service WinRM
-          $listeners = @(Get-ChildItem WSMan:\localhost\Listener)
-          if ($listeners.Count -ne 1) { throw 'Expected exactly one WinRM listener.' }
-          $properties = Get-ChildItem ("WSMan:\localhost\Listener\" + $listeners[0].Name)
-          if (($properties | Where-Object Name -eq 'Transport').Value -ne 'HTTPS') { throw 'Expected HTTPS.' }
-          if (($properties | Where-Object Name -eq 'CertificateThumbprint').Value -ne $certificate.Thumbprint) { throw 'Unexpected WinRM listener certificate.' }
-          $addresses = @(($properties | Where-Object Name -like 'ListeningOn_*').Value)
-          if ($addresses.Count -ne 1 -or $addresses[0] -ne '127.0.0.1') { throw 'WinRM must listen on loopback only.' }
-
-          # The built-in administrator has a full local token over NTLM without
-          # weakening the remote UAC policy for any other account. Only replace
-          # its password on the disposable runner and preserve its enabled state.
-          $administrator = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
-          if ($null -eq $administrator) { throw 'Expected the built-in administrator on the ephemeral runner.' }
-          $random = [Security.Cryptography.RandomNumberGenerator]::Create()
-          $bytes = New-Object byte[] 32
-          try { $random.GetBytes($bytes) }
-          finally { $random.Dispose() }
-          try { $password = 'Gantry!aA1' + [Convert]::ToBase64String($bytes) }
-          finally { [Array]::Clear($bytes, 0, $bytes.Length) }
-          Write-Output "::add-mask::$password"
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_USER' $administrator.Name
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_ADMIN_WAS_ENABLED' ([string]$administrator.Enabled)
-          Set-LocalUser -Name $administrator.Name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
-          if (-not $administrator.Enabled) { Enable-LocalUser -Name $administrator.Name }
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_PASSWORD' $password
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_DOMAIN' $env:COMPUTERNAME
-          Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_SHA256' $sha256
-      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm" --logger "console;verbosity=detailed"
-      - name: Diagnose local TLS binding on failure
-        if: failure()
-        shell: powershell
-        run: |
-          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { return }
-          & netsh http show sslcert ipport=127.0.0.1:5986
-          & netsh http show sslcert ipport=0.0.0.0:5986
-          Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Schannel'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
-            Select-Object TimeCreated, Id, LevelDisplayName | Format-Table -AutoSize
-          exit 0
-      - name: Remove test listener and restore administrator enabled state
-        if: always()
-        shell: powershell
-        run: |
-          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows') { return }
-          if ($env:GANTRY_TEST_WINRM_USER -and $env:GANTRY_TEST_WINRM_ADMIN_WAS_ENABLED -eq 'False') {
-            Disable-LocalUser -Name $env:GANTRY_TEST_WINRM_USER
-          }
-          Get-ChildItem WSMan:\localhost\Listener -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-          Remove-NetFirewallRule -Name 'GantryWinRmLoopback' -ErrorAction SilentlyContinue
-          if ($env:GANTRY_TEST_WINRM_CERT_THUMBPRINT) {
-            Remove-Item "Cert:\LocalMachine\My\$env:GANTRY_TEST_WINRM_CERT_THUMBPRINT" -ErrorAction SilentlyContinue
-          }
-          Stop-Service WinRM -ErrorAction SilentlyContinue

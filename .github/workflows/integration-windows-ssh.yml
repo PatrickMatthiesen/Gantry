@@ -1,0 +1,57 @@
+name: Integration (Windows SSH)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.Ssh/**'
+      - 'src/modules/Gantry.Modules.Windows/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - 'scripts/ci/setup-windows-ssh.ps1'
+      - '.github/workflows/integration-windows-ssh.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.Ssh/**'
+      - 'src/modules/Gantry.Modules.Windows/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - 'scripts/ci/setup-windows-ssh.ps1'
+      - '.github/workflows/integration-windows-ssh.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows-ssh-integration:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: Configure local Windows OpenSSH
+        shell: pwsh
+        run: ./scripts/ci/setup-windows-ssh.ps1
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsSsh"

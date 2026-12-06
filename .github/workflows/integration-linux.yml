@@ -1,0 +1,52 @@
+name: Integration (Linux)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.Ssh/**'
+      - 'src/modules/Gantry.Modules.Apt/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - '.github/workflows/integration-linux.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Gantry.slnx'
+      - 'global.json'
+      - 'Directory.*.props'
+      - 'Directory.*.targets'
+      - 'src/Gantry.Core/**'
+      - 'src/Gantry.Engine/**'
+      - 'src/Gantry.Secrets/**'
+      - 'src/Gantry.Transport.Shared/**'
+      - 'src/Gantry.Transport.Ssh/**'
+      - 'src/modules/Gantry.Modules.Apt/**'
+      - 'tests/Gantry.IntegrationTests/**'
+      - '.github/workflows/integration-linux.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category!=WindowsSsh&Category!=WindowsWinRm"
