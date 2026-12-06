@@ -12,6 +12,9 @@ namespace Gantry.Modules.Windows;
 /// untrusted users. Arguments must be noninteractive and prevent automatic reboot. Do not pass secrets
 /// as arguments. An EXE must wait for installation to finish and return its installer exit code.
 /// Registry presence is the desired state, not evidence of a particular version or installation health.
+/// On timeout, direct execution attempts to stop the process tree on supported runtimes, with a
+/// fallback to stopping just the installer process if tree termination is unavailable or fails.
+/// Services and detached processes may continue independently.
 /// </remarks>
 public sealed record WindowsInstaller(string Path)
 {
@@ -22,18 +25,24 @@ public sealed record WindowsInstaller(string Path)
     public string? UninstallKeyName { get; init; }
 
     /// <summary>
-    /// Individual native arguments, not a shell command line. Defaults to /quiet and /norestart for MSI.
-    /// For EXE, supply the vendor's silent arguments explicitly.
+    /// Individual native arguments, not a shell command line. MSI always uses /quiet and /norestart.
+    /// Supply additional public MSI properties as NAME=value, without surrounding quotes; literal double
+    /// quotes in values and overrides of the reboot policy are not supported. Redundant /quiet, /qn and
+    /// /norestart switches are allowed, but other switches are not. For EXE, supply the vendor's silent
+    /// arguments explicitly, including at least one nonblank argument.
     /// </summary>
     public IReadOnlyList<string>? SilentArguments { get; init; }
 
+    /// <summary>Accepted installer exit codes. Code 3010 reports a pending reboot and defers registry verification until the next probe.</summary>
     public IReadOnlyList<int> AcceptedExitCodes { get; init; } = Array.AsReadOnly(new[] { 0, 3010 });
 
     /// <summary>Runs the installer under SYSTEM from an already elevated administrator session.</summary>
     /// <remarks>
     /// Does not elevate the session or bypass UAC. Only use for trusted, machine-wide installers.
-    /// The task has no triggers, has a bounded execution time and is removed after the run.
-    /// If the host or session terminates abruptly, manual removal of the inert task may be necessary.
+    /// The task has a single time trigger, a short start window and a scheduler-enforced execution limit.
+    /// Demand start is disabled. Gantry removes the task after the run; Scheduler also expires it.
+    /// If the session disconnects abruptly, the task may still run within that window and its outcome
+    /// is unknown. If automatic cleanup fails, an administrator may need to remove the expired task.
     /// Installers that delegate work to services or detached subprocesses may outlive a timeout.
     /// Task Scheduler reserves percent and argument substitution syntax, which is not supported here.
     /// </remarks>
@@ -105,10 +114,12 @@ public static class WindowsInstallerExtensions
         {
             if (!isMsi)
                 throw new ArgumentException("An EXE requires explicit SilentArguments.", nameof(installer));
-            args = ["/quiet", "/norestart"];
+            args = [];
         }
         if (args.Any(argument => argument is null || argument.Any(char.IsControl)))
             throw new ArgumentException("SilentArguments cannot contain null entries or control characters.", nameof(installer));
+        if (!isMsi && args.All(string.IsNullOrWhiteSpace))
+            throw new ArgumentException("An EXE requires at least one nonblank silent argument.", nameof(installer));
         if (installer.RunAsAdmin && (ContainsTaskSubstitution(path) || args.Any(ContainsTaskSubstitution)))
             throw new ArgumentException("Task Scheduler substitution syntax is not supported in installer paths or arguments.", nameof(installer));
 
@@ -121,8 +132,7 @@ public static class WindowsInstallerExtensions
         if (installer.Timeout <= TimeSpan.Zero || installer.Timeout > TimeSpan.FromDays(1))
             throw new ArgumentOutOfRangeException(nameof(installer), "Timeout must be positive and at most one day.");
 
-        var arguments = isMsi ? new[] { "/i", path }.Concat(args) : args;
-        var commandLine = string.Join(' ', arguments.Select(QuoteNativeArgument));
+        var commandLine = isMsi ? BuildMsiCommandLine(path, args) : string.Join(' ', args.Select(QuoteNativeArgument));
         if (commandLine.Length > 30_000)
             throw new ArgumentException("The installer command line is too long.", nameof(installer));
 
@@ -133,7 +143,37 @@ public static class WindowsInstallerExtensions
     private static bool ContainsTaskSubstitution(string value) =>
         value.Contains('%') || value.Contains("$(", StringComparison.Ordinal);
 
-    private static ShellCommand Probe(string key) => Isolated($$"""
+    private static string BuildMsiCommandLine(string path, string[] args)
+    {
+        var command = new StringBuilder().Append("/i \"").Append(path).Append("\" /quiet /norestart");
+        foreach (var argument in args)
+        {
+            if (argument.Equals("/quiet", StringComparison.OrdinalIgnoreCase) ||
+                argument.Equals("/qn", StringComparison.OrdinalIgnoreCase) ||
+                argument.Equals("/norestart", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var separator = argument.IndexOf('=');
+            if (separator < 1)
+                throw new ArgumentException("Additional MSI arguments must be public properties or redundant silent switches.", nameof(args));
+            var name = argument[..separator];
+            var value = argument[(separator + 1)..];
+            if (!(char.IsAsciiLetterUpper(name[0]) || name[0] == '_') ||
+                name.Any(character => !(char.IsAsciiLetterUpper(character) || char.IsAsciiDigit(character) || character is '_' or '.')) ||
+                name is "REBOOT" or "REBOOTPROMPT" || value.Contains('"'))
+                throw new ArgumentException("MSI properties must have public names, must not override reboot policy and cannot contain literal double quotes.", nameof(args));
+
+            // MSI parses PROPERTY="value with spaces" rather than a quoted PROPERTY=value argv token.
+            command.Append(' ').Append(name).Append('=');
+            if (value.Length == 0 || value.Any(char.IsWhiteSpace))
+                command.Append('"').Append(value).Append('"');
+            else
+                command.Append(value);
+        }
+        return command.ToString();
+    }
+
+    private static string RegistryProbe(string key) => $$"""
         $keyName = {{QuotePowerShell(key)}}
         $installed = $false
         foreach ($view in @([Microsoft.Win32.RegistryView]::Registry32, [Microsoft.Win32.RegistryView]::Registry64)) {
@@ -151,7 +191,12 @@ public static class WindowsInstallerExtensions
                 }
             } finally { $base.Dispose() }
         }
+        """;
+
+    private static ShellCommand Probe(string key) => Isolated($$"""
+        {{RegistryProbe(key)}}
         if ($installed) { '{{Installed}}' } else { '{{Missing}}' }
+        $global:LASTEXITCODE = 0
         """);
 
     private static ShellCommand Install(InstallerSpec spec) => Isolated($$"""
@@ -174,7 +219,14 @@ public static class WindowsInstallerExtensions
         $executable = {{(spec.IsMsi ? "[IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')" : "$path")}}
         {{(spec.RunAsAdmin ? ScheduledInstall : DirectInstall)}}
         if (@({{string.Join(", ", spec.AcceptedCodes.Select(code => code.ToString(CultureInfo.InvariantCulture)))}}) -notcontains $installerExitCode) {
-            throw ('The installer returned exit code ' + $installerExitCode + '.')
+            if ($installerExitCode -eq 0) { throw 'The installer returned an unaccepted zero exit code.' }
+            $global:LASTEXITCODE = $installerExitCode
+            return
+        }
+        # A reboot-required installation may not publish its registry key until after the reboot.
+        if ($installerExitCode -ne 3010) {
+            {{RegistryProbe(spec.Key)}}
+            if (-not $installed) { throw 'The installer completed but the expected registry key is missing.' }
         }
         $global:LASTEXITCODE = 0
         '{{ExitPrefix}}' + $installerExitCode.ToString([Globalization.CultureInfo]::InvariantCulture)
@@ -188,20 +240,47 @@ public static class WindowsInstallerExtensions
         $start.UseShellExecute = $false
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
+        $start.RedirectStandardInput = $true
         $start.CreateNoWindow = $true
         $process = [Diagnostics.Process]::new()
+        $started = $false
         try {
             $process.StartInfo = $start
-            if (-not $process.Start()) { throw 'The installer process did not start.' }
+            $started = $process.Start()
+            if (-not $started) { throw 'The installer process did not start.' }
+            $process.StandardInput.Close()
             # Drain both streams without letting installer output pollute the result protocol.
             $stdout = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
             $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
             if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
-                $process.Kill()
                 throw 'The installer timed out.'
             }
             $installerExitCode = $process.ExitCode
-        } finally { $process.Dispose() }
+        } finally {
+            try {
+                if ($started -and -not $process.HasExited) {
+                    try {
+                        if ($null -ne [Diagnostics.Process].GetMethod('Kill', [type[]]@([bool]))) {
+                            try { $process.Kill($true) }
+                            catch { if (-not $process.HasExited) { $process.Kill() } }
+                        } else {
+                            # Windows PowerShell's .NET Framework only supports killing the root process.
+                            $process.Kill()
+                        }
+                    } catch {
+                        if (-not $process.HasExited) { throw 'The installer process could not be stopped.' }
+                    }
+                    if (-not $process.WaitForExit(5000)) { throw 'The installer process did not stop.' }
+                }
+            } finally {
+                # Do not await the copy tasks: descendants can retain the pipe handles indefinitely.
+                if ($started) {
+                    $process.StandardOutput.Dispose()
+                    $process.StandardError.Dispose()
+                }
+                $process.Dispose()
+            }
+        }
         """;
 
     // A single executable action avoids elevated shell scripts, temporary files, and writable status files.
@@ -221,11 +300,16 @@ public static class WindowsInstallerExtensions
         $definition.Principal.UserId = 'SYSTEM'
         $definition.Principal.LogonType = 5
         $definition.Principal.RunLevel = 1
-        $definition.Settings.AllowDemandStart = $true
+        # ExecutionTimeLimit is ignored for on-demand runs. Use a one-time trigger instead.
+        $definition.Settings.AllowDemandStart = $false
+        $definition.Settings.StartWhenAvailable = $false
+        $definition.Settings.AllowHardTerminate = $true
         $definition.Settings.DisallowStartIfOnBatteries = $false
         $definition.Settings.StopIfGoingOnBatteries = $false
         $definition.Settings.MultipleInstances = 2
         $definition.Settings.ExecutionTimeLimit = 'PT' + $timeoutSeconds + 'S'
+        # Leave time for a running task to finish and for the caller to read its final status.
+        $definition.Settings.DeleteExpiredTaskAfter = 'PT' + ($timeoutSeconds + 60) + 'S'
         $action = $definition.Actions.Create(0)
         $action.Path = $executable
         $action.Arguments = $arguments
@@ -233,39 +317,61 @@ public static class WindowsInstallerExtensions
         $taskName = 'Gantry-Installer-' + [Guid]::NewGuid().ToString('N')
         $task = $null
         $finished = $false
+        $trigger = $definition.Triggers.Create(1)
+        $trigger.ExecutionTimeLimit = $definition.Settings.ExecutionTimeLimit
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $startBoundary = [DateTimeOffset]::UtcNow.AddSeconds(5)
+        $endBoundary = $startBoundary.AddSeconds(25)
+        $trigger.StartBoundary = $startBoundary.ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+        $trigger.EndBoundary = $endBoundary.ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
         try {
             # TASK_CREATE only. Never replace an existing task. Only SYSTEM and Administrators may access it.
             $task = $folder.RegisterTaskDefinition($taskName, $definition, 2, 'SYSTEM', $null, 5,
                 'D:P(A;;GA;;;SY)(A;;GA;;;BA)')
-            $previousRun = $task.LastRunTime
-            if ($task.LastTaskResult -ne 0x41303) { throw 'The new installer task has an unexpected initial status.' }
-            $clock = [Diagnostics.Stopwatch]::StartNew()
-            $instance = $task.Run($null)
-            if ($null -eq $instance) { throw 'Task Scheduler did not start the installer task.' }
             do {
-                if ($clock.Elapsed.TotalSeconds -ge $timeoutSeconds) { throw 'The installer task timed out.' }
+                # Scheduler enforces the execution limit; this watchdog includes the start window and cleanup grace.
+                if ($clock.Elapsed.TotalSeconds -ge ($timeoutSeconds + 50)) { throw 'The installer task timed out.' }
                 $current = $folder.GetTask($taskName)
                 # A fresh last-run timestamp and non-pending result are required even for very fast installers.
+                $freshRun = $current.LastRunTime -ge $startBoundary.LocalDateTime.AddSeconds(-1)
                 if ($current.State -eq 3 -and $current.GetInstances(0).Count -eq 0 -and
-                    $current.LastRunTime -gt $previousRun -and
+                    $freshRun -and
                     $current.LastTaskResult -ne 0x41303 -and $current.LastTaskResult -ne 0x41301) {
                     $installerExitCode = [int]$current.LastTaskResult
                     $finished = $true
                     break
+                }
+                if (-not $freshRun -and $clock.Elapsed.TotalSeconds -ge 35) {
+                    throw 'Task Scheduler did not start the installer within its scheduled window.'
                 }
                 Start-Sleep -Milliseconds 200
             } while ($true)
         } finally {
             if ($null -ne $task) {
                 try {
-                    if (-not $finished) { $task.Stop(0) }
+                    if (-not $finished) {
+                        # Disable the trigger before stopping to avoid a start racing cleanup.
+                        $task.Enabled = $false
+                        $task.Stop(0)
+                    }
                 } finally { $folder.DeleteTask($taskName, 0) }
             }
         }
         """;
 
-    private static ShellCommand Isolated(string script, TimeSpan? timeout = null) =>
-        new($"& {{\n$ErrorActionPreference = 'Stop'\n{script}\n}}", Timeout: timeout);
+    private static ShellCommand Isolated(string script, TimeSpan? timeout = null) => new($$"""
+        & {
+            $ErrorActionPreference = 'Stop'
+            $WarningPreference = 'SilentlyContinue'
+            $ProgressPreference = 'SilentlyContinue'
+            $InformationPreference = 'SilentlyContinue'
+            $VerbosePreference = 'SilentlyContinue'
+            $DebugPreference = 'SilentlyContinue'
+            $WhatIfPreference = $false
+            $ConfirmPreference = 'None'
+            {{script}}
+        }
+        """, Timeout: timeout);
 
     private static string ReadLine(CommandResult result)
     {
@@ -301,8 +407,11 @@ public static class WindowsInstallerExtensions
     }
 
     // Standard Windows CommandLineToArgvW/C runtime quoting, including embedded quotes and trailing backslashes.
+    // Leave ordinary EXE arguments unquoted for installers with custom switch parsers.
     private static string QuoteNativeArgument(string value)
     {
+        if (value.Length != 0 && !value.Any(character => char.IsWhiteSpace(character) || character == '"'))
+            return value;
         var quoted = new StringBuilder(value.Length + 2).Append('"');
         var backslashes = 0;
         foreach (var character in value)

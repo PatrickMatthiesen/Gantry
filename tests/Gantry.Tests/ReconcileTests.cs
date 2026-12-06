@@ -123,8 +123,10 @@ public sealed class ReconcileTests
         Assert.Equal(rebootRequired, host.BootIdentity != boot);
     }
 
-    [Fact]
-    public async Task ProbeExitCodeIsAvailableToDecisionButFailedApplyDoesNotMapResult()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProbeExitCodeIsAvailableToDecisionButFailedApplyDoesNotMapResult(bool redacted)
     {
         const string write = "create-value";
         var resultCalls = 0;
@@ -142,7 +144,7 @@ public sealed class ReconcileTests
                 {
                     resultCalls++;
                     return new ChangeResult(true);
-                }));
+                }, redacted: redacted));
 
         (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertChanged("node", Name);
         var apply = await fixture.ApplyAsync(pipeline);
@@ -150,7 +152,12 @@ public sealed class ReconcileTests
         Assert.False(apply.Succeeded);
         Assert.Equal(StepOutcome.Failed, Step(apply, Name).Outcome);
         apply.AssertReconcile("node", Name, Kind, null);
-        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
+        var diagnostic = Assert.Single(apply.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
+        Assert.DoesNotContain("write failed", diagnostic.Message);
+        if (redacted)
+            Assert.DoesNotContain("Exit code: 2.", diagnostic.Message);
+        else
+            Assert.Contains("Exit code: 2.", diagnostic.Message);
         Assert.Equal(0, resultCalls);
         fixture.Target("node").AssertCommandInvoked(write, 1);
     }

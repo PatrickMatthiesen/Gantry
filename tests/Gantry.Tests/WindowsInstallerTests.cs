@@ -105,6 +105,31 @@ public sealed class WindowsInstallerTests
     }
 
     [Fact]
+    public async Task SuccessfulInstallerWithoutRegistryKeyFailsApply()
+    {
+        var (pipeline, probe, apply) = Build(Msi);
+        var fixture = Fixture(target => target.WithCommandResponse(probe.Script, Missing)
+            .WithCommandResponse(apply.Script, new CommandResult(1, "", "The installer completed but the expected registry key is missing.")));
+        var result = await fixture.ApplyAsync(pipeline);
+        Assert.False(result.Succeeded);
+        result.AssertReconcile("node", Name, Kind, null);
+        fixture.Target("node").AssertCommandInvoked(apply.Script, 1);
+    }
+
+    [Fact]
+    public async Task RejectedNonzeroInstallerExitCodeIsReportedWithoutInstallerOutput()
+    {
+        var (pipeline, probe, apply) = Build(Msi);
+        var fixture = Fixture(target => target.WithCommandResponse(probe.Script, Missing)
+            .WithCommandResponse(apply.Script, new CommandResult(1603, "", "vendor-specific output")));
+        var result = await fixture.ApplyAsync(pipeline);
+        Assert.False(result.Succeeded);
+        var diagnostic = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
+        Assert.Contains("Exit code: 1603.", diagnostic.Message);
+        Assert.DoesNotContain("vendor-specific output", diagnostic.Message);
+    }
+
+    [Fact]
     public async Task RejectsLinuxTargets()
     {
         var (pipeline, _, _) = Build(Msi);
@@ -131,21 +156,118 @@ public sealed class WindowsInstallerTests
         Assert.Contains("$keyName = 'O''Brien’’s[*]$name'", exeProbe.Script);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ApplyReusesTheExactRegistryProbeAndSuppressesExtraneousStreams(bool runAsAdmin)
+    {
+        var (_, probe, apply) = Build(Msi with { RunAsAdmin = runAsAdmin });
+        Assert.Contains(RegistryProbeBody(probe), apply.Script);
+        Assert.Contains("if ($installerExitCode -ne 3010)", apply.Script);
+        Assert.Contains("if (-not $installed) { throw 'The installer completed but the expected registry key is missing.' }", apply.Script);
+        foreach (var script in new[] { probe.Script, apply.Script })
+        {
+            foreach (var stream in new[] { "Warning", "Progress", "Information", "Verbose", "Debug" })
+                Assert.Contains($"${stream}Preference = 'SilentlyContinue'", script);
+            Assert.Contains("$WhatIfPreference = $false", script);
+            Assert.Contains("$ConfirmPreference = 'None'", script);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, true, true, 0, "gantry.package.exit=0")]
+    [InlineData(0, false, true, 1, "")]
+    [InlineData(3010, false, true, 0, "gantry.package.exit=3010")]
+    [InlineData(42, false, false, 1, "")]
+    [InlineData(42, true, false, 0, "gantry.package.exit=42")]
+    [InlineData(0, true, false, 1, "")]
+    [InlineData(1603, true, true, 1603, "")]
+    public async Task ApplyStatusProtocolWithMockedInstallerAndRegistry(int installerExitCode, bool installed,
+        bool acceptDefaultCodes, int expectedExitCode, string expectedOutput)
+    {
+        if (!PowerShellAvailable())
+            return;
+
+        var (_, probe, apply) = Build(acceptDefaultCodes ? Msi : Msi with { AcceptedExitCodes = [42] });
+        // Exercise the actual status script through the persistent shell protocol, replacing only the
+        // Windows-specific installer and registry operations with deterministic test values.
+        var registryProbe = RegistryProbeBody(probe);
+        var prefix = apply.Script[..apply.Script.IndexOf("$path =", StringComparison.Ordinal)];
+        var outcome = apply.Script[apply.Script.IndexOf("if (@(", StringComparison.Ordinal)..]
+            .Replace(registryProbe, installed ? "$installed = $true" : "$installed = $false", StringComparison.Ordinal);
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+        var result = await shell.ExecuteAsync(apply with { Script = prefix + $"$installerExitCode = {installerExitCode}\n" + outcome });
+        Assert.Equal(expectedExitCode, result.ExitCode);
+        Assert.Equal(expectedOutput, result.StandardOutput.TrimEnd('\r', '\n'));
+        if (expectedExitCode == 1)
+            Assert.Contains(installerExitCode == 0 && !acceptDefaultCodes ? "unaccepted zero exit code" : "expected registry key is missing", result.StandardError);
+        else
+            Assert.Empty(result.StandardError);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GeneratedApplyScriptParsesInPowerShell(bool runAsAdmin)
+    {
+        if (!PowerShellAvailable())
+            return;
+
+        var (_, _, apply) = Build(Msi with { RunAsAdmin = runAsAdmin });
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+        var scriptLiteral = apply.Script.Replace("'", "''", StringComparison.Ordinal);
+        var result = await shell.ExecuteAsync(new ShellCommand($"[void][scriptblock]::Create('{scriptLiteral}')"));
+        Assert.Equal(0, result.ExitCode);
+        Assert.Empty(result.StandardError);
+    }
+
     [Fact]
     public void MsiCommandHasSilentDefaultsAndDoesNotUseShellArgumentParsing()
     {
         var (_, _, apply) = Build(Msi);
         Assert.Contains("$executable = [IO.Path]::Combine([Environment]::SystemDirectory, 'msiexec.exe')", apply.Script);
-        Assert.Contains("""$arguments = '"/i" "C:\Installers\Example Package.msi" "/quiet" "/norestart"'""", apply.Script);
+        Assert.Contains("""$arguments = '/i "C:\Installers\Example Package.msi" /quiet /norestart'""", apply.Script);
         Assert.Contains("$start.UseShellExecute = $false", apply.Script);
         Assert.Contains("$start.Arguments = $arguments", apply.Script);
         Assert.Contains("CopyToAsync([IO.Stream]::Null)", apply.Script);
         Assert.Contains("@(0, 3010) -notcontains $installerExitCode", apply.Script);
         Assert.Contains("$global:LASTEXITCODE = 0", apply.Script);
         Assert.Contains("WaitForExit($timeoutSeconds * 1000)", apply.Script);
+        Assert.Contains("$global:LASTEXITCODE = $installerExitCode", apply.Script);
+        Assert.Contains("$start.RedirectStandardInput = $true", apply.Script);
+        Assert.Contains("$process.StandardInput.Close()", apply.Script);
+        Assert.Contains("$process.Kill($true)", apply.Script);
         Assert.Contains("$process.Kill()", apply.Script);
+        Assert.Contains("WaitForExit(5000)", apply.Script);
         Assert.Equal(TimeSpan.FromMinutes(32), apply.Timeout);
     }
+
+    [Fact]
+    public void MsiPropertiesUseMsiQuotingAndRetainQuietAndNoRestart()
+    {
+        var (_, _, apply) = Build(Msi with
+        {
+            SilentArguments = ["INSTALLDIR=C:\\Program Files\\Vendor\\", "ALLUSERS=1", "EMPTY=", "LABEL=O'Brien", "/QN", "/NORESTART"]
+        });
+        Assert.Contains("""$arguments = '/i "C:\Installers\Example Package.msi" /quiet /norestart INSTALLDIR="C:\Program Files\Vendor\" ALLUSERS=1 EMPTY="" LABEL=O''Brien'""", apply.Script);
+        var (_, _, emptyApply) = Build(Msi with { SilentArguments = [] });
+        Assert.Equal(Build(Msi).Apply.Script, emptyApply.Script);
+    }
+
+    [Theory]
+    [InlineData("/passive")]
+    [InlineData("/qb")]
+    [InlineData("/qf")]
+    [InlineData("/promptrestart")]
+    [InlineData("/forcerestart")]
+    [InlineData("REBOOT=Force")]
+    [InlineData("REBOOTPROMPT=S")]
+    [InlineData("/x")]
+    [InlineData("PROPERTY=\"prequoted\"")]
+    [InlineData("PROPERTY =value")]
+    [InlineData("private=value")]
+    public void RejectsUnsupportedOrConflictingMsiArguments(string argument) =>
+        Assert.Throws<ArgumentException>(() => Build(Msi with { SilentArguments = [argument] }));
 
     [Fact]
     public void QuotesNativeArgumentsAndPowerShellLiteralsIndependently()
@@ -157,7 +279,7 @@ public sealed class WindowsInstallerTests
         };
         var (_, _, apply) = Build(installer);
         Assert.Contains(@"$path = 'C:\Installers\Vendor''s tools\setup.exe'", apply.Script);
-        Assert.Contains("""$arguments = '"/silent" "" "a\"b" "C:\trailing\\" "before\\\"quote" "O’’Brien''s $value; &"'""",
+        Assert.Contains("""$arguments = '/silent "" "a\"b" C:\trailing\ "before\\\"quote" "O’’Brien''s $value; &"'""",
             apply.Script);
     }
 
@@ -173,10 +295,19 @@ public sealed class WindowsInstallerTests
         Assert.Contains("RegisterTaskDefinition($taskName, $definition, 2,", apply.Script);
         Assert.Contains("'D:P(A;;GA;;;SY)(A;;GA;;;BA)'", apply.Script);
         Assert.Contains("$definition.Settings.ExecutionTimeLimit", apply.Script);
-        Assert.Contains("$previousRun = $task.LastRunTime", apply.Script);
-        Assert.Contains("$task.LastTaskResult -ne 0x41303", apply.Script);
-        Assert.Contains("$current.LastRunTime -gt $previousRun", apply.Script);
+        Assert.Contains("$definition.Settings.AllowDemandStart = $false", apply.Script);
+        Assert.Contains("$definition.Settings.StartWhenAvailable = $false", apply.Script);
+        Assert.Contains("$definition.Settings.AllowHardTerminate = $true", apply.Script);
+        Assert.Contains("$definition.Settings.DeleteExpiredTaskAfter", apply.Script);
+        Assert.Contains("$definition.Triggers.Create(1)", apply.Script);
+        Assert.Contains("$trigger.StartBoundary", apply.Script);
+        Assert.Contains("$trigger.EndBoundary", apply.Script);
+        Assert.Contains("$trigger.ExecutionTimeLimit = $definition.Settings.ExecutionTimeLimit", apply.Script);
+        Assert.Contains("$current.LastTaskResult -ne 0x41303", apply.Script);
+        Assert.Contains("$current.LastRunTime -ge $startBoundary.LocalDateTime.AddSeconds(-1)", apply.Script);
         Assert.Contains("$current.GetInstances(0).Count -eq 0", apply.Script);
+        Assert.DoesNotContain("$task.Run(", apply.Script);
+        Assert.Contains("$task.Enabled = $false", apply.Script);
         Assert.Contains("$task.Stop(0)", apply.Script);
         Assert.Contains("$folder.DeleteTask($taskName, 0)", apply.Script);
         Assert.Contains("ReparsePoint", apply.Script);
@@ -189,7 +320,7 @@ public sealed class WindowsInstallerTests
     [Fact]
     public void BuildSnapshotsMutableArgumentAndCodeLists()
     {
-        var arguments = new List<string> { "/quiet" };
+        var arguments = new List<string> { "ALLUSERS=1" };
         var codes = new List<int> { 0 };
         var pipeline = PipelineBuilder.Build("package", graph => graph.EnsurePackage(
             Msi with { SilentArguments = arguments, AcceptedExitCodes = codes }, Name));
@@ -197,7 +328,7 @@ public sealed class WindowsInstallerTests
         codes[0] = 42;
         var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
         var apply = node.BuildApply(true, null!);
-        Assert.Contains("\"/quiet\"", apply.Script);
+        Assert.Contains("/quiet /norestart ALLUSERS=1", apply.Script);
         Assert.DoesNotContain("modified", apply.Script);
         Assert.Contains("@(0) -notcontains $installerExitCode", apply.Script);
         Assert.Throws<InvalidOperationException>(() => node.Result!(new CommandResult(0, "gantry.package.exit=42", "")));
@@ -225,6 +356,8 @@ public sealed class WindowsInstallerTests
         Assert.Throws<ArgumentException>(() => Build(Exe() with { UninstallKeyName = @"nested\key" }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { UninstallKeyName = "" }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = null }));
+        Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = [] }));
+        Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = ["", "   "] }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = [null!] }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { SilentArguments = ["\0"] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [] }));
@@ -238,6 +371,13 @@ public sealed class WindowsInstallerTests
 
     private static WindowsInstaller Exe() =>
         new(@"C:\Installers\setup.exe") { UninstallKeyName = "Example", SilentArguments = ["/silent"] };
+
+    private static string RegistryProbeBody(ShellCommand probe) =>
+        probe.Script[probe.Script.IndexOf("$keyName =", StringComparison.Ordinal)..
+            probe.Script.IndexOf("\nif ($installed)", StringComparison.Ordinal)];
+
+    private static bool PowerShellAvailable() => (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)
+        .Any(directory => File.Exists(Path.Combine(directory, OperatingSystem.IsWindows() ? "pwsh.exe" : "pwsh")));
 
     private static (Pipeline Pipeline, ShellCommand Probe, ShellCommand Apply) Build(
         WindowsInstaller installer, bool? changed = null, bool reboot = false)

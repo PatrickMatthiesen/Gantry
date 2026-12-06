@@ -23,6 +23,9 @@ public sealed record WindowsFeature(string Name, bool Installed = true)
     public bool IncludeManagementTools { get; init; }
     public bool IncludeAllSubFeature { get; init; }
     public string? Source { get; init; }
+
+    /// <summary>Timeout for the installation or removal command. The probe uses the transport default.</summary>
+    public TimeSpan Timeout { get; init; } = TimeSpan.FromMinutes(30);
 }
 
 public static class WindowsFeatureExtensions
@@ -59,6 +62,8 @@ public static class WindowsFeatureExtensions
             throw new ArgumentException("IncludeAllSubFeature and Source are installation options.", nameof(feature));
         if (feature.Backend == WindowsFeatureBackend.Dism && (feature.IncludeAllSubFeature || feature.IncludeManagementTools))
             throw new ArgumentException("DISM optional features do not support IncludeAllSubFeature or IncludeManagementTools.", nameof(feature));
+        if (feature.Timeout <= TimeSpan.Zero || feature.Timeout > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(feature), "Timeout must be positive and at most one day.");
     }
 
     private static bool ContainsAnyWildcard(this string value) => value.IndexOfAny(['*', '?', '[', ']']) >= 0;
@@ -118,7 +123,7 @@ public static class WindowsFeatureExtensions
                 $result = @({{command}} -Online -FeatureName {{literal}}{{source}} -NoRestart -ErrorAction Stop)
                 if ($result.Count -ne 1 -or $result[0].RestartNeeded -isnot [bool]) { throw 'Invalid Windows optional feature result.' }
                 if ($result[0].RestartNeeded) { 'changed reboot-required' } else { 'changed' }
-                """);
+                """, feature.Timeout);
         }
 
         var verb = feature.Installed ? "Install" : "Uninstall";
@@ -137,7 +142,7 @@ public static class WindowsFeatureExtensions
             } else {
                 if ($reboot) { 'changed reboot-required' } else { 'changed' }
             }
-            """);
+            """, feature.Timeout);
     }
 
     private static ChangeResult ParseMutation(CommandResult result) => ReadOutput(result, "mutation") switch
@@ -159,7 +164,7 @@ public static class WindowsFeatureExtensions
             : result.StandardOutput;
     }
 
-    private static ShellCommand Script(string body) => new($$"""
+    private static ShellCommand Script(string body, TimeSpan? timeout = null) => new($$"""
         & {
             $ErrorActionPreference = 'Stop'
             $WarningPreference = 'SilentlyContinue'
@@ -172,7 +177,7 @@ public static class WindowsFeatureExtensions
             {{body}}
             $global:LASTEXITCODE = 0
         }
-        """);
+        """, Timeout: timeout);
 
     // PowerShell recognizes typographic single quotes as delimiters, too.
     private static string Literal(string value)

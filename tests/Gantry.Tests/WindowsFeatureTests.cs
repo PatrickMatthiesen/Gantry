@@ -223,6 +223,35 @@ public sealed class WindowsFeatureTests
     }
 
     [Theory]
+    [InlineData(WindowsFeatureBackend.ServerManager, true)]
+    [InlineData(WindowsFeatureBackend.ServerManager, false)]
+    [InlineData(WindowsFeatureBackend.Dism, true)]
+    [InlineData(WindowsFeatureBackend.Dism, false)]
+    public void OnlyMutationUsesFeatureTimeout(WindowsFeatureBackend backend, bool installed)
+    {
+        var feature = new WindowsFeature("x", installed) { Backend = backend };
+        Assert.Equal(TimeSpan.FromMinutes(30), feature.Timeout);
+
+        foreach (var spec in new[] { feature, feature with { Timeout = TimeSpan.FromMinutes(42) },
+                     feature with { Timeout = TimeSpan.FromTicks(1) }, feature with { Timeout = TimeSpan.FromDays(1) } })
+        {
+            var node = Assert.IsAssignableFrom<ReconcileNode>(Build(spec).Body[0]);
+            Assert.Null(node.Probe.Windows.Timeout);
+            var values = new NoValues();
+            var plan = node.Evaluate(State(!installed), values);
+            Assert.True(plan.Changed);
+            Assert.Equal(spec.Timeout, node.BuildApply(plan.State, values).Timeout);
+        }
+    }
+
+    [Theory]
+    [InlineData(-1L)]
+    [InlineData(0L)]
+    [InlineData(TimeSpan.TicksPerDay + 1)]
+    public void RejectsInvalidTimeout(long ticks) =>
+        Assert.Throws<ArgumentOutOfRangeException>(() => Build(new WindowsFeature("x") { Timeout = TimeSpan.FromTicks(ticks) }));
+
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("  ")]

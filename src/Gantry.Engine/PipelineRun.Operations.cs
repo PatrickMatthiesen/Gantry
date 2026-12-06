@@ -169,7 +169,8 @@ internal sealed partial class PipelineRun
             if (!PipelineChecker.ValidReconcileCommand(apply))
                 throw new StepException("RECONCILE_APPLY", "The reconcile apply command is invalid.");
             var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
-                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
+                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true,
+                includeExitCode: !node.Redacted && !_suppressSummaries).ConfigureAwait(false);
             if (node.Result is { } map)
                 change = map(result) ?? throw new StepException("RECONCILE_RESULT",
                     "The reconcile result callback returned no change result.");
@@ -877,12 +878,12 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<CommandResult> RunCommand(HostContext host, ShellCommand command, string code, string message,
-        CancellationToken? token = null, bool inActiveShell = false)
+        CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false)
     {
         var session = inActiveShell ? host.Session : host.ControlSession;
         var result = await session.ExecuteAsync(command, token ?? cancellationToken).ConfigureAwait(false);
         if (result.ExitCode != 0)
-            throw new StepException(code, message);
+            throw new StepException(code, includeExitCode ? $"{message} Exit code: {result.ExitCode}." : message);
         return result;
     }
 
