@@ -187,6 +187,22 @@ public sealed class LinuxConfigurationTests
         target.AssertFile(KeysPath, existing + Key + "\n");
     }
 
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysFailsOnUnterminatedOptionQuote()
+    {
+        var fixture = Fixture();
+        var existing = "# existing\ncommand=\"unterminated " + Key + "\n";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Malformed options", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], name: "Keys", exclusive: false));
+
+        var transform = Assert.IsType<TransformFileNode>(pipeline.Body[1]);
+        var failure = Assert.Throws<InvalidOperationException>(() => transform.Transform(Encoding.UTF8.GetBytes(existing), null!));
+        Assert.Contains("line 2 has an unterminated quote", failure.Message);
+        Assert.False((await fixture.ApplyAsync(pipeline)).Succeeded);
+        target.AssertFile(KeysPath, existing);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

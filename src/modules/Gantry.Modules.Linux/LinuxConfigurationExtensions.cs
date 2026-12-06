@@ -233,8 +233,10 @@ public static class LinuxConfigurationExtensions
         var existing = current.GetValueOrDefault();
         var pending = new HashSet<(string Type, string Blob)>(identities);
         var unread = existing.Span;
+        var lineNumber = 0;
         while (!unread.IsEmpty && pending.Count > 0)
         {
+            lineNumber++;
             var newline = unread.IndexOf((byte)'\n');
             var line = newline < 0 ? unread : unread[..newline];
             unread = newline < 0 ? [] : unread[(newline + 1)..];
@@ -252,7 +254,7 @@ public static class LinuxConfigurationExtensions
                 continue;
             }
             if (inQuote)
-                continue;
+                throw new InvalidOperationException($"Existing authorized_keys line {lineNumber} has an unterminated quote.");
             var third = ReadKeyField(ref line);
             if (TryParseExistingKey(second, third, out var withOptions))
                 pending.Remove(withOptions);
