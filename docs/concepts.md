@@ -161,6 +161,22 @@ Apply probes the current target again. It runs the apply command only when the d
 
 To test a custom reconciliation, register probe and apply command responses with `PipelineFixture`. Use a sequence of probe responses to simulate convergence, then call `AssertIdempotentAsync` to check that the second apply makes no changes.
 
+## Upgrade APT systems
+
+Use `Gantry.Modules.Apt` to upgrade Linux systems that use APT. Run against elevated Linux targets. APT requires sufficient permissions to access the package archive cache even during an `autoclean` plan.
+
+```csharp
+scope.EnsureAptSystemUpgrade(autoremove: true, autoclean: true);
+var required = scope.ReadAptRebootRequired();
+scope.Reboot(ifChanged: [required]);
+```
+
+The default `AptUpgradeMode.Safe` runs `apt-get upgrade` without installing new packages or removing installed packages. `AptUpgradeMode.Full` runs `apt-get dist-upgrade`, which can install or remove packages to resolve dependencies. Both run noninteractively and keep locally modified dpkg configuration files when dpkg has no default decision.
+
+Plan simulates the selected upgrade against cached package indexes. By default, `updateCache: true` refreshes indexes during apply, so plan reports a change even when the simulation finds no pending upgrades. Set `updateCache: false` to use the cached indexes and skip apply when there is no drift. The optional `autoremove` removes unneeded automatically installed packages and `autoclean` removes obsolete cached package archives. Both default to false. Plan simulates cleanup separately against current package and archive state, so it cannot predict every cleanup action after the upgrade.
+
+The upgrade's apply result reports `Changed` only for package transactions, including removals by `autoremove` and pending package configuration. An index refresh or archive cleanup alone does not count as a package change. `ReadAptRebootRequired` is a separate, read-only trigger. It returns both `Changed` and `RebootRequired` as true if `/var/run/reboot-required` exists, even when the file is empty. Plan defers the marker read after an upgrade that could change the marker. The example reboots only when the marker is present during apply, including when a previous run created it.
+
 ## Wait for readiness
 
 Use `WaitUntil` to poll a read-only shell command, service state, or file until a predicate returns `true`. For example:
