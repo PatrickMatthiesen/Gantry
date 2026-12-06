@@ -86,7 +86,7 @@ internal sealed partial class PipelineRun
                     .ConfigureAwait(false);
                 var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
                     host.Plan.Files.Count > 0 || host.Plan.Services.Count > 0);
-                var summary = read.Redacted ? null : SummarizeReadExec(command, pending);
+                var summary = read.Redacted || _suppressSummaries ? null : SummarizeReadExec(command, pending);
                 if (pending)
                 {
                     host.Defer(read.Output);
@@ -97,8 +97,9 @@ internal sealed partial class PipelineRun
             case WaitUntilNode wait:
                 return await WaitUntil(wait, host).ConfigureAwait(false);
             case WriteFileNode write:
+                var desired = write.Content.Resolve(host);
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
-                    _ => write.Content.Resolve(host), transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
+                    _ => desired, transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
                 return await FileOperation(host, transform.Output, transform.Path.Resolve(host.Os, host), transform.Access?.Resolve(host.Os, host),
@@ -185,7 +186,7 @@ internal sealed partial class PipelineRun
                 ReadExecNode read => probeHost.Read(read.Output),
                 _ => throw new InvalidOperationException("An unsupported wait probe reached execution.")
             };
-            lastSummary = node.Probe switch
+            lastSummary = _suppressSummaries ? null : node.Probe switch
             {
                 ReadFileNode => value is null ? "File missing." : "File exists.",
                 ReadServiceNode => $"Service state: {(ServiceState)value!}.",
@@ -222,8 +223,9 @@ internal sealed partial class PipelineRun
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        throw new StepException("WAIT_UNTIL_TIMEOUT",
-            $"Wait timed out after {AttemptSummary()}. Last completed result: {lastSummary ?? "No probe completed."}");
+        throw new StepException("WAIT_UNTIL_TIMEOUT", _suppressSummaries
+            ? $"Wait timed out after {AttemptSummary()}."
+            : $"Wait timed out after {AttemptSummary()}. Last completed result: {lastSummary ?? "No probe completed."}");
     }
 
     // .NET timers truncate fractional milliseconds. Round up to avoid a zero-delay polling loop.
@@ -378,6 +380,8 @@ internal sealed partial class PipelineRun
             host.Defer(output);
             if (!sameContent)
             {
+                if (_suppressSummaries)
+                    return OperationResult.Change;
                 var (summary, diff) = FilePlanDiff.Describe(path, current, desired, _redactor);
                 return new OperationResult(PlanDisposition.Change, summary, diff);
             }
@@ -604,6 +608,7 @@ internal sealed partial class PipelineRun
 
     private async Task<OperationResult> EnsureService(HostContext host, ServiceEnsureNode node)
     {
+        RequireValues(host, node.RestartOnChange);
         var service = node.Service.Select(host.Os);
         var state = await ReadService(host, service).ConfigureAwait(false);
         if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
@@ -630,7 +635,6 @@ internal sealed partial class PipelineRun
             return new OperationResult(PlanDisposition.Change, "Service settings need updating.");
         }
 
-        RequireValues(host, node.RestartOnChange);
         if (!Planning && settingsRequireRestart && state == ServiceState.Running && node.DesiredState == ServiceState.Running)
         {
             await ExecuteServiceAction(host, service, ServiceAction.Stop, state, keepRecoveryPending: true)
@@ -1013,13 +1017,15 @@ internal sealed partial class PipelineRun
         _ => null
     };
 
-    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null)
+    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null,
+        bool isController = false)
     {
         AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration)
         {
-            Summary = RedactText(summary)
+            Summary = ReportSummary(summary),
+            IsController = isController
         });
-        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary);
+        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary, isController: isController);
     }
 
     private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null)

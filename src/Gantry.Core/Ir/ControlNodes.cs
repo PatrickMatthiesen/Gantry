@@ -14,7 +14,10 @@ public sealed record ScopeNode(
     DispatchPolicy Dispatch,
     int? MaxInFlight,
     IReadOnlyList<IrNode> Body,
-    FailurePolicy OnFailure) : IrNode(Name);
+    FailurePolicy OnFailure) : IrNode(Name)
+{
+    public ScopeExport? Export { get; init; }
+}
 
 /// <summary>Runs init and body in one isolated shell, which is closed when the block finishes.</summary>
 public sealed record SessionNode(

@@ -5,7 +5,7 @@ using Gantry.Core.Platform;
 
 namespace Gantry.Core.Dsl;
 
-public sealed class PipelineBuilder(string name, InputSchema? inputs = null) : StepBuilder
+public sealed partial class PipelineBuilder(string name, InputSchema? inputs = null) : StepBuilder
 {
     public Pipeline Build() => new(StepName(name, "Pipeline"), Snapshot(), inputs);
 
@@ -71,6 +71,8 @@ public abstract partial class StepBuilder
     public PlatformSelector Platform { get; } = new();
 
     internal ImmutableArray<IrNode> Snapshot() => [.. _steps];
+
+    private protected void AddStep(IrNode node) => _steps.Add(node);
 
     public void Scope(
         TargetSelector targets,

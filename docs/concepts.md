@@ -113,6 +113,28 @@ Environment and target schemas can allow extra keys owned by a project or pipeli
 
 Plan and apply display a short summary of `ReadExec` output. Gantry scrubs resolved secret values and common credential patterns such as authorization headers, private keys, and access tokens. Use `redacted: true` on probes that can return sensitive output, such as secrets already on the target.
 
+## Share runtime values between scopes
+
+Use `ScopeOutput` to export a value from a scope with exactly one target. Later scopes can use the returned reference like any other typed value reference.
+
+```csharp
+var settings = pipeline.ScopeOutput(
+    new ExactlyOneSelector(new GroupSelector("config")),
+    scope => scope.ReadFile(scope.Platform.Linux("/etc/myapp/settings.json")));
+
+pipeline.Scope(new GroupSelector("app"), scope =>
+{
+    var content = scope.Compute(settings, bytes => bytes ?? ReadOnlyMemory<byte>.Empty);
+    scope.WriteFile(scope.Platform.Linux("/etc/myapp/settings.json"), content);
+});
+```
+
+`ScopeOutputs` exports an `IReadOnlyDictionary<string, T>` keyed by target ID. It collects values across all dispatch batches before the next scope starts. Both export methods require a value defined directly in the producing scope. An export is available only after that scope completes. The target filter must include all hosts in an exporting scope. If a producer value is deferred in plan, the entire export is deferred.
+
+Use `LocalRead` to run an asynchronous read once on the controller in plan and apply, or `LocalAction` to run an apply-only action. Both accept a cancellation token and can take a previously exported value as a typed input. Local steps run at the pipeline level, without a target session. Since apply first runs a plan, local reads must not modify state. Controller steps have `isController: true` in JSON results and events, distinct from a target named `controller`.
+
+Set `redacted: true` when exporting sensitive runtime data or producing it in a local step. For pipelines with exports or local steps, any redacted export, local step, or command probe makes Gantry omit runtime summaries and file diffs for the entire run. Derived values can also contain sensitive data. Step outcomes and safe diagnostics remain visible. Do not include secrets in step names.
+
 ## Wait for readiness
 
 Use `WaitUntil` to poll a read-only shell command, service state, or file until a predicate returns `true`. For example:

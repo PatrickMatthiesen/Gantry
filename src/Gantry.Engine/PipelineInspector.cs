@@ -56,7 +56,7 @@ public static class PipelineInspector
             switch (node)
             {
                 case ScopeNode scope:
-                    var scoped = selection.Resolve(scope.Targets);
+                    var scoped = selection.Resolve(scope);
                     var ids = scoped.Select(host => host.Id).ToArray();
                     selected.UnionWith(ids);
                     var scopeShells = scoped.Where(host => parentShells.ContainsKey(host.Id))
@@ -96,6 +96,9 @@ public static class PipelineInspector
                         Then = Block(conditional.ThenBody, hosts, parentShells),
                         Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
                     };
+
+                case LocalStepNode local:
+                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", local.Name);
 
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));

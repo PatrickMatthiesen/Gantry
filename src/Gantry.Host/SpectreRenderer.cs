@@ -61,7 +61,7 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
 
     public void Render(PlanResult result, TimeSpan elapsed)
     {
-        RenderTree("Plan", result.Steps, step => step.Path, step => step.TargetId, step =>
+        RenderTree("Plan", result.Steps, step => step.Path, step => step.TargetId, step => step.IsController, step =>
         {
             var label = step.Disposition switch
             {
@@ -87,7 +87,7 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
     {
         if (includeSteps)
         {
-            RenderTree("Apply", result.Steps, step => step.Path, step => step.TargetId,
+            RenderTree("Apply", result.Steps, step => step.Path, step => step.TargetId, step => step.IsController,
                 step => $"{Escape(StepName(step.Path))} {Outcome(step.Outcome)} {Milliseconds(step.Duration)}",
                 (node, step) => RenderStepSummary(node, step.Summary));
         }
@@ -185,7 +185,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         lock (_sync)
         {
             var indent = new string(' ', Math.Max(0, value.Path.Count - 1) * 2);
-            var target = value.TargetId is null ? "" : $" {Escape($"[{value.TargetId}]")}";
+            var label = TargetLabel(value.TargetId, value.IsController);
+            var target = label is null ? "" : $" {Escape($"[{label}]")}";
             var elapsed = value.Duration is { } duration ? $" {Milliseconds(duration)}" : "";
             switch (value.Kind)
             {
@@ -225,6 +226,7 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         IReadOnlyList<T> steps,
         Func<T, IReadOnlyList<string>> path,
         Func<T, string> target,
+        Func<T, bool> isController,
         Func<T, string> stepLabel,
         Action<TreeNode, T>? addDetails = null)
     {
@@ -232,24 +234,25 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
             return;
 
         var tree = new Tree(title);
-        var parents = new Dictionary<(IHasTreeNodes Parent, string Label, bool Target), TreeNode>();
+        var parents = new Dictionary<(IHasTreeNodes Parent, string Label, bool Target, bool Controller), TreeNode>();
         foreach (var step in steps)
         {
             IHasTreeNodes parent = tree;
             foreach (var scope in path(step).SkipLast(1))
                 parent = Branch(parent, scope, false);
 
-            if (!string.IsNullOrEmpty(target(step)))
-                parent = Branch(parent, target(step), true);
+            var label = TargetLabel(target(step), isController(step));
+            if (!string.IsNullOrEmpty(label))
+                parent = Branch(parent, label, true, isController(step));
 
             var leaf = parent.AddNode(new Markup(stepLabel(step)));
             addDetails?.Invoke(leaf, step);
         }
         console.Write(tree);
 
-        TreeNode Branch(IHasTreeNodes parent, string label, bool isTarget)
+        TreeNode Branch(IHasTreeNodes parent, string label, bool isTarget, bool controller = false)
         {
-            var key = (parent, label, isTarget);
+            var key = (parent, label, isTarget, controller);
             if (!parents.TryGetValue(key, out var branch))
             {
                 branch = parent.AddNode(Escape(isTarget ? $"[{label}]" : label));
@@ -258,6 +261,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
             return branch;
         }
     }
+
+    private static string? TargetLabel(string? target, bool isController) => isController ? "controller (local)" : target;
 
     private void Diagnostics(IReadOnlyList<Diagnostic> diagnostics)
     {

@@ -29,13 +29,19 @@ public abstract class ValueRef
     public override string ToString() => Name;
 }
 
-public sealed class ValueRef<T> : ValueRef
+public class ValueRef<T> : ValueRef
 {
     public ValueRef(string name) : base(name) { }
 
     internal ValueRef(string name, string? targetVariableName) : base(name, true, targetVariableName) { }
 
-    public override Type ValueType => typeof(T);
+    public sealed override Type ValueType => typeof(T);
+}
+
+/// <summary>A typed value exported by a completed top-level target scope.</summary>
+public sealed class ScopeOutput<T> : ValueRef<T>
+{
+    internal ScopeOutput(string name) : base(name) { }
 }
 
 /// <summary>Resolves values in the current target and execution scope.</summary>

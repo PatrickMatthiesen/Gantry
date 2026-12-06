@@ -22,6 +22,8 @@ internal sealed partial class PipelineRun(
     private readonly SecretDriftDetector _drift = new();
     private readonly SecretRedactor _redactor = new();
     private readonly ConcurrentQueue<(SecretLease Lease, IDisposable Registration)> _activeSecrets = new();
+    private readonly ControllerValues _controller = new();
+    private readonly bool _suppressSummaries = HasRedactedControllerValue(request.Pipeline.Body);
     private bool Planning => phase == ExecutionPhase.Plan;
 
     public ConcurrentQueue<PlannedStep> PlannedSteps { get; } = new();
@@ -43,7 +45,7 @@ internal sealed partial class PipelineRun(
                 target => target.Id, path, new FailurePolicy.Continue(), async target =>
                 {
                     var session = await transport.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
-                    _connected[target.Id] = new HostContext(target, session);
+                    _connected[target.Id] = new HostContext(target, session, _controller);
                     if (target.Elevate && !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
                         throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation.");
                 }, "TARGET_CONNECTION", "Could not connect to or verify the target.").ConfigureAwait(false);
@@ -78,8 +80,10 @@ internal sealed partial class PipelineRun(
         {
             switch (node)
             {
+                case LocalStepNode:
+                    break;
                 case ScopeNode scope:
-                    var targets = _selection.Resolve(scope.Targets);
+                    var targets = _selection.Resolve(scope);
                     selected.UnionWith(targets.Select(target => target.Id));
                     CollectTargets(scope.Body, targets, selected);
                     if (scope.OnFailure is FailurePolicy.Rescue rescue)
@@ -110,12 +114,13 @@ internal sealed partial class PipelineRun(
         foreach (var node in nodes)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (hosts.Length == 0)
-                break;
+            if (hosts.Length == 0 && node is not LocalStepNode)
+                continue;
 
             string[] path = [.. parent, node.Name];
             var step = node switch
             {
+                LocalStepNode local => await LocalStep(local, path).ConfigureAwait(false),
                 ScopeNode scope => await Scope(scope, hosts, excluded, limits, path).ConfigureAwait(false),
                 SessionNode session => await Session(session, hosts, excluded, limits, path).ConfigureAwait(false),
                 WhenNode conditional => await Conditional(conditional, hosts, excluded, limits, path, policy).ConfigureAwait(false),
@@ -143,7 +148,7 @@ internal sealed partial class PipelineRun(
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
         HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
-        var selected = _selection.Resolve(scope.Targets);
+        var selected = _selection.Resolve(scope);
         var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
@@ -161,18 +166,32 @@ internal sealed partial class PipelineRun(
         try
         {
             var result = new BlockResult();
+            var export = scope.Export;
+            var values = export is null ? null : new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var cohort in hosts.Chunk(size))
             {
                 var cohortExcluded = ExcludeOtherHosts(excluded, selected.Select(target => target.Id), cohort);
-                var block = await Block(scope.Body, cohort.Select(host => host.Fork()).ToArray(), cohortExcluded,
+                var forks = cohort.Select(host => host.Fork()).ToArray();
+                var block = await Block(scope.Body, forks, cohortExcluded,
                     narrowed, path, scope.OnFailure).ConfigureAwait(false);
                 if (!block.Succeeded && !Planning && scope.OnFailure is FailurePolicy.Rescue rescue)
                     block = await Rescue(rescue, block, cohort, cohortExcluded, narrowed, path).ConfigureAwait(false);
 
+                if (block.Succeeded && export is not null && values is not null)
+                {
+                    // Retain exported values only, rather than each cohort's execution contexts.
+                    foreach (var host in forks)
+                    {
+                        if (host.TryReadExport(export.Source, out var value))
+                            values.Add(host.Id, value);
+                    }
+                }
                 result.Merge(block);
                 if (!block.Succeeded && scope.OnFailure is not FailurePolicy.Continue)
                     break;
             }
+            if (result.Succeeded && export is not null && values is not null)
+                result.Merge(PublishExport(export, values, selected, path));
             return result;
         }
         finally
@@ -319,7 +338,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var selected = _selection.Resolve(scope.Targets);
+                    var selected = _selection.Resolve(scope);
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
                     DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
                         selected.Select(target => target.Id), selectedHosts), path, reason);
@@ -402,8 +421,9 @@ internal sealed partial class PipelineRun(
                     return;
                 await action(item).ConfigureAwait(false);
             }
-            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception exception)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref failed, 1);
                 var target = targetId(item);
                 var reason = exception;
@@ -452,32 +472,44 @@ internal sealed partial class PipelineRun(
     private void Record(Failure failure, DiagnosticSeverity severity)
     {
         var path = string.Join(" / ", failure.Path);
+        var target = failure.IsController ? "controller (local)" : failure.Target;
         var diagnostic = new Diagnostic(failure.Code, severity,
-            _redactor.Redact($"{path} on '{failure.Target}': {failure.Message}"));
+            _redactor.Redact($"{path} on '{target}': {failure.Message}"));
         Diagnostics.Add(diagnostic);
-        Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic);
+        Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic,
+            isController: failure.IsController);
     }
 
     private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null)
+        TimeSpan? duration = null, string? diff = null) =>
+        RecordPlan(host.Id, path, disposition, summary, duration, diff);
+
+    private void RecordPlan(string target, string[] path, PlanDisposition disposition, string? summary = null,
+        TimeSpan? duration = null, string? diff = null, bool isController = false)
     {
-        PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(host.Id), RedactPath(path), disposition, RedactText(summary))
+        PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(target), RedactPath(path), disposition, ReportSummary(summary))
         {
-            Diff = diff
+            Diff = _suppressSummaries ? null : diff,
+            IsController = isController
         });
-        Report(ExecutionEventKind.StepCompleted, path, host.Id, duration: duration, disposition: disposition, summary: summary,
-            diff: diff);
+        Report(ExecutionEventKind.StepCompleted, path, target, duration: duration, disposition: disposition, summary: summary,
+            diff: diff, isController: isController);
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
         TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null,
-        string? diff = null) =>
+        string? diff = null, bool isController = false) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
-            diagnostic, disposition) { Summary = RedactText(summary), Diff = diff });
+            diagnostic, disposition)
+        {
+            Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff, IsController = isController
+        });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
 
     private string? RedactText(string? value) => value is null ? null : _redactor.Redact(value);
+
+    private string? ReportSummary(string? value) => _suppressSummaries ? null : RedactText(value);
 
     public void Dispose()
     {
@@ -497,7 +529,7 @@ internal sealed partial class PipelineRun(
         public void Dispose() => Permit.Dispose();
     }
 
-    private sealed record Failure(string Target, string[] Path, string Code, string Message);
+    private sealed record Failure(string Target, string[] Path, string Code, string Message, bool IsController = false);
 
     private sealed class BlockResult
     {
@@ -506,7 +538,7 @@ internal sealed partial class PipelineRun(
         public BlockResult(IEnumerable<Failure> failures)
         {
             Failures.AddRange(failures);
-            FailedHosts.UnionWith(Failures.Select(failure => failure.Target));
+            FailedHosts.UnionWith(Failures.Where(failure => !failure.IsController).Select(failure => failure.Target));
         }
 
         public List<Failure> Failures { get; } = [];
@@ -561,15 +593,15 @@ internal sealed partial class PipelineRun(
     private sealed class HostContext(
         TargetHost target, SessionHolder session, SessionHolder controlSession, Dictionary<ValueRef, object?> values,
         Dictionary<ValueRef<ChangeResult>, PlanDisposition> plannedChanges,
-        Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan) : IValueReader
+        Dictionary<string, ServiceSpec> stopped, Dictionary<string, ServiceSpec> uncertainStops, PlanState plan,
+        ControllerValues controller) : IValueReader
     {
-        private static readonly object Deferred = new();
+        public HostContext(TargetHost target, ITargetSession session, ControllerValues controller)
+            : this(target, new SessionHolder(session), controller) { }
 
-        public HostContext(TargetHost target, ITargetSession session) : this(target, new SessionHolder(session)) { }
-
-        private HostContext(TargetHost target, SessionHolder session) : this(target, session, session, [], [],
+        private HostContext(TargetHost target, SessionHolder session, ControllerValues controller) : this(target, session, session, [], [],
             new Dictionary<string, ServiceSpec>(Comparer(target)), new Dictionary<string, ServiceSpec>(Comparer(target)),
-            new PlanState(Comparer(target))) { }
+            new PlanState(Comparer(target)), controller) { }
 
         public SessionHolder ActiveSession { get; } = session;
         public SessionHolder RootSession { get; } = controlSession;
@@ -593,15 +625,21 @@ internal sealed partial class PipelineRun(
 
         public HostContext Fork(SessionHolder? child = null) =>
             new(target, child ?? ActiveSession, RootSession, new Dictionary<ValueRef, object?>(values),
-                new Dictionary<ValueRef<ChangeResult>, PlanDisposition>(PlannedChanges), Stopped, UncertainStops, Plan);
+                new Dictionary<ValueRef<ChangeResult>, PlanDisposition>(PlannedChanges), Stopped, UncertainStops, Plan, controller);
 
         public void Set(ValueRef reference, object? value) => values[reference] = value;
-        public void Defer(ValueRef reference) => Set(reference, Deferred);
-        public bool IsDeferred(ValueRef reference) => values.TryGetValue(reference, out var value) &&
-            ReferenceEquals(value, Deferred);
+        public void Defer(ValueRef reference) => Set(reference, DeferredValue);
+        public bool IsDeferred(ValueRef reference) => TryGetValue(reference, out var value) &&
+            ReferenceEquals(value, DeferredValue);
 
         public bool CanRead(ValueRef reference) => reference.IsTargetValue ||
-            (values.TryGetValue(reference, out var value) && !ReferenceEquals(value, Deferred));
+            (TryGetValue(reference, out var value) && !ReferenceEquals(value, DeferredValue));
+
+        private bool TryGetValue(ValueRef reference, out object? value) =>
+            values.TryGetValue(reference, out value) || controller.TryGetValue(reference, out value);
+
+        public bool TryReadExport(ValueRef reference, out object? value) =>
+            values.TryGetValue(reference, out value) && !ReferenceEquals(value, DeferredValue);
 
         public T Read<T>(ValueRef<T> reference)
         {
@@ -610,8 +648,9 @@ internal sealed partial class PipelineRun(
             if (reference.IsTargetValue)
                 return (T)(object)target;
 
-            var value = values[reference];
-            if (ReferenceEquals(value, Deferred))
+            if (!TryGetValue(reference, out var value))
+                throw new KeyNotFoundException();
+            if (ReferenceEquals(value, DeferredValue))
                 throw new DeferredValueException();
             return (T)value!;
         }
