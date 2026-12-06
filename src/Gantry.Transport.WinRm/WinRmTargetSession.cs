@@ -315,7 +315,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             // The framed expression has exactly one terminating LF. Unicode line
             // separators within its quoted values are content, not input terminators.
             var script = ShellProtocol.Build(ShellKind.Pwsh, command, null, nonce, input.HasValue,
-                inMemoryPowerShellErrors: true)[..^1] + "\r\n";
+                inMemoryPowerShellErrors: true, rejectCaseInsensitiveEnvironmentDuplicates: true)[..^1] + "\r\n";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(command.Timeout ?? TimeSpan.FromMinutes(5));
             var token = timeout.Token;

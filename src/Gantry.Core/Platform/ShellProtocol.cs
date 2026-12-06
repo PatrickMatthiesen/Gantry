@@ -13,7 +13,7 @@ internal static class ShellProtocol
         "$OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; ";
 
     internal static string Build(ShellKind shell, ShellCommand command, string? workingDirectory, string nonce,
-        bool input = false, bool inMemoryPowerShellErrors = false)
+        bool input = false, bool inMemoryPowerShellErrors = false, bool rejectCaseInsensitiveEnvironmentDuplicates = false)
     {
         ArgumentNullException.ThrowIfNull(command.Script);
         if (command.Script.Contains('\0'))
@@ -22,6 +22,10 @@ internal static class ShellProtocol
             throw new ArgumentException("A working directory cannot contain NUL.", nameof(workingDirectory));
 
         var environment = command.Environment?.ToArray() ?? [];
+        if (rejectCaseInsensitiveEnvironmentDuplicates &&
+            environment.Select(pair => pair.Key).Distinct(StringComparer.OrdinalIgnoreCase).Count() != environment.Length)
+            throw new ArgumentException("The command contains duplicate Windows environment variable names.", nameof(command));
+
         foreach (var (name, value) in environment)
         {
             if (!ShellCommand.IsValidEnvironmentName(name))

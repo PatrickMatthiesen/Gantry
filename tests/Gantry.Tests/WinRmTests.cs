@@ -85,6 +85,31 @@ public sealed class WinRmTests
     }
 
     [WinRmPowerShellFact]
+    public async Task CaseInsensitiveDuplicateEnvironmentNamesAreRejectedBeforeDispatch()
+    {
+        var handler = new LocalWinRs();
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        await using var session = await transport.OpenSessionAsync(Target, token);
+        var setup = await session.ExecuteAsync(new ShellCommand("$env:GANTRY_DUPLICATE = 'original'"), token);
+        Assert.Equal(0, setup.ExitCode);
+        var actions = handler.Actions.ToArray();
+
+        await Assert.ThrowsAsync<ArgumentException>(() => session.ExecuteAsync(new ShellCommand(
+            "$env:GANTRY_DUPLICATE", new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["GANTRY_DUPLICATE"] = "temporary",
+                ["gantry_duplicate"] = "different"
+            }), token).AsTask());
+        Assert.Equal(actions, handler.Actions.ToArray());
+
+        var read = await session.ExecuteAsync(new ShellCommand("$env:GANTRY_DUPLICATE"), token);
+        Assert.Equal(0, read.ExitCode);
+        Assert.Equal("original", read.StandardOutput.Trim());
+    }
+
+    [WinRmPowerShellFact]
     public async Task FramedPowerShellPreservesUnicodeLineSeparators()
     {
         var transport = new WinRmTargetTransport(_ => Endpoint, _ => new LocalWinRs());
@@ -333,7 +358,7 @@ public sealed class WinRmTests
         // Configure the real handler against the production endpoint. The loopback
         // request tests TLS only, and credentials must not match the ephemeral URI.
         using var handler = WinRmTargetTransport.CreateHandler(Endpoint,
-            new NetworkCredential(username, password), WinRmAuthentication.Ntlm, pin);
+            new NetworkCredential(username, password), WinRmAuthentication.Integrated, pin);
         var testUri = new Uri($"https://localhost:{port}/wsman");
         Assert.NotNull(handler.Credentials);
         Assert.Null(handler.Credentials.GetCredential(testUri, "NTLM"));
@@ -372,9 +397,10 @@ public sealed class WinRmTests
     }
 
     [Theory]
-    [InlineData(WinRmAuthentication.Ntlm)]
-    [InlineData(WinRmAuthentication.Negotiate)]
-    public void AuthenticationDoesNotAllowPlaintextFallbackOrRedirects(WinRmAuthentication mode)
+    [InlineData(WinRmAuthentication.Integrated, true, true)]
+    [InlineData(WinRmAuthentication.Ntlm, true, false)]
+    [InlineData(WinRmAuthentication.Negotiate, false, true)]
+    public void AuthenticationDoesNotAllowPlaintextFallbackOrRedirects(WinRmAuthentication mode, bool ntlm, bool negotiate)
     {
         using var handler = WinRmTargetTransport.CreateHandler(Endpoint,
             new NetworkCredential("fixture-user", "fixture-password", "fixture-domain"), mode, null);
@@ -385,7 +411,11 @@ public sealed class WinRmTests
         Assert.Null(handler.Credentials!.GetCredential(Endpoint, "Basic"));
         Assert.Null(handler.Credentials.GetCredential(Endpoint, "Digest"));
         Assert.Null(handler.Credentials.GetCredential(new Uri("https://different.example:5986/wsman"), "Negotiate"));
-        Assert.NotNull(handler.Credentials.GetCredential(Endpoint, mode.ToString()));
+        Assert.Equal(ntlm, handler.Credentials.GetCredential(Endpoint, "NTLM") is not null);
+        Assert.Equal(negotiate, handler.Credentials.GetCredential(Endpoint, "Negotiate") is not null);
+        Assert.Null(handler.Credentials.GetCredential(new Uri("https://different.example:5986/wsman"), "NTLM"));
+        if (OperatingSystem.IsLinux())
+            Assert.True(AppContext.TryGetSwitch("System.Net.Security.UseManagedNtlm", out var enabled) && enabled);
     }
 
     [Fact]
@@ -438,6 +468,9 @@ public sealed class WinRmTests
     }
 
     [Theory]
+    [InlineData(WinRmAuthentication.Integrated, null)]
+    [InlineData(WinRmAuthentication.Integrated, "")]
+    [InlineData(WinRmAuthentication.Integrated, " \t\r\n")]
     [InlineData(WinRmAuthentication.Ntlm, null)]
     [InlineData(WinRmAuthentication.Ntlm, "")]
     [InlineData(WinRmAuthentication.Ntlm, " \t\r\n")]

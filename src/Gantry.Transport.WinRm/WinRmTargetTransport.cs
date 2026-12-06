@@ -10,8 +10,13 @@ namespace Gantry.Transport.WinRm;
 /// <summary>The HTTP authentication scheme used over the validated TLS connection.</summary>
 public enum WinRmAuthentication
 {
+    /// <summary>Accept either NTLM or Negotiate challenges. Negotiate can select NTLM or Kerberos.</summary>
+    Integrated,
+    /// <summary>Accept only a bare NTLM challenge.</summary>
     Ntlm,
+    /// <summary>Accept only a Negotiate challenge, which can select NTLM or Kerberos.</summary>
     Negotiate,
+    /// <summary>Accept only Basic authentication over validated HTTPS.</summary>
     Basic
 }
 
@@ -24,7 +29,7 @@ public sealed class WinRmTargetTransport : ITargetTransport
     /// <summary>The selectors run once per root session, and their values remain fixed across child sessions and reboot replacements.</summary>
     public WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
         Func<TargetHost, NetworkCredential> credentials,
-        WinRmAuthentication authentication = WinRmAuthentication.Ntlm,
+        WinRmAuthentication authentication = WinRmAuthentication.Integrated,
         Func<TargetHost, string?>? certificateSha256 = null)
         : this(endpoint, credentials, authentication, certificateSha256, handler => handler)
     {
@@ -67,7 +72,7 @@ public sealed class WinRmTargetTransport : ITargetTransport
         var credential = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain);
         if (string.IsNullOrWhiteSpace(credential.UserName))
             throw new ArgumentException("WinRM requires explicit credentials.", nameof(credentials));
-        if ((authentication is WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate) && string.IsNullOrWhiteSpace(credential.Password))
+        if ((authentication is WinRmAuthentication.Integrated or WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate) && string.IsNullOrWhiteSpace(credential.Password))
             throw new ArgumentException("WinRM integrated authentication requires an explicit password.", nameof(credentials));
         return credential;
     }
@@ -79,13 +84,13 @@ public sealed class WinRmTargetTransport : ITargetTransport
         var credential = SnapshotCredential(credentials, authentication);
         var scheme = authentication switch
         {
-            WinRmAuthentication.Ntlm => "NTLM",
+            WinRmAuthentication.Integrated or WinRmAuthentication.Ntlm => "NTLM",
             WinRmAuthentication.Negotiate => "Negotiate",
             WinRmAuthentication.Basic => "Basic",
             _ => throw new ArgumentOutOfRangeException(nameof(authentication))
         };
 
-        if (OperatingSystem.IsLinux() && authentication is WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate)
+        if (OperatingSystem.IsLinux() && (authentication is WinRmAuthentication.Integrated or WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate))
             AppContext.SetSwitch("System.Net.Security.UseManagedNtlm", true);
 
         byte[]? pin = null;
@@ -101,7 +106,7 @@ public sealed class WinRmTargetTransport : ITargetTransport
         cache.Add(endpoint, scheme, credential);
         // Windows WinRM can advertise Negotiate rather than a bare NTLM challenge.
         // The same credential permits NTLM via SPNEGO. No Basic fallback is enabled.
-        if (authentication == WinRmAuthentication.Ntlm)
+        if (authentication == WinRmAuthentication.Integrated)
             cache.Add(endpoint, "Negotiate", credential);
         var handler = new HttpClientHandler
         {

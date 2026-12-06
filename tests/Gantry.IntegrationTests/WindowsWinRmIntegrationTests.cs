@@ -374,7 +374,7 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
     private static WinRmTargetTransport Transport() => new(
         _ => new Uri("https://127.0.0.1:5986/wsman"),
         _ => new NetworkCredential(Setting("USER"), Setting("PASSWORD"), Setting("DOMAIN")),
-        WinRmAuthentication.Ntlm, _ => Setting("CERT_SHA256"));
+        certificateSha256: _ => Setting("CERT_SHA256"));
 
     private static string Setting(string name) =>
         Environment.GetEnvironmentVariable("GANTRY_TEST_WINRM_" + name) is { Length: > 0 } value
