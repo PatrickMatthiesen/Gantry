@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Declarative Linux accounts and configuration management for Gantry.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
+  </ItemGroup>
+</Project>

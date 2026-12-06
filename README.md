@@ -214,6 +214,31 @@ Set `removeOrphans: true` to remove containers for services no longer declared i
 
 The probe compares service configuration, not the image digest currently assigned to a mutable local tag. To deploy a new image under an unchanged tag, use an explicit `recreateOnChange` trigger. Set `pull: ComposePullPolicy.Always` to refresh the image during that reconciliation.
 
+### Linux accounts and scheduled jobs
+
+Add `Gantry.Modules.Linux` to your host project with `gantry add Gantry.Modules.Linux` or `dotnet add package Gantry.Modules.Linux`. Use these operations in scopes that select Linux targets, with an account authorized to manage the requested resources. They require a POSIX `sh` session, GNU coreutils (including `id -z` and `stat -c`), `getent`, and the shadow account tools for account management. Use the systemd, cron, and sudoers operations only on targets with the corresponding tools installed.
+
+The module provides `EnsureLinuxGroup`, `EnsureLinuxUser`, `EnsureAuthorizedKeys`, `EnsureSudoersRule`, `EnsureCronJob`, and `EnsureSystemdTimer`. Set `LinuxResourceState.Absent` to remove a managed resource. Plan probes the current state without making changes. Apply reconciles the desired state. Plan defers actions that depend on write results, including timer reload and activation.
+
+```csharp
+using Gantry.Modules.Linux;
+
+// Inside a Linux target scope:
+scope.EnsureLinuxGroup("reporting");
+scope.EnsureLinuxUser("reporter", primaryGroup: "reporting", home: "/home/reporter");
+scope.EnsureCronJob("report_check", "15 3 * * *", "reporter", "/usr/bin/true");
+scope.EnsureSystemdTimer("report_check", "/usr/bin/true", "daily");
+scope.EnsureCronJob("old_report_check", state: LinuxResourceState.Absent);
+```
+
+Unspecified account attributes are left unmanaged on existing accounts. A supplied supplementary group list replaces the existing supplementary groups. `system: true` applies on creation only. User removal preserves the home directory, and setting a different home path does not move files. Account ID changes do not migrate arbitrary file ownership.
+
+`EnsureAuthorizedKeys(user, group, homePath, keys)` manages the complete `authorized_keys` file. Supply an explicit list of bare public keys. An empty list intentionally removes all entries. Key validation checks the encoded public key structure but cannot confirm that a corresponding private key exists. Run it through a target session that trusts the entire destination path, typically a session authenticated as the home directory owner. Gantry rejects unsafe staging paths in another account's home directory. Do not bypass this check by changing permissions on the home directory. Use an independent authorized session for system-wide administration.
+
+`EnsureSudoersRule(id, rule)` manages a dedicated drop-in with one explicit user or group rule. Sudoers rules are validated by `visudo` before publication. Validation checks syntax, not whether the rule grants the intended permissions. Keep a separate administrative login available while changing sudoers or SSH access. Use only the access required by the managed account.
+
+The systemd timer owns both unit files with the specified ID. Supply a systemd `ExecStart` expression and calendar expression. The oneshot service uses the system manager's default execution identity. Removing the timer stops and disables it, but does not stop a oneshot service that is already running. A cron command uses normal cron syntax, including `%` handling.
+
 ### CyberArk Central Credential Provider (CCP)
 
 Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:
