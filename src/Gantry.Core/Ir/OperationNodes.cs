@@ -58,6 +58,47 @@ public sealed record ReadExecNode(
     public bool Redacted { get; init; }
 }
 
+/// <summary>The decision from a read-only probe. State is passed to the apply callback only when a change is needed.</summary>
+public sealed record ReconcilePlan<TState>(bool Changed, TState State, string? Summary = null);
+
+/// <summary>Probes target state and conditionally runs a command to reconcile it.</summary>
+public abstract record ReconcileNode(
+    string Name,
+    string Kind,
+    PlatformProfile<ShellCommand> Probe,
+    IReadOnlyList<ValueRef> Dependencies,
+    ValueRef<ChangeResult> Output) : IrNode(Name)
+{
+    public bool Redacted { get; init; }
+    public Func<CommandResult, ChangeResult>? Result { get; init; }
+    public abstract bool HasDecide { get; }
+    public abstract bool HasApply { get; }
+    public abstract ReconcilePlan<object?> Evaluate(CommandResult probe, IValueReader values);
+    public abstract ShellCommand BuildApply(object? state, IValueReader values);
+}
+
+/// <summary>Reconciles state computed from the current probe, without retaining state between plan and apply.</summary>
+public sealed record ReconcileNode<TState>(
+    string Name,
+    string Kind,
+    PlatformProfile<ShellCommand> Probe,
+    Func<CommandResult, IValueReader, ReconcilePlan<TState>> Decide,
+    Func<TState, IValueReader, ShellCommand> Apply,
+    IReadOnlyList<ValueRef> Dependencies,
+    ValueRef<ChangeResult> Output) : ReconcileNode(Name, Kind, Probe, Dependencies, Output)
+{
+    public override bool HasDecide => Decide is not null;
+    public override bool HasApply => Apply is not null;
+
+    public override ReconcilePlan<object?> Evaluate(CommandResult probe, IValueReader values)
+    {
+        var plan = Decide(probe, values) ?? throw new InvalidOperationException("The reconcile decision returned no plan.");
+        return new ReconcilePlan<object?>(plan.Changed, plan.State, plan.Summary);
+    }
+
+    public override ShellCommand BuildApply(object? state, IValueReader values) => Apply((TState)state!, values);
+}
+
 /// <summary>Repeats a read-only probe until its predicate succeeds or the timeout expires.</summary>
 public abstract record WaitUntilNode(string Name, IrNode Probe, TimeSpan Interval, TimeSpan Timeout) : IrNode(Name)
 {

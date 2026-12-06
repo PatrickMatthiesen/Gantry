@@ -81,6 +81,11 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         reference.Key.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character)) &&
         reference.Version.All(character => !char.IsWhiteSpace(character) && !char.IsControl(character));
 
+    internal static bool ValidReconcileCommand(ShellCommand? command) =>
+        command is not null && !string.IsNullOrWhiteSpace(command.Script) && !command.Script.Contains('\0') &&
+        (command.Timeout is null || command.Timeout > TimeSpan.Zero &&
+            command.Timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+
     private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
         Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
     {
@@ -355,6 +360,33 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case ReadExecNode read:
                         Profile(read.Command);
                         Define(read.Output);
+                        break;
+                    case ReconcileNode reconcile:
+                        if (string.IsNullOrWhiteSpace(reconcile.Kind) || reconcile.Kind.Any(char.IsControl))
+                            Error("RECONCILE_KIND", $"{path} requires a nonblank reconcile kind without control characters.");
+                        if (string.IsNullOrWhiteSpace(reconcile.Name) || reconcile.Name.Any(char.IsControl))
+                            Error("RECONCILE_NAME", $"{path} requires a nonblank reconcile name without control characters.");
+                        if (reconcile.Probe is null)
+                            Error("RECONCILE_PROBE", $"{path} requires a read-only probe profile.");
+                        else
+                        {
+                            Profile(reconcile.Probe);
+                            foreach (var os in OperatingSystems())
+                            {
+                                if (reconcile.Probe.TrySelect(os, out var probe) && !ValidReconcileCommand(probe))
+                                    Error("RECONCILE_PROBE", $"{path} requires a valid {os} probe command.");
+                            }
+                        }
+                        if (!reconcile.HasDecide || !reconcile.HasApply)
+                            Error("RECONCILE_CALLBACK", $"{path} requires decision and apply callbacks.");
+                        if (reconcile.Dependencies is null || reconcile.Dependencies.Any(reference => reference is null))
+                            Error("RECONCILE_DEPENDENCIES", $"{path} requires non-null dependency references.");
+                        else
+                            Dependencies(reconcile.Dependencies);
+                        if (reconcile.Output is null || reconcile.Output.IsTargetValue)
+                            Error("RECONCILE_OUTPUT", $"{path} requires a non-inventory change output reference.");
+                        else
+                            Define(reconcile.Output);
                         break;
                     case WaitUntilNode wait:
                         if (!wait.HasPredicate)

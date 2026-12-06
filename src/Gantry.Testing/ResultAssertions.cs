@@ -44,8 +44,28 @@ public static class ResultAssertions
         return result;
     }
 
+    /// <summary>Requires the reconcile kind and planned change state (null when pending).</summary>
+    public static PlanResult AssertReconcile(this PlanResult result, string targetId, string stepName,
+        string kind, bool? changed)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        AssertStep(result.Steps.Select(step => (step.TargetId, step.Path, (step.ReconcileKind, step.Changed))),
+            targetId, stepName, ((string?)kind, changed));
+        return result;
+    }
+
+    /// <summary>Requires the reconcile kind and applied change state.</summary>
+    public static ApplyResult AssertReconcile(this ApplyResult result, string targetId, string stepName,
+        string kind, bool? changed)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        AssertStep(result.Steps.Select(step => (step.TargetId, step.Path, (step.ReconcileKind, step.Changed))),
+            targetId, stepName, ((string?)kind, changed));
+        return result;
+    }
+
     private static void AssertStep<T>(IEnumerable<(string TargetId, IReadOnlyList<string> Path, T Outcome)> steps,
-        string targetId, string stepName, T expected) where T : struct, Enum
+        string targetId, string stepName, T expected)
     {
         var matches = steps.Where(step => step.TargetId == targetId && step.Path.Count > 0 && step.Path[^1] == stepName)
             .ToArray();
@@ -53,7 +73,7 @@ public static class ResultAssertions
             throw new InvalidOperationException(
                 $"Expected a unique step named '{stepName}' on target '{targetId}', but found {matches.Length}.");
         var actual = matches[0].Outcome;
-        if (!actual.Equals(expected))
+        if (!EqualityComparer<T>.Default.Equals(actual, expected))
             throw new InvalidOperationException(
                 $"Expected step '{stepName}' on target '{targetId}' to have outcome {expected}, but it was {actual}.");
     }

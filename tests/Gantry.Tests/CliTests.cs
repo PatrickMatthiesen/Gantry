@@ -475,6 +475,62 @@ public sealed class CliTests
         }
     }
 
+    [Theory]
+    [InlineData("plan", false)]
+    [InlineData("plan", true)]
+    [InlineData("apply", false)]
+    [InlineData("apply", true)]
+    public async Task ReconcileCliRendersComputedProbeAndScrubsSummary(string phase, bool json)
+    {
+        const string token = "ghp_exampletargettoken1234567890";
+        var directory = Directory.CreateTempSubdirectory("gantry-reconcile-");
+        try
+        {
+            var manifest = Path.GetFullPath(Path.Combine(directory.FullName, "gantry.solution.yaml"));
+            File.WriteAllText(manifest, "name: test\nenvironments: [home.yaml]");
+            File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"),
+                "targets: [{id: node, address: node.example.com, os: linux}]");
+            var transport = new InMemoryTargetTransport();
+            var host = transport.AddHost(new TargetHost("node", "node.example.com", TargetOs.Linux));
+            host.WithCommandResponses("read setting", new CommandResult(0, token, ""))
+                .WithCommandResponses("write setting", new CommandResult(0, "", ""));
+            host.ThrowOnUnhandledCommand = true;
+            using var terminal = new StringWriter();
+            using var output = new StringWriter();
+            string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+
+            var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
+                .AddPipeline("verify", () => PipelineBuilder.Build("verify", graph =>
+                    graph.Reconcile("setting", "Update setting", graph.Compute(() => new ShellCommand("read setting")),
+                        (current, _) => new ReconcilePlan<string>(true, current.StandardOutput,
+                            $"Current token is {current.StandardOutput}"),
+                        (_, _) => new ShellCommand("write setting"))))
+                .RunAsync(ConsoleFor(terminal), output, serviceFactory: new InMemoryServiceFactory(transport));
+
+            var display = json ? output.ToString() : terminal.ToString();
+            Assert.True(exit == 0, display);
+            Assert.DoesNotContain(token, display);
+            if (json)
+            {
+                using var document = JsonDocument.Parse(display.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
+                var step = Assert.Single(document.RootElement.GetProperty("steps").EnumerateArray(),
+                    step => step.TryGetProperty("reconcileKind", out _));
+                Assert.Equal("setting", step.GetProperty("reconcileKind").GetString());
+                Assert.True(step.GetProperty("changed").GetBoolean());
+                Assert.Equal("Current token is [redacted]", step.GetProperty("summary").GetString());
+            }
+            else
+            {
+                Assert.Contains("setting: Update setting", display);
+                Assert.Contains("Current token is [redacted]", display);
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Fact]
     public void JsonApplySummaryHasStableOutcomeAndDurationFields()
     {

@@ -23,6 +23,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public IReadOnlyList<PipelineNode>? Then { get; init; }
     public IReadOnlyList<PipelineNode>? Otherwise { get; init; }
     public PipelineRescue? TryRescue { get; init; }
+    public string? ReconcileKind { get; init; }
     public double? IntervalMs { get; init; }
     public double? TimeoutMs { get; init; }
 }
@@ -99,6 +100,10 @@ public static class PipelineInspector
 
                 case LocalStepNode local:
                     return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", local.Name);
+
+                case ReconcileNode reconcile:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    return new PipelineNode("reconcile", reconcile.Name) { ReconcileKind = reconcile.Kind };
 
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));

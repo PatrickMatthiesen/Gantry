@@ -135,6 +135,32 @@ Use `LocalRead` to run an asynchronous read once on the controller in plan and a
 
 Set `redacted: true` when exporting sensitive runtime data or producing it in a local step. For pipelines with exports or local steps, any redacted export, local step, or command probe makes Gantry omit runtime summaries and file diffs for the entire run. Derived values can also contain sensitive data. Step outcomes and safe diagnostics remain visible. Do not include secrets in step names.
 
+## Reconcile custom resources
+
+Use `Reconcile` when a module or pipeline needs to inspect a resource and change it only when the current state differs from the desired state. The resource kind is a display label, not a built-in Gantry resource type.
+
+```csharp
+var changed = scope.Reconcile(
+    kind: "package",
+    name: "Ensure curl",
+    probe: new ShellCommand("dpkg-query -W -f='${Status}' curl"),
+    decide: (current, _) =>
+    {
+        var installed = current.ExitCode == 0 && current.StandardOutput.Trim() == "install ok installed";
+        return new ReconcilePlan<bool>(!installed, installed,
+            installed ? "curl is installed." : "curl needs installation.");
+    },
+    apply: (_, _) => new ShellCommand("apt-get install -y curl"));
+```
+
+This example targets Linux systems that use APT. Supply a `PlatformProfile<ShellCommand>` when probe commands differ by operating system.
+
+The probe must be read-only, like `ReadExec`. The decision callback interprets the probe result, including its exit code, and returns the proposed change, typed state, and optional summary. Declare any value references used by the callbacks in `dependencies`. Plan never builds or runs the apply command. It reports the decision and defers the probe when a previous operation could have changed target state or a required input is pending.
+
+Apply probes the current target again. It runs the apply command only when the decision reports drift and checks the command's exit code. The returned `ValueRef<ChangeResult>` can trigger `ServiceEnsure` or `Reboot`. Use the optional `result` callback if a successful apply command can report that it made no change. Use `redacted: true` to suppress a sensitive decision summary. Gantry never renders the typed state.
+
+To test a custom reconciliation, register probe and apply command responses with `PipelineFixture`. Use a sequence of probe responses to simulate convergence, then call `AssertIdempotentAsync` to check that the second apply makes no changes.
+
 ## Wait for readiness
 
 Use `WaitUntil` to poll a read-only shell command, service state, or file until a predicate returns `true`. For example:
