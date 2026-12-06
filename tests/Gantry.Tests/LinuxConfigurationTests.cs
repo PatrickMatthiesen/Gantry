@@ -131,6 +131,7 @@ public sealed class LinuxConfigurationTests
 
     [Theory]
     [InlineData("restrict")]
+    [InlineData("touch-required,no-verify-required")]
     [InlineData("from=\"192.0.2.1\",command=\"echo hello world\",no-pty")]
     [InlineData("command=\"echo \\\"quoted string\\\"\"")]
     [InlineData("RESTRICT,permitopen=\"localhost:22\",X11-forwarding")]
@@ -158,15 +159,19 @@ public sealed class LinuxConfigurationTests
     [InlineData("ssh-rsa", "rsa-sha2-256", "rsa-sha2-256")]
     [InlineData("ssh-rsa", "rsa-sha2-512", "rsa-sha2-512")]
     [InlineData("ssh-rsa", "rsa-sha2-256", "rsa-sha2-512")]
+    [InlineData("ssh-ed25519", "ssh-ed25519", "ssh-ed25519\0")]
     [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com")]
     [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com")]
     [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com", "webauthn-sk-ecdsa-sha2-nistp256@openssh.com")]
     public async Task NonExclusiveAuthorizedKeysDoesNotDuplicateRestrictedAliases(string type, string outerType, string wireType)
     {
         var fixture = Fixture();
-        byte[][] fields = type == "ssh-rsa"
-            ? [[1, 0, 1], [0, 128]]
-            : ["nistp256"u8.ToArray(), EcPoint(65), "ssh:"u8.ToArray()];
+        byte[][] fields = type switch
+        {
+            "ssh-rsa" => [[1, 0, 1], [0, 128]],
+            "ssh-ed25519" => [new byte[32]],
+            _ => ["nistp256"u8.ToArray(), EcPoint(65), "ssh:"u8.ToArray()]
+        };
         var key = WireKey(type, type, fields);
         var equivalent = WireKey(outerType, wireType, fields);
         var existing = "\tcommand=\"echo restricted\",no-pty\t" + equivalent + " original comment";

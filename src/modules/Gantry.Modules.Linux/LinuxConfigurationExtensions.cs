@@ -322,14 +322,19 @@ public static class LinuxConfigurationExtensions
     private static InvalidOperationException AmbiguousKeyOptions(int lineNumber) =>
         new($"A requested key has unrecognized or malformed authorized_keys options on line {lineNumber}.");
 
-    private static string NormalizeExistingKeyType(ReadOnlySpan<byte> type) =>
-        Encoding.ASCII.GetString(type) switch
+    private static string NormalizeExistingKeyType(ReadOnlySpan<byte> type)
+    {
+        // OpenSSH accepts a single terminal NUL in a wire algorithm name.
+        if (!type.IsEmpty && type[^1] == 0)
+            type = type[..^1];
+        return Encoding.ASCII.GetString(type) switch
         {
             "rsa-sha2-256" or "rsa-sha2-512" => "ssh-rsa",
             "rsa-sha2-256-cert-v01@openssh.com" or "rsa-sha2-512-cert-v01@openssh.com" => "ssh-rsa-cert-v01@openssh.com",
             "webauthn-sk-ecdsa-sha2-nistp256@openssh.com" => "sk-ecdsa-sha2-nistp256@openssh.com",
             var other => other
         };
+    }
 
     private static (string Type, string Blob)? ExistingKeyIdentity(ReadOnlySpan<byte> type, ReadOnlySpan<byte> blob)
     {
@@ -419,8 +424,8 @@ public static class LinuxConfigurationExtensions
             {
                 case "restrict" or "cert-authority" or "agent-forwarding" or "no-agent-forwarding" or
                     "port-forwarding" or "no-port-forwarding" or "pty" or "no-pty" or "user-rc" or
-                    "no-user-rc" or "x11-forwarding" or "no-x11-forwarding" or "no-touch-required" or
-                    "verify-required":
+                    "no-user-rc" or "x11-forwarding" or "no-x11-forwarding" or "touch-required" or "no-touch-required" or
+                    "verify-required" or "no-verify-required":
                     break;
                 case "command" or "environment" or "expiry-time" or "from" or "permitlisten" or
                     "permitopen" or "principals" or "tunnel":
