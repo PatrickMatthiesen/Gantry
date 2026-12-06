@@ -2,6 +2,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Testing;
 using Gantry.Tests.Fixtures;
 using Xunit;
@@ -98,11 +99,16 @@ public sealed class PipelineFixtureTests
         fixture.Target("metrics-01").AssertFile(CredentialsPath, "fake-version-2");
     }
 
-    [Fact]
-    public async Task UnhandledReadCommandFailsPlanAndApplyEvenWithoutAPipelineAssertion()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnhandledReadCommandFailsPlanAndApplyEvenWithoutAPipelineAssertion(bool usePredicate)
     {
         var fixture = new PipelineFixture().WithTarget(Linux("a", "metrics"));
         const string script = "metrics-agent --check-config";
+        if (usePredicate)
+            fixture.Target("a").WithCommandResponse(command => command.Script == script && command.Timeout == TimeSpan.FromSeconds(5),
+                new CommandResult(0, "", ""));
         var pipeline = PipelineBuilder.Build("probe", graph =>
             graph.Scope(new AllTargets(), scope => scope.ReadExec(new ShellCommand(script), name: "Check config")));
 
@@ -151,11 +157,17 @@ public sealed class PipelineFixtureTests
         fixture.Target("a").AssertCommandInvoked(script, count: 2);
     }
 
-    [Fact]
-    public async Task StrictModeRejectsAnUnhandledCommandEvenWhenThePipelineRecovers()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StrictModeRejectsAnUnhandledCommandEvenWhenThePipelineRecovers(bool usePredicate)
     {
         const string script = "metrics-agent --reload";
         var fixture = new PipelineFixture().WithTarget(Linux("a", "metrics"));
+        var target = fixture.Target("a");
+        if (usePredicate)
+            target.WithCommandResponse(command => command.Script == script && command.Timeout == TimeSpan.FromSeconds(5),
+                new CommandResult(0, "", ""));
         var pipeline = PipelineBuilder.Build("reload", graph =>
             graph.Scope(new AllTargets(),
                 scope => scope.ExecWrite(new ShellCommand(script), name: "Reload config"),
@@ -167,12 +179,68 @@ public sealed class PipelineFixtureTests
         Assert.Contains(unhandled.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
         Assert.Throws<InvalidOperationException>(() => unhandled.AssertSucceeded());
 
-        fixture.Target("a").WithCommandResponse(script, new CommandResult(1, "", "reload failed"));
+        var failure = new CommandResult(1, "", "reload failed");
+        if (usePredicate)
+            target.WithCommandResponse(command => command.Script == script, failure);
+        else
+            target.WithCommandResponse(script, failure);
         var configuredFailure = await fixture.ApplyAsync(pipeline);
 
         configuredFailure.AssertSucceeded();
         Assert.Contains(configuredFailure.Steps, step => step.Outcome == StepOutcome.Recovered);
         Assert.DoesNotContain(configuredFailure.Diagnostics, diagnostic => diagnostic.Code == "UNHANDLED_COMMAND");
+        target.AssertCommandInvoked(command => command.Script == script, count: 2);
+    }
+
+    [Theory]
+    [InlineData("ghp_fixture1234", false, false)]
+    [InlineData("ordinary-fixture-secret", true, false)]
+    [InlineData("ordinary-fixture-secret", true, true)]
+    public async Task ThrowingPredicateFailsFixtureEvenWhenThePipelineRecovers(string targetId, bool configureSecret, bool replaceSecret)
+    {
+        const string script = "metrics-agent --reload";
+        const string privateDetail = "private predicate exception detail";
+        var fixture = new PipelineFixture().WithTarget(Linux(targetId, "metrics"));
+        var reference = new SecretRef("vault", "redaction-test");
+        if (configureSecret)
+            fixture.WithSecret(reference, targetId);
+        var target = fixture.Target(targetId);
+        var shouldThrow = true;
+        target.WithCommandResponse(command => command.Script == script &&
+            (shouldThrow ? throw new InvalidOperationException(privateDetail) : false), new CommandResult(0, "", ""));
+        target.WithCommandResponse(script, new CommandResult(0, "", ""));
+        var pipeline = PipelineBuilder.Build("reload", graph =>
+        {
+            if (configureSecret)
+                graph.WriteSecretFile(graph.Platform.Linux("/secret"), reference,
+                    graph.Platform.Linux(new PosixFileAccess(null, null, UnixFileMode.UserRead | UnixFileMode.UserWrite)));
+            graph.Scope(new AllTargets(),
+                scope => scope.ExecWrite(new ShellCommand(script), name: "Reload config"),
+                onFailure: StepBuilder.Rescue(rescue => rescue.Assert(true), RescueReport.Recovered));
+        });
+
+        const string replacement = "replacement-fixture-secret";
+        var failed = await fixture.ApplyAsync(_ =>
+        {
+            if (replaceSecret)
+                fixture.WithSecret(reference, replacement);
+            return pipeline;
+        });
+
+        Assert.Contains(failed.Steps, step => step.Outcome == StepOutcome.Recovered);
+        var diagnostic = Assert.Single(failed.Diagnostics, item => item.Code == "COMMAND_PREDICATE_FAILED");
+        Assert.Contains(configureSecret ? "'[REDACTED]'" : "'[redacted]'", diagnostic.Message);
+        Assert.DoesNotContain(failed.Diagnostics, item => item.Message.Contains(privateDetail, StringComparison.Ordinal));
+        Assert.DoesNotContain(failed.Diagnostics, item => item.Message.Contains(targetId, StringComparison.Ordinal));
+        var error = Assert.Throws<InvalidOperationException>(() => failed.AssertSucceeded());
+        Assert.DoesNotContain(targetId, error.Message);
+        if (configureSecret)
+            target.AssertFile("/secret", targetId);
+
+        shouldThrow = false;
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        if (replaceSecret)
+            target.AssertFile("/secret", replacement);
     }
 
     [Fact]

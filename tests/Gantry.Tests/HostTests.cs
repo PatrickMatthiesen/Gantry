@@ -125,6 +125,65 @@ public sealed class HostTests : IDisposable
         Assert.Equal(["first", "second"], result.OpenedTargets);
     }
 
+    [Theory]
+    [InlineData("plan", false)]
+    [InlineData("plan", true)]
+    [InlineData("apply", false)]
+    [InlineData("apply", true)]
+    public async Task StrictTransportModeFailsWithActionableDiagnosticWhenNoSelectorMatches(
+        string command, bool registerNonmatchingSelector)
+    {
+        ConfigureUnusableSshIdentity();
+        var mode = registerNonmatchingSelector ? TransportMode.StrictFirstOnly : TransportMode.StrictWithoutSelectors;
+        string[] args = command == "plan"
+            ? ["plan", "custom-pipeline", "--target", "second"]
+            : ["apply", "custom-pipeline", "--target", "second", "--env", "home", "--yes"];
+        var result = await RunAsync(mode, args);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.False(result.Summary.GetProperty("succeeded").GetBoolean());
+        var diagnostic = Assert.Single(result.Summary.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("TARGET_TRANSPORT_UNAVAILABLE", diagnostic.GetProperty("code").GetString());
+        Assert.Contains("'second'", diagnostic.GetProperty("message").GetString());
+        Assert.Contains("AddTargetTransport", diagnostic.GetProperty("message").GetString());
+        Assert.Equal(registerNonmatchingSelector ? ["second"] : Array.Empty<string>(), result.SelectedTargets);
+        Assert.Empty(result.OpenedTargets);
+    }
+
+    [Theory]
+    [InlineData("plan")]
+    [InlineData("apply")]
+    public async Task StrictTransportModeUsesRegisteredMatchingSelectors(string command)
+    {
+        ConfigureUnusableSshIdentity();
+        string[] args = command == "plan"
+            ? ["plan", "custom-pipeline"]
+            : ["apply", "custom-pipeline", "--env", "home", "--yes"];
+        var result = await RunAsync(TransportMode.StrictWithSelectors, args);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(["first", "second"], result.SelectedTargets);
+        Assert.Equal(["first", "second"], result.OpenedTargets);
+        Assert.Equal(["first", "second"], result.Summary.GetProperty("steps").EnumerateArray()
+            .Select(step => step.GetProperty("targetId").GetString()).Order());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DefaultTransportModeStillUsesSshWhenNoSelectorMatches(bool registerNonmatchingSelector)
+    {
+        ConfigureUnusableSshIdentity();
+        var mode = registerNonmatchingSelector ? TransportMode.DefaultFirstOnly : TransportMode.DefaultWithoutSelectors;
+        var result = await RunAsync(mode, "plan", "custom-pipeline", "--target", "second");
+
+        Assert.Equal(1, result.ExitCode);
+        var diagnostic = Assert.Single(result.Summary.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("TARGET_CONNECTION", diagnostic.GetProperty("code").GetString());
+        Assert.Equal(registerNonmatchingSelector ? ["second"] : Array.Empty<string>(), result.SelectedTargets);
+        Assert.Empty(result.OpenedTargets);
+    }
+
     [Fact]
     public async Task PlanDoesNotSelectTargetsOutsidePipelineScope()
     {
@@ -169,7 +228,11 @@ public sealed class HostTests : IDisposable
         Assert.Contains("3 attempts", ready.GetProperty("summary").GetString());
     }
 
-    private async Task<(int ExitCode, JsonElement Summary, string[] SelectedTargets, string[] OpenedTargets)> RunAsync(params string[] args)
+    private Task<(int ExitCode, JsonElement Summary, string[] SelectedTargets, string[] OpenedTargets)> RunAsync(params string[] args) =>
+        RunAsync(TransportMode.DefaultWithSelectors, args);
+
+    private async Task<(int ExitCode, JsonElement Summary, string[] SelectedTargets, string[] OpenedTargets)> RunAsync(
+        TransportMode mode, params string[] args)
     {
         using var terminal = new StringWriter();
         using var json = new StringWriter();
@@ -203,7 +266,7 @@ public sealed class HostTests : IDisposable
             return target.Id == id ? transports[id] : null;
         }
 
-        var exit = await GantryHost.CreateBuilder([.. args, "--solution", _manifest, "--json"])
+        var builder = GantryHost.CreateBuilder([.. args, "--solution", _manifest, "--json"])
             .AddPipeline("custom-pipeline", inputs =>
                 Build($"Write {inputs["label"]}", new InputSchema([new InputField("label", InputFieldType.String)])),
                 project: "external")
@@ -214,16 +277,45 @@ public sealed class HostTests : IDisposable
                 pipeline.WaitUntil(new ShellCommand("readiness"), result => result.ExitCode == 0,
                     TimeSpan.FromMilliseconds(2), TimeSpan.FromSeconds(5), name: "Ready")))
             .AddSecretProvider("custom", _ => throw new InvalidOperationException("This command must not construct providers."))
-            .AddCyberArkSecretProvider()
-            .AddTargetTransport(target => Select(target, "first"))
-            .AddTargetTransport(target => Select(target, "second"))
-            .AddTargetTransport(_ => throw new InvalidOperationException("A later selector must not run after a match."))
-            .RunAsync(console, json);
+            .AddCyberArkSecretProvider();
+        if (mode is TransportMode.StrictWithSelectors or TransportMode.StrictFirstOnly or TransportMode.StrictWithoutSelectors)
+            builder.DisableDefaultSshTransport();
+        if (mode is TransportMode.DefaultWithSelectors or TransportMode.DefaultFirstOnly or
+            TransportMode.StrictWithSelectors or TransportMode.StrictFirstOnly)
+            builder.AddTargetTransport(target => Select(target, "first"));
+        if (mode is TransportMode.DefaultWithSelectors or TransportMode.StrictWithSelectors)
+            builder.AddTargetTransport(target => Select(target, "second"))
+                .AddTargetTransport(_ => throw new InvalidOperationException("A later selector must not run after a match."));
+        var exit = await builder.RunAsync(console, json);
         if (args[0] is "check" or "list" or "show")
             Assert.Empty(selections);
         using var summary = JsonDocument.Parse(json.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);
         return (exit, summary.RootElement.Clone(), selections.Distinct().Order().ToArray(),
             hosts.Where(entry => entry.Value.Sessions.Count > 0).Select(entry => entry.Key).Order().ToArray());
+    }
+
+    private void ConfigureUnusableSshIdentity()
+    {
+        // If the default SSH transport is reached, loading the missing proxy key fails before any connection.
+        var missingKey = JsonSerializer.Serialize(Path.Combine(_directory.FullName, "missing-ssh-identity"));
+        File.AppendAllText(Path.Combine(_directory.FullName, "home", "env.yaml"), "\n" + $$"""
+            defaultProxy: test-jump
+            sshProxies:
+              test-jump:
+                kind: proxyJump
+                host: jump.example.test
+                identityKey: {{missingKey}}
+            """);
+    }
+
+    private enum TransportMode
+    {
+        DefaultWithSelectors,
+        DefaultWithoutSelectors,
+        DefaultFirstOnly,
+        StrictWithSelectors,
+        StrictWithoutSelectors,
+        StrictFirstOnly
     }
 
     private static Pipeline Build(string step, InputSchema? schema = null) =>

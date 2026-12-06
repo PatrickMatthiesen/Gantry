@@ -11,6 +11,10 @@ public interface ITargetTransport
     ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default);
 }
 
+/// <summary>No configured transport matches the target.</summary>
+public sealed class TargetTransportUnavailableException(string targetId)
+    : InvalidOperationException($"No matching target transport is registered for target '{targetId}'. Register a matching selector with AddTargetTransport().");
+
 /// <summary>A target session with stateful operations and cooperative cancellation.</summary>
 /// <remarks>Implementations must honor cancellation tokens and finish or cancel in-flight I/O before returning.
 /// Cancellation may require closing a session or waiting for transport cleanup. The caller must not abandon an

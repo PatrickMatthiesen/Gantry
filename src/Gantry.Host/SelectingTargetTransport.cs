@@ -5,7 +5,7 @@ namespace Gantry.Cli;
 
 internal sealed class SelectingTargetTransport(
     IReadOnlyList<Func<TargetHost, ITargetTransport?>> selectors,
-    ITargetTransport fallback) : ITargetTransport
+    ITargetTransport? fallback) : ITargetTransport
 {
     public ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default)
     {
@@ -22,6 +22,8 @@ internal sealed class SelectingTargetTransport(
         }
 
         cancellationToken.ThrowIfCancellationRequested();
+        if (fallback is null)
+            throw new TargetTransportUnavailableException(target.Id);
         return fallback.OpenSessionAsync(target, cancellationToken);
     }
 }

@@ -22,6 +22,7 @@ public sealed class GantryHostBuilder
     private readonly Dictionary<string, PipelineRegistration> _pipelines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Func<SecretProviderConfig, ISecretProvider>> _secretProviders = new(StringComparer.Ordinal);
     private readonly List<Func<TargetHost, ITargetTransport?>> _targetTransports = [];
+    private bool _useDefaultSshTransport = true;
 
     internal GantryHostBuilder(string[] args) => _args = args;
 
@@ -55,12 +56,20 @@ public sealed class GantryHostBuilder
 
     /// <summary>Registers a selector evaluated when a target session is opened.</summary>
     /// <remarks>The first non-null transport in registration order is used. If all selectors return null,
-    /// the default SSH transport is used. Selector and connection failures do not trigger fallback.
+    /// the default SSH transport is used unless disabled. Selector and connection failures do not trigger fallback.
     /// Selectors may be invoked concurrently.</remarks>
     public GantryHostBuilder AddTargetTransport(Func<TargetHost, ITargetTransport?> selector)
     {
         ArgumentNullException.ThrowIfNull(selector);
         _targetTransports.Add(selector);
+        return this;
+    }
+
+    /// <summary>Requires a registered target transport selector to match every opened target session.</summary>
+    /// <remarks>Without a match, session opening fails without falling back to SSH.</remarks>
+    public GantryHostBuilder DisableDefaultSshTransport()
+    {
+        _useDefaultSshTransport = false;
         return this;
     }
 
@@ -72,7 +81,7 @@ public sealed class GantryHostBuilder
     {
         var factory = new GantryServiceFactory(
             new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders),
-            [.. _targetTransports]);
+            [.. _targetTransports], _useDefaultSshTransport);
         var runtime = new CommandRuntime(serviceFactory ?? factory, factory, console, output,
             new Dictionary<string, PipelineRegistration>(_pipelines));
         return Program.RunCommandAsync(_args, runtime, console, output, cancellationToken);

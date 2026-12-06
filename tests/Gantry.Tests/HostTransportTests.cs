@@ -15,6 +15,13 @@ public sealed class HostTransportTests
     public void RegistrationRejectsNullSelectors() =>
         Assert.Throws<ArgumentNullException>(() => GantryHost.CreateBuilder([]).AddTargetTransport(null!));
 
+    [Fact]
+    public void DisablingDefaultSshTransportIsFluent()
+    {
+        var builder = GantryHost.CreateBuilder([]);
+        Assert.Same(builder, builder.DisableDefaultSshTransport());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -37,8 +44,31 @@ public sealed class HostTransportTests
         Assert.Same(session, Assert.Single(host.Sessions));
     }
 
-    [Fact]
-    public async Task SelectsFirstMatchInOrderEachTimeASessionIsOpened()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingTransportFailsWithoutFallback(bool registerSelector)
+    {
+        var selections = 0;
+        var transport = new SelectingTargetTransport(registerSelector ? [target =>
+        {
+            Assert.Same(Target, target);
+            selections++;
+            return null;
+        }] : [], null);
+
+        var error = await Assert.ThrowsAsync<TargetTransportUnavailableException>(
+            async () => await transport.OpenSessionAsync(Target));
+
+        Assert.Contains(Target.Id, error.Message);
+        Assert.Contains("AddTargetTransport", error.Message);
+        Assert.Equal(registerSelector ? 1 : 0, selections);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SelectsFirstMatchInOrderEachTimeASessionIsOpened(bool disableFallback)
     {
         var selected = new InMemoryTargetTransport();
         var host = selected.AddHost(Target);
@@ -47,7 +77,7 @@ public sealed class HostTransportTests
             _ => { calls.Add(1); return null; },
             _ => { calls.Add(2); return selected; },
             _ => throw new InvalidOperationException("Later selectors must not run.")
-        ], new InMemoryTargetTransport());
+        ], disableFallback ? null : UnexpectedTransport());
 
         Assert.Empty(calls);
         await using var first = await transport.OpenSessionAsync(Target);
@@ -65,6 +95,25 @@ public sealed class HostTransportTests
         var transport = new SelectingTargetTransport([
             _ => throw new InvalidOperationException("Selector must not run.")
         ], UnexpectedTransport());
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await transport.OpenSessionAsync(Target, cancellation.Token));
+        Assert.Equal(cancellation.Token, error.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationTakesPrecedenceOverMissingTransport(bool registerSelector)
+    {
+        using var cancellation = new CancellationTokenSource();
+        if (!registerSelector)
+            cancellation.Cancel();
+        var transport = new SelectingTargetTransport(registerSelector ? [_ =>
+        {
+            cancellation.Cancel();
+            return null;
+        }] : [], null);
 
         var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(
             async () => await transport.OpenSessionAsync(Target, cancellation.Token));
@@ -112,23 +161,27 @@ public sealed class HostTransportTests
         Assert.Equal(cancellation.Token, error.CancellationToken);
     }
 
-    [Fact]
-    public async Task SelectorFailureDoesNotTryOtherTransports()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SelectorFailureDoesNotTryOtherTransports(bool disableFallback)
     {
         var failure = new InvalidOperationException("Selector failed.");
         var transport = new SelectingTargetTransport([
             _ => throw failure,
             _ => throw new InvalidOperationException("Later selectors must not run.")
-        ], UnexpectedTransport());
+        ], disableFallback ? null : UnexpectedTransport());
 
         var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await transport.OpenSessionAsync(Target));
         Assert.Same(failure, error);
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ConnectionFailureDoesNotTryOtherTransports(bool synchronous)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ConnectionFailureDoesNotTryOtherTransports(bool synchronous, bool disableFallback)
     {
         var failure = new IOException("Connection failed.");
         var chosen = new DelegateTransport((_, _) => synchronous
@@ -136,7 +189,7 @@ public sealed class HostTransportTests
         var transport = new SelectingTargetTransport([
             _ => chosen,
             _ => throw new InvalidOperationException("Later selectors must not run.")
-        ], UnexpectedTransport());
+        ], disableFallback ? null : UnexpectedTransport());
 
         var error = await Assert.ThrowsAsync<IOException>(async () => await transport.OpenSessionAsync(Target));
         Assert.Same(failure, error);
