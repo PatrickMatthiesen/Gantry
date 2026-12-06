@@ -20,11 +20,12 @@ public static class SystemdTimerExtensions
     /// the managed timer and removes its unit files. It does not stop an already running oneshot service.</param>
     /// <param name="persistent">Whether missed calendar events are caught up on timer activation.</param>
     /// <param name="name">An optional step name prefix.</param>
+    /// <returns>The combined changes when present, or the unit removal/reload result when absent.</returns>
     /// <remarks>Requires systemd and permission to manage system units. The service executes with the
     /// default system service identity. ExecStart and OnCalendar use systemd syntax, including its
     /// expansion rules. They must be supplied by the pipeline author, not untrusted input.
     /// This resource owns the two unit paths under /etc/systemd/system.</remarks>
-    public static void EnsureSystemdTimer(
+    public static ValueRef<ChangeResult> EnsureSystemdTimer(
         this StepBuilder builder, string id, string? execStart = null, string? onCalendar = null,
         LinuxResourceState state = LinuxResourceState.Present, bool persistent = true, string? name = null)
     {
@@ -47,10 +48,7 @@ public static class SystemdTimerExtensions
             ValidateField(onCalendar, nameof(onCalendar));
 
         if (state == LinuxResourceState.Absent)
-        {
-            RemoveTimer(builder, timerName, timerPath, servicePath, prefix);
-            return;
-        }
+            return RemoveTimer(builder, timerName, serviceName, timerPath, servicePath, prefix);
 
         var service = builder.WriteFile(builder.Platform.Linux(servicePath),
             Encoding.UTF8.GetBytes($"[Service]\nType=oneshot\nExecStart={execStart}\n"),
@@ -60,74 +58,176 @@ public static class SystemdTimerExtensions
                 $"Unit={serviceName}\n\n[Install]\nWantedBy=timers.target\n"),
             builder.Platform.Linux(UnitAccess), $"{prefix}: write timer");
 
-        // Reload on file changes, or when the manager still has stale unit data after a failed prior reload.
+        // A cached not-found unit (or a cached vendor fragment) can survive a failed prior reload,
+        // even when the managed files are now correct on disk.
         var reload = builder.Reconcile("systemd-daemon-reload", $"{prefix}: reload units",
-            builder.Platform.Linux(new ShellCommand(
-                $"systemctl show --property=NeedDaemonReload --value -- {Quote(serviceName)} {Quote(timerName)}")),
+            builder.Platform.Linux(new ShellCommand(ManagerProbe(serviceName, timerName))),
             (result, values) =>
             {
-                // A newly written unit may not yet be known to the manager.
                 if (values.Read(service).Changed || values.Read(timer).Changed)
                     return new ReconcilePlan<bool>(true, true);
-                if (result.ExitCode != 0)
-                    throw new InvalidOperationException("Could not read systemd daemon reload status.");
-                var flags = result.StandardOutput.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-                if (flags.Length != 2 || flags.Any(flag => flag is not ("yes" or "no")))
-                    throw new InvalidOperationException("Unexpected systemd daemon reload status.");
-                return new ReconcilePlan<bool>(flags.Contains("yes"), true);
+                var units = ReadManagerStates(result, 2);
+                var changed = units[0].NeedsReload || units[0].FragmentPath != servicePath ||
+                    units[1].NeedsReload || units[1].FragmentPath != timerPath;
+                return new ReconcilePlan<bool>(changed, true);
             }, (_, _) => new ShellCommand("systemctl daemon-reload"), dependencies: [service, timer]);
 
-        builder.ServiceEnsure(builder.Platform.Linux(new SystemdServiceSpec(timerName, Enabled: true)),
+        var activated = builder.ServiceEnsure(builder.Platform.Linux(new SystemdServiceSpec(timerName, Enabled: true)),
             restartOnChange: [service, timer, reload], name: $"{prefix}: enable and start timer");
+        var files = builder.Compute(service, timer, CombineChanges, $"{prefix}: file changes");
+        var manager = builder.Compute(reload, activated, CombineChanges, $"{prefix}: manager changes");
+        return builder.Compute(files, manager, CombineChanges, $"{prefix}: combined changes");
     }
 
-    private static void RemoveTimer(StepBuilder builder, string timerName, string timerPath, string servicePath, string prefix)
+    private static ChangeResult CombineChanges(ChangeResult first, ChangeResult second) =>
+        new(first.Changed || second.Changed) { RebootRequired = first.RebootRequired || second.RebootRequired };
+
+    private static ValueRef<ChangeResult> RemoveTimer(StepBuilder builder, string timerName, string serviceName,
+        string timerPath, string servicePath, string prefix)
     {
-        // Do not stop or disable a same-named vendor timer if the locally managed timer file is absent.
-        var timerFile = builder.ReadExec(builder.Platform.Linux(new ShellCommand(PresenceProbe(timerPath))),
+        // Inspect both paths before any service action, including the associated service file.
+        var files = builder.ReadExec(builder.Platform.Linux(new ShellCommand(PresenceProbe(timerPath, servicePath))),
             $"{prefix}: check timer file");
-        var hasTimer = builder.Compute(timerFile, ReadPresence);
+        var hasTimer = builder.Compute(files, ReadTimerPresence);
         builder.When(hasTimer, scope =>
         {
-            var spec = scope.Platform.Linux(new SystemdServiceSpec(timerName));
-            var current = scope.ReadService(spec, $"{prefix}: read timer state");
-            scope.When(scope.Compute(current, value => value != ServiceState.Missing),
-                loaded => loaded.ServiceEnsure(spec, ServiceState.Stopped, name: $"{prefix}: stop timer"));
+            // A local timer file may exist while the manager still has a cached vendor unit.
+            // Never stop that vendor unit or a timer that the manager has not loaded.
+            var unit = scope.ReadExec(scope.Platform.Linux(new ShellCommand(ManagerProbe(timerName))),
+                $"{prefix}: check loaded timer");
+            var isManaged = scope.Compute(unit, result => ReadManagerStates(result, 1)[0].FragmentPath == timerPath);
+            scope.When(isManaged, managed =>
+            {
+                var spec = managed.Platform.Linux(new SystemdServiceSpec(timerName));
+                var current = managed.ReadService(spec, $"{prefix}: read timer state");
+                managed.When(managed.Compute(current, value => value != ServiceState.Missing),
+                    loaded => loaded.ServiceEnsure(spec, ServiceState.Stopped, name: $"{prefix}: stop timer"));
+            });
 
             scope.Reconcile("systemd-timer-enabled", $"{prefix}: disable timer",
-                scope.Platform.Linux(new ShellCommand($"systemctl is-enabled -- {Quote(timerName)}")),
-                (result, _) => result.StandardOutput.Trim() switch
+                // Read the on-disk enablement state; --root=/ avoids a manager lookup that may report
+                // a missing file as a generic D-Bus error instead of not-found (exit status 4).
+                scope.Platform.Linux(new ShellCommand($"systemctl --root=/ is-enabled -- {Quote(timerName)}")),
+                (result, _) => (result.StandardOutput.Trim(), result.ExitCode) switch
                 {
-                    "enabled" when result.ExitCode == 0 => new ReconcilePlan<bool>(true, false),
-                    "enabled-runtime" when result.ExitCode == 0 => new ReconcilePlan<bool>(true, true),
-                    "disabled" or "static" or "indirect" or "masked" or "masked-runtime" or "not-found" or "linked" or "linked-runtime" =>
-                        new ReconcilePlan<bool>(false, false),
+                    ("enabled", 0) => new ReconcilePlan<bool>(true, false),
+                    ("enabled-runtime", 0) => new ReconcilePlan<bool>(true, true),
+                    ("static" or "indirect", 0) or
+                    ("disabled" or "masked" or "masked-runtime" or "linked" or "linked-runtime", 1) or
+                    ("not-found", 4) => new ReconcilePlan<bool>(false, false),
                     _ => throw new InvalidOperationException("Could not determine the timer enablement state.")
                 },
                 (runtime, _) => new ShellCommand($"systemctl disable {(runtime ? "--runtime " : "")}-- {Quote(timerName)}"));
         }, name: $"{prefix}: deactivate managed timer");
 
-        builder.Reconcile("systemd-timer-files", $"{prefix}: remove units",
-            builder.Platform.Linux(new ShellCommand(PresenceProbe(timerPath, servicePath))),
-            (result, _) => new ReconcilePlan<bool>(ReadPresence(result), true),
-            (_, _) => new ShellCommand(
-                $"rm -f -- {Quote(timerPath)} {Quote(servicePath)} && systemctl daemon-reload"));
+        return builder.Reconcile("systemd-timer-files", $"{prefix}: remove units",
+            builder.Platform.Linux(new ShellCommand(RemovalProbe(timerName, serviceName, timerPath, servicePath))),
+            (result, _) =>
+            {
+                if (result.ExitCode != 0)
+                    throw new IOException("Could not check the managed systemd unit files.");
+                if (result.StandardOutput.Trim() == "present")
+                    return new ReconcilePlan<bool>(true, true);
+                // Once both files are gone, only a cached local fragment can require a reload.
+                // Do not restart, stop or disable the same-named vendor unit on retry.
+                var units = ReadManagerStates(result, 2);
+                return new ReconcilePlan<bool>(units[0].FragmentPath == timerPath ||
+                    units[1].FragmentPath == servicePath, true);
+            },
+            (_, _) => new ShellCommand($$"""
+                (
+                {{CheckPaths(timerPath, servicePath)}}
+                if [ "$timer_status" = 0 ] || [ "$service_status" = 0 ]; then
+                    rm -f -- {{Quote(timerPath)}} {{Quote(servicePath)}} || exit $?
+                fi
+                systemctl daemon-reload
+                )
+                """));
     }
 
-    private static string PresenceProbe(params string[] paths) =>
-        $"if {string.Join(" || ", paths.Select(path => $"[ -e {Quote(path)} ] || [ -L {Quote(path)} ]"))}; " +
-        "then printf 'present\\n'; else printf 'absent\\n'; fi";
+    private static string CheckPaths(string timerPath, string servicePath) => $$"""
+        {{LinuxManagedFileChecks.CheckFunction}}
+        timer_status=0
+        check_file {{Quote(timerPath)}} || timer_status=$?
+        case "$timer_status" in 0|44) ;; *) exit "$timer_status" ;; esac
+        service_status=0
+        check_file {{Quote(servicePath)}} || service_status=$?
+        case "$service_status" in 0|44) ;; *) exit "$service_status" ;; esac
+        """;
 
-    private static bool ReadPresence(CommandResult result)
+    private static string PresenceProbe(string timerPath, string servicePath) => $$"""
+        (
+        {{CheckPaths(timerPath, servicePath)}}
+        printf '%s %s\n' "$timer_status" "$service_status"
+        )
+        """;
+
+    private static bool ReadTimerPresence(CommandResult result)
     {
         if (result.ExitCode != 0)
-            throw new InvalidOperationException("Could not check systemd unit files.");
+            throw new IOException("Could not check the managed systemd unit files.");
         return result.StandardOutput.Trim() switch
         {
-            "present" => true,
-            "absent" => false,
-            _ => throw new InvalidOperationException("Unexpected systemd unit file status.")
+            "0 0" or "0 44" => true,
+            "44 0" or "44 44" => false,
+            _ => throw new IOException("Unexpected systemd unit file status.")
         };
+    }
+
+    private static string RemovalProbe(string timerName, string serviceName, string timerPath, string servicePath) => $$"""
+        (
+        {{CheckPaths(timerPath, servicePath)}}
+        if [ "$timer_status" = 0 ] || [ "$service_status" = 0 ]; then
+            printf 'present\n'
+        else
+            {{ManagerProbe(timerName, serviceName)}}
+        fi
+        )
+        """;
+
+    // Query units individually so a not-found unit cannot obscure the other unit's status.
+    // Preserve the exit code along with machine-readable properties; do not treat arbitrary errors as missing.
+    private static string ManagerProbe(params string[] names) => $$"""
+        (
+        for unit in {{string.Join(" ", names.Select(Quote))}}; do
+            status=0
+            state=$(systemctl show --all --property=LoadState --property=NeedDaemonReload --property=FragmentPath -- "$unit") || status=$?
+            printf '%s\n%s\n' "$status" "$state"
+        done
+        )
+        """;
+
+    private sealed record ManagerState(bool NeedsReload, string FragmentPath);
+
+    private static ManagerState[] ReadManagerStates(CommandResult result, int count)
+    {
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Could not read systemd unit manager state.");
+        var lines = result.StandardOutput.TrimEnd('\r', '\n').Split('\n', StringSplitOptions.TrimEntries);
+        if (lines.Length != count * 4)
+            throw new InvalidOperationException("Unexpected systemd unit manager state.");
+        var units = new ManagerState[count];
+        for (var index = 0; index < count; index++)
+        {
+            var status = lines[index * 4];
+            var properties = lines.Skip(index * 4 + 1).Take(3).ToArray();
+            var loadState = ReadProperty(properties, "LoadState");
+            var reload = ReadProperty(properties, "NeedDaemonReload");
+            var fragment = ReadProperty(properties, "FragmentPath");
+            if ((status != "0" && !(status == "4" && loadState == "not-found" && fragment == "")) ||
+                loadState.Length == 0 || reload is not ("yes" or "no"))
+                throw new InvalidOperationException("Could not determine systemd unit manager state.");
+            units[index] = new ManagerState(reload == "yes" || loadState == "not-found", fragment);
+        }
+        return units;
+    }
+
+    private static string ReadProperty(string[] properties, string name)
+    {
+        var prefix = name + "=";
+        var matches = properties.Where(property => property.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+        return matches.Length == 1 ? matches[0][prefix.Length..] :
+            throw new InvalidOperationException("Unexpected systemd unit manager properties.");
     }
 
     private static void ValidateId(string id)

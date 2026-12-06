@@ -140,6 +140,62 @@ public sealed class LinuxAccountTests
         Assert.Equal(changed ? 3 : 2, fixture.Target("node").Commands.Count);
     }
 
+    [Theory]
+    [InlineData("domain.app")]
+    [InlineData("long_existing_primary_group_name_123456789")]
+    public async Task ObservedPrimaryGroupCanDifferFromDeclaredNameConvention(string current)
+    {
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", primaryGroup: "app", name: Name));
+        var before = Row($"app:x:2300:1200::/srv/app:/bin/sh\n{current}");
+        var after = Row("app:x:2300:1201::/srv/app:/bin/sh\napp");
+        var fixture = Fixture(pipeline, before, before, before);
+        var apply = Apply(pipeline, before);
+        Assert.Contains("usermod -g 'app' -- 'app'", apply);
+        fixture.Target("node").WithCommandResponse(apply, after);
+
+        var plan = await fixture.PlanAsync(pipeline);
+        plan.AssertSucceeded().AssertReconcile("node", Name, "linux-user", true);
+        Assert.Equal("Update user app: primary group.", Assert.Single(plan.Steps).Summary);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "linux-user", true);
+        fixture.Target("node").AssertCommandInvoked(apply, 1);
+    }
+
+    [Fact]
+    public async Task ObservedGroupNamesOutsideDeclaredConventionCanBeCleared()
+    {
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", groups: [], name: Name));
+        var before = Row("app:x:2300:1200::/srv/app:/bin/sh\ndomain.app\ndomain.app extra.group long_existing_supplementary_group_name_123456789");
+        var after = Row("app:x:2300:1200::/srv/app:/bin/sh\ndomain.app\ndomain.app");
+        var fixture = Fixture(pipeline, before, before, before, after, after);
+        var apply = Apply(pipeline, before);
+        Assert.Contains("usermod -G '' -- 'app'", apply);
+        fixture.Target("node").WithCommandResponse(apply, after);
+
+        var plan = await fixture.PlanAsync(pipeline);
+        plan.AssertSucceeded().AssertReconcile("node", Name, "linux-user", true);
+        Assert.Equal("Update user app: supplementary groups.", Assert.Single(plan.Steps).Summary);
+        (await fixture.AssertIdempotentAsync(pipeline)).AssertReconcile("node", Name, "linux-user", false);
+        fixture.Target("node").AssertCommandInvoked(apply, 1);
+    }
+
+    [Fact]
+    public async Task RemainingObservedGroupDriftFailsApplyVerification()
+    {
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", groups: [], name: Name));
+        var before = Row("app:x:2300:1200::/srv/app:/bin/sh\napp\napp extra.group");
+        var fixture = Fixture(pipeline, before);
+        var apply = Apply(pipeline, before);
+        fixture.Target("node").WithCommandResponse(apply, before);
+
+        var result = await fixture.ApplyAsync(pipeline);
+        Assert.False(result.Succeeded);
+        Assert.Equal(StepOutcome.Failed, Assert.Single(result.Steps).Outcome);
+        fixture.Target("node").AssertCommandInvoked(apply, 1);
+    }
+
     [Fact]
     public async Task RequestedGroupListIgnoresPrimaryAndOrdering()
     {
@@ -195,6 +251,9 @@ public sealed class LinuxAccountTests
     [InlineData(1, "present\napp:x:2300:1200::/srv/app:/bin/sh\napp", "id failed")]
     [InlineData(0, "present\napp:x:2300:1200::/srv/app:/bin/sh\napp", "")]
     [InlineData(0, "present\napp:x:2300:1200::/srv/app:/bin/sh\napp\nlogs", "")]
+    [InlineData(0, "present\napp:x:2300:1200::/srv/app:/bin/sh\nbad group\nbad group logs", "")]
+    [InlineData(0, "present\napp:x:2300:1200::/srv/app:/bin/sh\napp\napp bad\tgroup", "")]
+    [InlineData(0, "present\napp:x:2300:1200::/srv/app:/bin/sh\napp\napp bad:group", "")]
     [InlineData(0, "present\napp:x:not-a-uid:1200::/srv/app:/bin/sh\napp\napp", "")]
     public async Task UserProbeFailureIsNotAbsence(int exitCode, string output, string error)
     {
@@ -234,6 +293,7 @@ public sealed class LinuxAccountTests
     [InlineData("bad,name")]
     [InlineData("bad:name")]
     [InlineData("bad group")]
+    [InlineData("domain.app")]
     [InlineData("app\n")]
     [InlineData("app;id")]
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
@@ -243,7 +303,32 @@ public sealed class LinuxAccountTests
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxGroup(account!));
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser(account!));
         Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", groups: [account!]));
+        if (account is not null)
+            Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", primaryGroup: account));
         Assert.Empty(builder.Build().Body);
+    }
+
+    [Theory]
+    [InlineData("//srv/app")]
+    [InlineData("/srv//app")]
+    [InlineData("/srv/app/")]
+    [InlineData("//")]
+    public void RejectsNoncanonicalAbsolutePaths(string path)
+    {
+        var builder = new PipelineBuilder("Invalid");
+        Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", home: path));
+        Assert.Throws<ArgumentException>(() => builder.EnsureLinuxUser("app", shell: path));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Fact]
+    public async Task RootPathsAreAcceptedWithoutNormalization()
+    {
+        var pipeline = PipelineBuilder.Build("User", graph =>
+            graph.EnsureLinuxUser("app", home: "/", shell: "/", name: Name));
+        var fixture = Fixture(pipeline, Row("app:x:2300:1200::/:/"));
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "linux-user", false);
     }
 
     [Fact]

@@ -233,9 +233,11 @@ scope.EnsureCronJob("old_report_check", state: LinuxResourceState.Absent);
 
 Unspecified account attributes are left unmanaged on existing accounts. A supplied supplementary group list replaces the existing supplementary groups. `system: true` applies on creation only. User removal preserves the home directory, and setting a different home path does not move files. Account ID changes do not migrate arbitrary file ownership.
 
-The SSH key helper manages the complete `authorized_keys` file. Run it through a target session that trusts the entire destination path, typically a session authenticated as the home directory owner. Gantry rejects unsafe staging paths in another account's home directory. Do not bypass this check by changing permissions on the home directory. Use an independent authorized session for system-wide administration.
+`EnsureAuthorizedKeys(user, group, homePath, keys)` manages the complete `authorized_keys` file. Supply an explicit list of bare public keys. An empty list intentionally removes all entries. Key validation checks the encoded public key structure but cannot confirm that a corresponding private key exists. Run it through a target session that trusts the entire destination path, typically a session authenticated as the home directory owner. Gantry rejects unsafe staging paths in another account's home directory. Do not bypass this check by changing permissions on the home directory. Use an independent authorized session for system-wide administration.
 
-Sudoers rules are validated by `visudo` before publication. Validation checks syntax, not whether the rule grants the intended permissions. Keep a separate administrative login available while changing sudoers or SSH access. Use only the access required by the managed account.
+`EnsureSudoersRule(id, rule)` manages a dedicated drop-in with one explicit user or group rule. Sudoers rules are validated by `visudo` before publication. Validation checks syntax, not whether the rule grants the intended permissions. Keep a separate administrative login available while changing sudoers or SSH access. Use only the access required by the managed account.
+
+The systemd timer owns both unit files with the specified ID. Supply a systemd `ExecStart` expression and calendar expression. The oneshot service uses the system manager's default execution identity. Removing the timer stops and disables it, but does not stop a oneshot service that is already running. A cron command uses normal cron syntax, including `%` handling.
 
 ### CyberArk Central Credential Provider (CCP)
 

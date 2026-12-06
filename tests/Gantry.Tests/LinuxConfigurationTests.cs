@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Text;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -204,6 +206,57 @@ public sealed class LinuxConfigurationTests
     }
 
     [Theory]
+    [InlineData("regular file", "0 755", "directory", 0)]
+    [InlineData("regular empty file", "1000 700", "directory", 0)]
+    [InlineData("missing", "0 755", "directory", 44)]
+    [InlineData("error", "0 755", "directory", 45)]
+    [InlineData("symbolic link", "0 755", "directory", 45)]
+    [InlineData("directory", "0 755", "directory", 45)]
+    [InlineData("regular file", "1001 755", "directory", 45)]
+    [InlineData("regular file", "0 775", "directory", 45)]
+    [InlineData("regular file", "0 1777", "directory", 45)]
+    [InlineData("regular file", "0 755", "symbolic link", 45)]
+    [InlineData("regular file", "0 755", "regular file", 45)]
+    [InlineData("regular file", "0 755", "error", 45)]
+    [InlineData("regular file", "0 755", "missing", 44)]
+    public async Task ManagedFileProbeWalksTrustedAncestors(string leaf, string metadata, string ancestor, int expected)
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        var pipeline = PipelineBuilder.Build("Home", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", "/home/alice's home", state: LinuxResourceState.Absent));
+        var probe = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body)).Probe.Linux.Script;
+
+        // Run the generated script in a POSIX shell against deterministic stat/id stubs.
+        // The stubs recognize exact arguments and do not touch the host filesystem.
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Sh);
+        var command = new ShellCommand($$"""
+            id() { printf '1000\n'; }
+            stat() {
+                [ "$#" = 4 ] && [ "$1" = -c ] && [ "$3" = -- ] || return 1
+                case "$4" in
+                    /|/home) kind=directory; metadata='0 755' ;;
+                    "/home/alice's home") kind='{{ancestor}}'; metadata='{{metadata}}' ;;
+                    "/home/alice's home/.ssh") kind=directory; metadata='1000 700' ;;
+                    "/home/alice's home/.ssh/authorized_keys") kind='{{leaf}}' ;;
+                    *) return 1 ;;
+                esac
+                case "$kind" in
+                    missing) printf 'stat: No such file or directory\n' >&2; return 1 ;;
+                    error) printf 'stat: Permission denied\n' >&2; return 1 ;;
+                esac
+                case "$2" in
+                    %F) printf '%s\n' "$kind" ;;
+                    '%u %a') printf '%s\n' "$metadata" ;;
+                    *) return 1 ;;
+                esac
+            }
+            {{probe}}
+            """);
+        Assert.Equal(expected, (await shell.ExecuteAsync(command)).ExitCode);
+    }
+
+    [Theory]
     [InlineData("../test")]
     [InlineData("/test")]
     [InlineData(".hidden")]
@@ -243,6 +296,9 @@ public sealed class LinuxConfigurationTests
     [InlineData("alice\nroot")]
     [InlineData("alice:root")]
     [InlineData("123")]
+    [InlineData("alice.root")]
+    [InlineData("alice$")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     public void RejectsInvalidAccounts(string account)
     {
         var builder = new PipelineBuilder("Invalid");
@@ -258,6 +314,10 @@ public sealed class LinuxConfigurationTests
     [InlineData("ssh-ed25519 AAAA\nssh-ed25519 BBBB")]
     [InlineData("ssh-ed25519 AAAA\0")]
     [InlineData("ssh-ed25519")]
+    [InlineData("ssh-ed25519 A")]
+    [InlineData("ssh-ed25519 AAAA")]
+    [InlineData("ssh-rsa AAAA")]
+    [InlineData("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")]
     public void RejectsInvalidKeys(string key)
     {
         var builder = new PipelineBuilder("Invalid");
@@ -265,9 +325,113 @@ public sealed class LinuxConfigurationTests
         Assert.Empty(builder.Build().Body);
     }
 
+    [Fact]
+    public void SupportsSshPublicKeyWireFormats()
+    {
+        var keys = new[]
+        {
+            Key,
+            WireKey("ssh-rsa", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 }),
+            WireKey("ssh-dss", "ssh-dss", new byte[] { 1 }, new byte[] { 2 }, new byte[] { 3 }, new byte[] { 4 }),
+            WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp256"u8.ToArray(), EcPoint(65)),
+            WireKey("ecdsa-sha2-nistp384", "ecdsa-sha2-nistp384", "nistp384"u8.ToArray(), EcPoint(97)),
+            WireKey("ecdsa-sha2-nistp521", "ecdsa-sha2-nistp521", "nistp521"u8.ToArray(), EcPoint(133)),
+            WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32], "ssh:"u8.ToArray()),
+            WireKey("sk-ecdsa-sha2-nistp256@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+                "nistp256"u8.ToArray(), EcPoint(65), "ssh:"u8.ToArray())
+        };
+        var pipeline = PipelineBuilder.Build("Keys", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, keys));
+        Assert.Equal(3, pipeline.Body.Length);
+    }
+
+    [Fact]
+    public void RejectsMalformedSshWireFormatsBeforeAddingNodes()
+    {
+        var keys = new[]
+        {
+            WireKey("ssh-ed25519", "ssh-rsa", new byte[32]),
+            WireKey("ssh-ed25519", "ssh-ed25519", new byte[31]),
+            WireKey("ssh-ed25519", "ssh-ed25519", new byte[32], []),
+            WireKey("ssh-rsa", "ssh-rsa", new byte[] { 128 }, new byte[] { 1 }),
+            WireKey("ssh-rsa", "ssh-rsa", new byte[] { 0, 1 }, new byte[] { 1 }),
+            WireKey("ssh-rsa", "ssh-rsa", new byte[] { 1 }),
+            WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp384"u8.ToArray(), EcPoint(65)),
+            WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp256"u8.ToArray(), EcPoint(64)),
+            WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32]),
+            WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32], [0]),
+            WireKey("ssh-unknown", "ssh-unknown", new byte[32]),
+            "ssh-ed25519 " + Convert.ToBase64String([255, 255, 255, 255])
+        };
+        foreach (var key in keys)
+        {
+            var builder = new PipelineBuilder("Invalid key");
+            Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, key]));
+            Assert.Empty(builder.Build().Body);
+        }
+    }
+
+    private static string WireKey(string type, string wireType, params byte[][] fields)
+    {
+        using var blob = new MemoryStream();
+        Span<byte> length = stackalloc byte[4];
+        foreach (var field in fields.Prepend(Encoding.ASCII.GetBytes(wireType)))
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(length, (uint)field.Length);
+            blob.Write(length);
+            blob.Write(field);
+        }
+        return type + " " + Convert.ToBase64String(blob.ToArray());
+    }
+
+    private static byte[] EcPoint(int length)
+    {
+        var point = new byte[length];
+        point[0] = 4;
+        return point;
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void RejectsInvalidStepNameBeforeAddingNodes(string name)
+    {
+        var builder = new PipelineBuilder("Invalid name");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], name: name));
+        Assert.Throws<ArgumentException>(() => builder.EnsureSudoersRule("maintenance", Rule, name: name));
+        Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", Schedule, "alice", Command, name: name));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Fact]
+    public void RejectsPresentOnlyArgumentsWhenAbsent()
+    {
+        var builder = new PipelineBuilder("Invalid absent declaration");
+        const LinuxResourceState absent = LinuxResourceState.Absent;
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [], absent));
+        Assert.Throws<ArgumentException>(() => builder.EnsureSudoersRule("maintenance", Rule, absent));
+        Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", schedule: Schedule, state: absent));
+        Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", user: "alice", state: absent));
+        Assert.Throws<ArgumentException>(() => builder.EnsureCronJob("maintenance", command: Command, state: absent));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Fact]
+    public async Task CronPreservesPercentSyntaxVerbatim()
+    {
+        var fixture = Fixture();
+        const string command = @"printf '\%s' hello%input";
+        var pipeline = PipelineBuilder.Build("Cron", builder =>
+            builder.EnsureCronJob("maintenance", Schedule, "alice", command));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        fixture.Target("linux").AssertFile(CronPath, $"{Schedule} alice {command}\n");
+    }
+
     [Theory]
     [InlineData("Defaults env_reset")]
     [InlineData("User_Alias ADMINS = alice")]
+    [InlineData("alice.root ALL=(root) /usr/bin/id")]
+    [InlineData("%alice$ ALL=(root) /usr/bin/id")]
     [InlineData("@include /etc/other")]
     [InlineData("#include /etc/other")]
     [InlineData("alice ALL=(root) /usr/bin/id\n# another rule")]

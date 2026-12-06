@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -16,7 +17,12 @@ public static class LinuxConfigurationExtensions
 
     /// <summary>Manages the entire authorized_keys file in the explicit home directory, not individual keys.</summary>
     /// <remarks>Present ensures the .ssh directory and file and returns their combined change result. Absent removes only
-    /// authorized_keys and leaves the directory and other files intact.</remarks>
+    /// authorized_keys and leaves the directory and other files intact. Present accepts bare RSA, DSA,
+    /// Ed25519, ECDSA NIST curve and OpenSSH security-key public keys, with optional comments. Key
+    /// validation checks wire format, not cryptographic strength, mathematical validity or sshd policy.
+    /// ECDSA points must use uncompressed encoding. Certificates and per-key options are not supported.
+    /// An explicit empty list writes an empty file. Removal refuses symlinks and requires every ancestor
+    /// to be owned by root or the effective user without group or other write permissions.</remarks>
     public static ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder,
         string user, string group, string homePath, IEnumerable<string>? keys = null,
         LinuxResourceState state = LinuxResourceState.Present, string? name = null)
@@ -26,12 +32,17 @@ public static class LinuxConfigurationExtensions
         ValidateAccount(user, nameof(user));
         ValidateAccount(group, nameof(group));
         ValidateHomePath(homePath);
+        ValidateStepName(name);
 
         var directory = homePath + "/.ssh";
         var path = directory + "/authorized_keys";
         var stepName = name ?? $"Ensure authorized keys for {user}";
         if (state == LinuxResourceState.Absent)
+        {
+            if (keys is not null)
+                throw new ArgumentException("Keys must be omitted when absent.", nameof(keys));
             return RemoveFile(builder, path, stepName);
+        }
 
         ArgumentNullException.ThrowIfNull(keys);
         var lines = keys.ToArray();
@@ -55,15 +66,20 @@ public static class LinuxConfigurationExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ValidateState(state);
         ValidateId(id);
+        ValidateStepName(name);
         var path = $"/etc/sudoers.d/{id}";
         var stepName = name ?? $"Ensure sudoers rule {id}";
         if (state == LinuxResourceState.Absent)
+        {
+            if (rule is not null)
+                throw new ArgumentException("Rule must be omitted when absent.", nameof(rule));
             return RemoveFile(builder, path, stepName);
+        }
 
         ValidateLine(rule, nameof(rule));
         // Disallow directives, aliases, comments and continuation lines. visudo checks the
         // remaining sudoers grammar, including the command list.
-        if (!Regex.IsMatch(rule!, @"\A%?[A-Za-z_][A-Za-z0-9_.-]* +[^=]+=") ||
+        if (!Regex.IsMatch(rule!, @"\A%?[A-Za-z_][A-Za-z0-9_-]{0,31} +[^=]+=") ||
             Regex.IsMatch(rule!, @"\A(?:Defaults|User_Alias|Runas_Alias|Host_Alias|Cmnd_Alias)\b") ||
             rule!.EndsWith('\\'))
             throw new ArgumentException("Use a single explicit sudoers user specification.", nameof(rule));
@@ -73,6 +89,9 @@ public static class LinuxConfigurationExtensions
     }
 
     /// <summary>Manages a single system crontab entry in a dedicated /etc/cron.d file.</summary>
+    /// <remarks>Cron treats unescaped percent signs in the command as separators between the command
+    /// and its standard input, even within shell quotes. Supply a backslash before a literal percent
+    /// sign. The command is written verbatim.</remarks>
     public static ValueRef<ChangeResult> EnsureCronJob(this StepBuilder builder,
         string id, string? schedule = null, string? user = null, string? command = null,
         LinuxResourceState state = LinuxResourceState.Present, string? name = null)
@@ -80,15 +99,23 @@ public static class LinuxConfigurationExtensions
         ArgumentNullException.ThrowIfNull(builder);
         ValidateState(state);
         ValidateId(id);
+        ValidateStepName(name);
         var path = $"/etc/cron.d/{id}";
         var stepName = name ?? $"Ensure cron job {id}";
         if (state == LinuxResourceState.Absent)
+        {
+            if (schedule is not null)
+                throw new ArgumentException("Schedule must be omitted when absent.", nameof(schedule));
+            if (user is not null)
+                throw new ArgumentException("User must be omitted when absent.", nameof(user));
+            if (command is not null)
+                throw new ArgumentException("Command must be omitted when absent.", nameof(command));
             return RemoveFile(builder, path, stepName);
+        }
 
         ValidateSchedule(schedule);
         ValidateAccount(user, nameof(user));
         ValidateLine(command, nameof(command));
-        // cron treats % as a command/input separator even inside shell quotes.
         if (command!.EndsWith('\\'))
             throw new ArgumentException("The command cannot end with a continuation character.", nameof(command));
         return WriteConfiguration(builder, path, $"{schedule} {user} {command}\n", "root", "root", CronMode, stepName);
@@ -101,39 +128,13 @@ public static class LinuxConfigurationExtensions
 
     private static ValueRef<ChangeResult> RemoveFile(StepBuilder builder, string path, string name)
     {
-        // GNU stat does not follow symlinks by default. Check each ancestor and distinguish
-        // missing components from permission errors, non-directory paths and other failures.
-        // A fresh check during apply also avoids removing a symlink or directory.
-        var parts = path[1..].Split('/');
-        var ancestors = Enumerable.Range(1, parts.Length - 1)
-            .Select(count => Quote("/" + string.Join('/', parts.Take(count))));
-        var check = $$"""
-            check_file() {
-                uid=$(id -u) || return 45
-                for parent in {{string.Join(' ', ancestors)}}; do
-                    if kind=$(LC_ALL=C stat -c '%F' -- "$parent" 2>&1); then
-                        [ "$kind" = directory ] || return 45
-                        metadata=$(stat -c '%u %a' -- "$parent") || return 45
-                        owner=${metadata% *}
-                        mode=${metadata#* }
-                        { [ "$owner" = 0 ] || [ "$owner" = "$uid" ]; } || return 45
-                        [ "$((0$mode & 022))" -eq 0 ] || return 45
-                    else
-                        case "$kind" in *': No such file or directory') return 44 ;; *) return 45 ;; esac
-                    fi
-                done
-                if kind=$(LC_ALL=C stat -c '%F' -- {{Quote(path)}} 2>&1); then
-                    case "$kind" in 'regular file'|'regular empty file') return 0 ;; *) return 45 ;; esac
-                else
-                    case "$kind" in *': No such file or directory') return 44 ;; *) return 45 ;; esac
-                fi
-            }
-            """;
-        var probe = new ShellCommand($"(\n{check}\ncheck_file\n)");
+        // The apply command checks the path again before removing the file.
+        var check = LinuxManagedFileChecks.CheckFunction;
+        var probe = new ShellCommand($"(\n{check}\ncheck_file {Quote(path)}\n)");
         var apply = new ShellCommand($$"""
             (
                 {{check}}
-                if check_file; then
+                if check_file {{Quote(path)}}; then
                     rm -- {{Quote(path)}} || exit $?
                     printf '%s\n' removed
                 else
@@ -167,6 +168,12 @@ public static class LinuxConfigurationExtensions
             throw new ArgumentOutOfRangeException(nameof(state));
     }
 
+    private static void ValidateStepName(string? name)
+    {
+        if (name is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+    }
+
     private static void ValidateId(string id)
     {
         if (id is null || id.Length > 255 || !Regex.IsMatch(id, @"\A[A-Za-z0-9][A-Za-z0-9_-]*\z"))
@@ -175,8 +182,8 @@ public static class LinuxConfigurationExtensions
 
     private static void ValidateAccount(string? account, string parameter)
     {
-        if (account is null || !Regex.IsMatch(account, @"\A[A-Za-z_][A-Za-z0-9_.-]*\$?\z"))
-            throw new ArgumentException("Use an explicit Linux account or group name.", parameter);
+        if (account is null || !Regex.IsMatch(account, @"\A[A-Za-z_][A-Za-z0-9_-]{0,31}\z"))
+            throw new ArgumentException("Use a Linux account name of 1 to 32 ASCII letters, digits, underscores or hyphens, starting with a letter or underscore.", parameter);
     }
 
     private static void ValidateHomePath(string path)
@@ -197,9 +204,69 @@ public static class LinuxConfigurationExtensions
     {
         ValidateLine(key, "keys");
         // Accept bare public keys and optional comments. Do not accept per-key options.
-        if (!Regex.IsMatch(key, @"\A(?:ssh-[A-Za-z0-9@._+-]+|ecdsa-[A-Za-z0-9@._+-]+|sk-[A-Za-z0-9@._+-]+) +[A-Za-z0-9+/]+={0,2}(?: +.+)?\z"))
-            throw new ArgumentException("Use a bare SSH public key with an optional comment.", "keys");
+        var match = Regex.Match(key, @"\A(?<type>[A-Za-z0-9@._+-]+) +(?<blob>[A-Za-z0-9+/]+={0,2})(?: +.+)?\z");
+        if (match.Success)
+        {
+            var type = match.Groups["type"].Value;
+            var blob = match.Groups["blob"].Value;
+            var bytes = new byte[blob.Length];
+            if (Convert.TryFromBase64String(blob, bytes, out var written) &&
+                Convert.ToBase64String(bytes, 0, written) == blob &&
+                ValidKeyBlob(type, bytes.AsSpan(0, written)))
+                return;
+        }
+        throw new ArgumentException("Use a supported bare SSH public key with a valid key blob and optional comment.", "keys");
     }
+
+    private static bool ValidKeyBlob(string type, ReadOnlySpan<byte> blob)
+    {
+        if (!ReadString(ref blob, out var wireType) || !wireType.SequenceEqual(Encoding.ASCII.GetBytes(type)))
+            return false;
+
+        var valid = type switch
+        {
+            "ssh-rsa" => ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob),
+            "ssh-dss" => ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob) &&
+                ReadPositiveMpint(ref blob) && ReadPositiveMpint(ref blob),
+            "ssh-ed25519" or "sk-ssh-ed25519@openssh.com" =>
+                ReadString(ref blob, out var key) && key.Length == 32,
+            "ecdsa-sha2-nistp256" or "sk-ecdsa-sha2-nistp256@openssh.com" =>
+                ReadEcPoint(ref blob, "nistp256"u8, 65),
+            "ecdsa-sha2-nistp384" => ReadEcPoint(ref blob, "nistp384"u8, 97),
+            "ecdsa-sha2-nistp521" => ReadEcPoint(ref blob, "nistp521"u8, 133),
+            _ => false
+        };
+        if (valid && type.StartsWith("sk-", StringComparison.Ordinal))
+            valid = ReadString(ref blob, out var application) && !application.IsEmpty &&
+                !application.Contains((byte)0);
+        return valid && blob.IsEmpty;
+    }
+
+    // SSH wire strings use an unsigned, big-endian 32-bit length followed by the bytes.
+    private static bool ReadString(ref ReadOnlySpan<byte> blob, out ReadOnlySpan<byte> value)
+    {
+        value = default;
+        if (blob.Length < sizeof(uint))
+            return false;
+        var length = BinaryPrimitives.ReadUInt32BigEndian(blob);
+        blob = blob[sizeof(uint)..];
+        if (length > blob.Length)
+            return false;
+        value = blob[..(int)length];
+        blob = blob[(int)length..];
+        return true;
+    }
+
+    private static bool ReadPositiveMpint(ref ReadOnlySpan<byte> blob) =>
+        ReadString(ref blob, out var value) && !value.IsEmpty &&
+        (value[0] & 0x80) == 0 &&
+        (value[0] != 0 || (value.Length > 1 && (value[1] & 0x80) != 0));
+
+    // OpenSSH emits an uncompressed SEC1 point. Check the curve identifier and
+    // encoded length, but leave point-on-curve checks to SSH implementations.
+    private static bool ReadEcPoint(ref ReadOnlySpan<byte> blob, ReadOnlySpan<byte> curve, int length) =>
+        ReadString(ref blob, out var wireCurve) && wireCurve.SequenceEqual(curve) &&
+        ReadString(ref blob, out var point) && point.Length == length && point[0] == 4;
 
     private static void ValidateSchedule(string? schedule)
     {

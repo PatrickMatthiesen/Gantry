@@ -156,14 +156,14 @@ public static class LinuxAccountExtensions
         if (expectedRows > 2)
         {
             var actualPrimary = rows[2];
-            if (!IsAccountName(actualPrimary))
+            if (!IsObservedGroupName(actualPrimary))
                 throw InvalidSnapshot();
             if (request.PrimaryGroup is not null && request.PrimaryGroup != actualPrimary)
                 Update("primary group", Option("-g", request.PrimaryGroup));
             if (request.Groups is not null)
             {
                 var actualGroups = rows[3].Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (!actualGroups.All(IsAccountName) || !actualGroups.Contains(actualPrimary, StringComparer.Ordinal))
+                if (!actualGroups.All(IsObservedGroupName) || !actualGroups.Contains(actualPrimary, StringComparer.Ordinal))
                     throw InvalidSnapshot();
                 var desiredPrimary = request.PrimaryGroup ?? actualPrimary;
                 var desiredGroups = request.Groups.Where(group => group != desiredPrimary).ToArray();
@@ -227,6 +227,10 @@ public static class LinuxAccountExtensions
 
     private static bool IsAccountName(string name) => Regex.IsMatch(name, @"\A[a-zA-Z_][a-zA-Z0-9_-]{0,31}\z");
 
+    // Observed NSS names need not follow the convention for declared names.
+    private static bool IsObservedGroupName(string name) =>
+        name.Length > 0 && !name.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == ':');
+
     private static void ValidateName(string name, string parameter)
     {
         if (name is null || !IsAccountName(name))
@@ -248,8 +252,9 @@ public static class LinuxAccountExtensions
     private static void ValidatePath(string? path, string parameter)
     {
         ValidateField(path, parameter);
-        if (path is not null && (!path.StartsWith('/') || path.Split('/').Any(part => part is "." or "..")))
-            throw new ArgumentException("Use an absolute Linux path without traversal components.", parameter);
+        if (path is not null && (!path.StartsWith('/') || path.Contains("//", StringComparison.Ordinal) ||
+            (path.Length > 1 && path.EndsWith('/')) || path.Split('/').Any(part => part is "." or "..")))
+            throw new ArgumentException("Use an absolute Linux path without duplicate separators, a trailing slash (except root), or traversal components.", parameter);
     }
 
     private static void ValidateField(string? value, string parameter)
