@@ -107,7 +107,11 @@ internal sealed partial class WinRmTargetSession : ITargetSession
         try
         {
             ThrowIfDisposed();
-            if (_children.TryGetValue(name, out var previous) && !Volatile.Read(ref previous._disposed))
+            // A child publishes disposal only after its channel cleanup completes.
+            // Prune without acquiring child locks or changing the active child set.
+            foreach (var entry in _children.Where(entry => Volatile.Read(ref entry.Value._disposed)).ToArray())
+                _children.Remove(entry.Key);
+            if (_children.ContainsKey(name))
                 throw new InvalidOperationException("A child WinRM session with that name is already open.");
 
             var child = new WinRmTargetSession(Target, _uri, _createClient, _reopen, isChild: true);
@@ -147,8 +151,8 @@ internal sealed partial class WinRmTargetSession : ITargetSession
         {
             if (_disposed)
                 return;
-            _disposed = true;
-            await CloseChannelsAsync().ConfigureAwait(false);
+            try { await CloseChannelsAsync().ConfigureAwait(false); }
+            finally { Volatile.Write(ref _disposed, true); }
         }
         finally { _lifetime.Release(); }
     }
@@ -307,7 +311,9 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             ArgumentNullException.ThrowIfNull(command);
             ObjectDisposedException.ThrowIf(IsClosed, this);
             var nonce = Guid.NewGuid().ToString("N");
-            var script = ShellProtocol.Build(ShellKind.Pwsh, command, null, nonce, input.HasValue).ReplaceLineEndings("\r\n");
+            // The framed expression has exactly one terminating LF. Unicode line
+            // separators within its quoted values are content, not input terminators.
+            var script = ShellProtocol.Build(ShellKind.Pwsh, command, null, nonce, input.HasValue)[..^1] + "\r\n";
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(command.Timeout ?? TimeSpan.FromMinutes(5));
             var token = timeout.Token;

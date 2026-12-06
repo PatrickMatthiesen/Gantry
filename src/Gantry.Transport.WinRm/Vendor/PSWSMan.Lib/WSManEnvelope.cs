@@ -116,6 +116,15 @@ internal static class WSManEnvelope
         => OptionalElement(parent, name)
             ?? throw new WSManProtocolException("Missing required WSMan element.");
 
+    internal static XElement RequireAcknowledgement(XElement body, XName name)
+    {
+        XElement response = RequireElement(body, name);
+        if (body.Elements().Count() != 1 || response.Attributes().Any(a => !a.IsNamespaceDeclaration))
+            throw new WSManProtocolException("Invalid WinRS acknowledgement body.");
+        RequireContainer(response);
+        return response;
+    }
+
     internal static string Scalar(XElement element)
     {
         if (element.HasElements || string.IsNullOrWhiteSpace(element.Value))

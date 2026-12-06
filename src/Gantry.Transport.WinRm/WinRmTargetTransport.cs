@@ -19,20 +19,36 @@ public enum WinRmAuthentication
 public sealed class WinRmTargetTransport : ITargetTransport
 {
     private readonly Func<TargetHost, Uri> _endpoint;
-    private readonly Func<TargetHost, Uri, HttpMessageHandler> _handler;
+    private readonly Func<TargetHost, Uri, Func<HttpMessageHandler>> _resolveHandler;
 
+    /// <summary>The selectors run once per root session, and their values remain fixed across child sessions and reboot replacements.</summary>
     public WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
         Func<TargetHost, NetworkCredential> credentials,
         WinRmAuthentication authentication = WinRmAuthentication.Ntlm,
         Func<TargetHost, string?>? certificateSha256 = null)
+        : this(endpoint, credentials, authentication, certificateSha256, handler => handler)
+    {
+    }
+
+    internal WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
+        Func<TargetHost, NetworkCredential> credentials, WinRmAuthentication authentication,
+        Func<TargetHost, string?>? certificateSha256, Func<HttpClientHandler, HttpMessageHandler> wrapHandler)
     {
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(credentials);
+        ArgumentNullException.ThrowIfNull(wrapHandler);
         if (!Enum.IsDefined(authentication))
             throw new ArgumentOutOfRangeException(nameof(authentication));
 
         _endpoint = endpoint;
-        _handler = (target, uri) => CreateHandler(uri, credentials(target), authentication, certificateSha256?.Invoke(target));
+        _resolveHandler = (target, uri) =>
+        {
+            // Every channel and reboot replacement retains the identity and TLS policy
+            // selected when the root session opened. A new root resolves them again.
+            var credential = SnapshotCredential(credentials(target), authentication);
+            var pin = certificateSha256?.Invoke(target);
+            return () => wrapHandler(CreateHandler(uri, credential, authentication, pin));
+        };
     }
 
     internal WinRmTargetTransport(Func<TargetHost, Uri> endpoint, Func<TargetHost, HttpMessageHandler> handler)
@@ -40,17 +56,27 @@ public sealed class WinRmTargetTransport : ITargetTransport
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(handler);
         _endpoint = endpoint;
-        _handler = (target, _) => handler(target);
+        _resolveHandler = (target, _) => () => handler(target);
+    }
+
+    private static NetworkCredential SnapshotCredential(NetworkCredential credentials, WinRmAuthentication authentication)
+    {
+        ArgumentNullException.ThrowIfNull(credentials);
+        if (ReferenceEquals(credentials, CredentialCache.DefaultNetworkCredentials))
+            throw new ArgumentException("WinRM requires explicit credentials.", nameof(credentials));
+        var credential = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain);
+        if (string.IsNullOrWhiteSpace(credential.UserName))
+            throw new ArgumentException("WinRM requires explicit credentials.", nameof(credentials));
+        if ((authentication is WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate) && string.IsNullOrWhiteSpace(credential.Password))
+            throw new ArgumentException("WinRM integrated authentication requires an explicit password.", nameof(credentials));
+        return credential;
     }
 
     internal static HttpClientHandler CreateHandler(Uri endpoint, NetworkCredential credentials,
         WinRmAuthentication authentication, string? certificateSha256)
     {
         ValidateEndpoint(endpoint);
-        ArgumentNullException.ThrowIfNull(credentials);
-        if (ReferenceEquals(credentials, CredentialCache.DefaultNetworkCredentials) || string.IsNullOrWhiteSpace(credentials.UserName))
-            throw new ArgumentException("WinRM requires explicit credentials.", nameof(credentials));
-
+        var credential = SnapshotCredential(credentials, authentication);
         var scheme = authentication switch
         {
             WinRmAuthentication.Ntlm => "NTLM",
@@ -72,7 +98,6 @@ public sealed class WinRmTargetTransport : ITargetTransport
         }
 
         var cache = new CredentialCache();
-        var credential = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain);
         cache.Add(endpoint, scheme, credential);
         // Windows WinRM can advertise Negotiate rather than a bare NTLM challenge.
         // The same credential permits NTLM via SPNEGO. No Basic fallback is enabled.
@@ -142,10 +167,14 @@ public sealed class WinRmTargetTransport : ITargetTransport
         catch (Exception) { throw new IOException("Could not resolve the WinRM endpoint."); }
         ValidateEndpoint(endpoint);
 
+        Func<HttpMessageHandler> createHandler;
+        try { createHandler = _resolveHandler(target, endpoint); }
+        catch (Exception) { throw new IOException("Could not configure WinRM authentication or TLS."); }
+
         HttpClient CreateClient()
         {
             HttpMessageHandler handler;
-            try { handler = _handler(target, endpoint); }
+            try { handler = createHandler(); }
             catch (Exception) { throw new IOException("Could not configure WinRM authentication or TLS."); }
             return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         }

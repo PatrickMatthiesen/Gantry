@@ -85,6 +85,23 @@ public sealed class WinRmTests
     }
 
     [WinRmPowerShellFact]
+    public async Task FramedPowerShellPreservesUnicodeLineSeparators()
+    {
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => new LocalWinRs());
+        const string value = "a\u0085b\u2028c\u2029d\r\ne\vf\fg";
+        const string path = "C:\\fixture\u2028path\u2029name.txt";
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await using var session = await transport.OpenSessionAsync(Target, deadline.Token);
+        var result = await Assert.IsType<WinRmTargetSession>(session).ExecuteFileAsync(new ShellCommand(
+            $"[Console]::Write({ShellProtocol.QuotePowerShell(value)}); " +
+            "[Console]::Write($env:GANTRY_UNICODE); " +
+            $"[Console]::Write({ShellProtocol.QuotePowerShell(path)})",
+            new Dictionary<string, string> { ["GANTRY_UNICODE"] = value }), deadline.Token);
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(value + value + path, result.StandardOutput);
+    }
+
+    [WinRmPowerShellFact]
     public async Task LargeFileChannelPayloadSurvivesFragmentedResponsesAndBuffersAreZeroed()
     {
         var handlers = new List<LocalWinRs>();
@@ -291,6 +308,24 @@ public sealed class WinRmTests
             new NetworkCredential("", "fixture-password"), WinRmAuthentication.Basic, null));
     }
 
+    [Theory]
+    [InlineData(WinRmAuthentication.Ntlm, null)]
+    [InlineData(WinRmAuthentication.Ntlm, "")]
+    [InlineData(WinRmAuthentication.Ntlm, " \t\r\n")]
+    [InlineData(WinRmAuthentication.Negotiate, null)]
+    [InlineData(WinRmAuthentication.Negotiate, "")]
+    [InlineData(WinRmAuthentication.Negotiate, " \t\r\n")]
+    public void IntegratedAuthenticationRequiresExplicitPassword(WinRmAuthentication mode, string? password)
+    {
+        Assert.Throws<ArgumentException>(() => WinRmTargetTransport.CreateHandler(Endpoint,
+            new NetworkCredential("fixture-user", password), mode, null));
+        using var basic = WinRmTargetTransport.CreateHandler(Endpoint,
+            new NetworkCredential("fixture-user", password), WinRmAuthentication.Basic, null);
+        Assert.NotNull(basic.Credentials!.GetCredential(Endpoint, "Basic"));
+        Assert.Null(basic.Credentials.GetCredential(Endpoint, "Negotiate"));
+        Assert.Null(basic.Credentials.GetCredential(Endpoint, "NTLM"));
+    }
+
     [Fact]
     public async Task CredentialProviderFailureDoesNotExposeProviderException()
     {
@@ -384,6 +419,36 @@ public sealed class WinRmTests
         Assert.Equal("WinRM returned SOAP fault 0x80338029.", error.Message);
         Assert.Equal(new[] { WSManAction.Create }, handler.Actions);
         Assert.True(handler.Disposed);
+    }
+
+    [Theory]
+    [InlineData(150 * 1024, "WinRM returned SOAP fault 0x80338029.")]
+    [InlineData(150 * 1024 + 1, "WinRM response exceeds the envelope limit.")]
+    public async Task ResponseStreamEnforcesEnvelopeLimitWithoutContentLength(int size, string message)
+    {
+        var handler = new LocalWinRs
+        {
+            OverrideResponse = (_, related) =>
+            {
+                using var fault = OperationTimeoutFault(related);
+                var bytes = Encoding.UTF8.GetBytes(fault.Content.ReadAsStringAsync().GetAwaiter().GetResult().PadRight(size));
+                Assert.Equal(size, bytes.Length);
+                var content = new StreamContent(new NonSeekableMemoryStream(bytes));
+                content.Headers.ContentType = new("application/soap+xml");
+                Assert.Null(content.Headers.ContentLength);
+                return new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = content };
+            }
+        };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        var error = await Assert.ThrowsAsync<IOException>(() => transport.OpenSessionAsync(Target).AsTask());
+        Assert.Equal(message, error.Message);
+        Assert.Equal(new[] { WSManAction.Create }, handler.Actions);
+        Assert.True(handler.Disposed);
+    }
+
+    private sealed class NonSeekableMemoryStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override bool CanSeek => false;
     }
 
     [WinRmPowerShellFact]
@@ -489,6 +554,68 @@ public sealed class WinRmTests
         Assert.True(handlers[2].Disposed);
         Assert.False(handlers[3].Disposed);
         Assert.Equal("replacement", (await replacement.ExecuteAsync(new ShellCommand("'replacement'"), token)).StandardOutput.Trim());
+    }
+
+    [WinRmPowerShellFact]
+    public async Task RootRetainsResolvedEndpointCredentialsAndPinAcrossChannelsAndReboot()
+    {
+        using var key = RSA.Create(2048);
+        var request = new CertificateRequest("CN=localhost", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(5));
+        var credential = new NetworkCredential("fixture-user", "fixture-password", "fixture-domain");
+        var selectedEndpoint = Endpoint;
+        string? pin = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+        int endpointResolutions = 0, credentialResolutions = 0, pinResolutions = 0;
+        var handlers = new List<LocalWinRs>();
+        var transport = new WinRmTargetTransport(
+            _ => { endpointResolutions++; return selectedEndpoint; },
+            _ => { credentialResolutions++; return credential; },
+            WinRmAuthentication.Negotiate,
+            _ => { pinResolutions++; return pin; },
+            configured =>
+            {
+                using (configured)
+                {
+                    var selected = configured.Credentials!.GetCredential(Endpoint, "Negotiate");
+                    Assert.NotNull(selected);
+                    Assert.Equal("fixture-user", selected.UserName);
+                    Assert.Equal("fixture-password", selected.Password);
+                    Assert.Equal("fixture-domain", selected.Domain);
+                    Assert.Null(configured.Credentials.GetCredential(new Uri("https://different.example:5986/wsman"), "Negotiate"));
+                    var validate = configured.ServerCertificateCustomValidationCallback;
+                    Assert.NotNull(validate);
+                    using var message = new HttpRequestMessage(HttpMethod.Post, Endpoint);
+                    Assert.True(validate(message, certificate, null, SslPolicyErrors.None));
+                    Assert.False(validate(message, certificate, null, SslPolicyErrors.RemoteCertificateNameMismatch));
+                }
+                var handler = new LocalWinRs { BootTicks = handlers.Count < 4 ? 100 : 200 };
+                handlers.Add(handler);
+                return handler;
+            });
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        await using var root = await transport.OpenSessionAsync(Target, token);
+        selectedEndpoint = new Uri("https://different.example:5986/wsman");
+        credential.UserName = "changed-user";
+        credential.Password = "changed-password";
+        credential.Domain = "changed-domain";
+        pin = null;
+
+        var file = await Assert.IsType<WinRmTargetSession>(root).ExecuteFileAsync(new ShellCommand("'file'"), token);
+        Assert.Equal("file", file.StandardOutput.Trim());
+        await using (var child = await root.OpenChildSessionAsync("child", cancellationToken: token))
+        {
+            Assert.Equal("child", (await child.ExecuteAsync(new ShellCommand("'child'"), token)).StandardOutput.Trim());
+        }
+        await using var replacement = await root.RebootAsync(TimeSpan.FromSeconds(15), token);
+        Assert.Equal("replacement", (await replacement.ExecuteAsync(new ShellCommand("'replacement'"), token)).StandardOutput.Trim());
+        Assert.Equal(1, endpointResolutions);
+        Assert.Equal(1, credentialResolutions);
+        Assert.Equal(1, pinResolutions);
+        Assert.Equal(5, handlers.Count);
+        Assert.Equal(1, handlers[0].RebootRequests);
+        Assert.All(handlers.Take(4), handler => Assert.True(handler.Disposed));
     }
 
     [WinRmPowerShellFact]
@@ -661,7 +788,7 @@ public sealed class WinRmTests
                     await _process!.StandardInput.BaseStream.WriteAsync(input, token);
                     await _process.StandardInput.BaseStream.FlushAsync(token);
                     responseAction = WSManAction.SendResponse;
-                    response = null;
+                    response = new XElement("data", new XElement(rsp + "SendResponse"));
                     break;
                 case WSManAction.Receive:
                     if (StallReceive)
@@ -683,7 +810,7 @@ public sealed class WinRmTests
                     break;
                 case WSManAction.Signal:
                     responseAction = WSManAction.SignalResponse;
-                    response = null;
+                    response = new XElement("data", new XElement(rsp + "SignalResponse"));
                     break;
                 case WSManAction.Delete:
                     responseAction = WSManAction.DeleteResponse;

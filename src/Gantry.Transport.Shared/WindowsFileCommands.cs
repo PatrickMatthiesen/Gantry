@@ -418,7 +418,11 @@ internal static class WindowsFileCommands
                 if ($backupItem.IsReadOnly) { $backupItem.IsReadOnly = $false }
                 [IO.File]::Delete($backupStage)
             }
-            [IO.File]::Delete($file)
+            $fileItem = Find-GantryItem $file
+            if ($null -ne $fileItem) {
+                if ($fileItem.IsReadOnly) { $fileItem.IsReadOnly = $false }
+                [IO.File]::Delete($file)
+            }
             [IO.Directory]::Delete($directory, $false)
             """));
 

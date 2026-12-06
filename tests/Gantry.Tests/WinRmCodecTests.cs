@@ -111,6 +111,67 @@ public sealed class WinRmCodecTests
         Assert.Throws<WSManProtocolException>(() => WSManCommandResponse.Parse(Bytes(envelope), RequestId));
     }
 
+    [Fact]
+    public void SendAcceptsEmptyAcknowledgementAndOptionalDesiredStream()
+    {
+        var response = new XElement(rsp + "SendResponse");
+        var envelope = Envelope(WSManAction.SendResponse, response);
+        Assert.NotNull(WSManSendResponse.Parse(Bytes(envelope), RequestId));
+
+        response.Add(new XElement(rsp + "DesiredStream", new XAttribute("Name", "stdin")));
+        Assert.NotNull(WSManSendResponse.Parse(Bytes(envelope), RequestId));
+
+        var stream = response.Element(rsp + "DesiredStream")!;
+        stream.SetAttributeValue("CommandId", CommandId);
+        stream.SetAttributeValue("End", "true");
+        stream.SetAttributeValue("Unit", "urn:example:record");
+        stream.SetAttributeValue("EndUnit", "1");
+        stream.Value = "YQ==";
+        Assert.NotNull(WSManSendResponse.Parse(Bytes(envelope), RequestId));
+    }
+
+    [Fact]
+    public void SignalAcceptsEmptyAcknowledgementAndExtensionElements()
+    {
+        var response = new XElement(rsp + "SignalResponse");
+        var envelope = Envelope(WSManAction.SignalResponse, response);
+        Assert.NotNull(WSManSignalResponse.Parse(Bytes(envelope), RequestId));
+        response.Add(new XElement(XName.Get("Status", "urn:example:extension"), "completed"));
+        Assert.NotNull(WSManSignalResponse.Parse(Bytes(envelope), RequestId));
+    }
+
+    [Theory]
+    [InlineData("SendResponse", WSManAction.SendResponse)]
+    [InlineData("SignalResponse", WSManAction.SignalResponse)]
+    public void AcknowledgementRequiresMatchingBodyElement(string name, string action)
+    {
+        var response = new XElement(rsp + name);
+        var unrelated = new XElement(rsp + "ReceiveResponse");
+        Func<byte[], object> parse = name == "SendResponse"
+            ? data => WSManSendResponse.Parse(data, RequestId)
+            : data => WSManSignalResponse.Parse(data, RequestId);
+
+        Assert.NotNull(parse(Bytes(Envelope(action, response))));
+        Assert.Throws<WSManProtocolException>(() => parse(Bytes(Envelope(action, unrelated))));
+        Assert.Throws<WSManProtocolException>(() => parse(Bytes(Envelope(action))));
+        Assert.Throws<WSManProtocolException>(() => parse(Bytes(Envelope(action, response, new XElement(response)))));
+        Assert.Throws<WSManProtocolException>(() => parse(Bytes(Envelope(action, response, unrelated))));
+        Assert.Throws<WSManProtocolException>(() => parse(Bytes(Envelope(action, new XElement(rsp + name, unrelated)))));
+    }
+
+    [Fact]
+    public void SendDesiredStreamRequiresSchemaCompatibleContent()
+    {
+        var stream = new XElement(rsp + "DesiredStream");
+        var response = new XElement(rsp + "SendResponse", stream);
+        var envelope = Envelope(WSManAction.SendResponse, response);
+        Assert.Throws<WSManProtocolException>(() => WSManSendResponse.Parse(Bytes(envelope), RequestId));
+
+        stream.SetAttributeValue("Name", "stdin");
+        stream.SetAttributeValue("End", "yes");
+        Assert.Throws<WSManProtocolException>(() => WSManSendResponse.Parse(Bytes(envelope), RequestId));
+    }
+
     [Theory]
     [InlineData("duplicate action")]
     [InlineData("nested action")]
@@ -161,6 +222,18 @@ public sealed class WinRmCodecTests
             chunk => { Assert.Equal("stdout", chunk.Name); Assert.Equal("hello"u8.ToArray(), chunk.Data); },
             chunk => { Assert.Equal("stderr", chunk.Name); Assert.Equal("world"u8.ToArray(), chunk.Data); },
             chunk => { Assert.Equal("stdout", chunk.Name); Assert.Empty(chunk.Data); });
+    }
+
+    [Theory]
+    [InlineData("3221225786", unchecked((int)3221225786u))]
+    [InlineData("4294967295", -1)]
+    [InlineData("-1", -1)]
+    public void ReceiveAcceptsSignedAndUnsigned32BitExitCodes(string value, int expected)
+    {
+        var envelope = Envelope(WSManAction.ReceiveResponse, Receive(
+            State(CommandId, new XElement(rsp + "ExitCode", value))));
+        var response = WSManReceiveResponse.Parse(Bytes(envelope), RequestId, CommandId);
+        Assert.Equal(expected, response.ExitCode);
     }
 
     [Fact]

@@ -100,6 +100,7 @@ public sealed class WindowsWinRmIntegrationTests
                 await Run($$"""
                     [IO.File]::Copy({{Literal(path)}}, {{Literal(backupStage)}}, $false)
                     (Get-Item -LiteralPath {{Literal(backupStage)}}).IsReadOnly = $true
+                    (Get-Item -LiteralPath {{Literal(interruptedStage)}}).IsReadOnly = $true
                     """);
                 Assert.Equal(payload, (await session.ReadFileAsync(backupStage, token))!.Value.ToArray());
             }

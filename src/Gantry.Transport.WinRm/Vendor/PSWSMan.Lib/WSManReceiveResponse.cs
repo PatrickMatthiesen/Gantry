@@ -117,8 +117,14 @@ internal sealed class WSManReceiveResponse : IWSManPayload<WSManReceiveResponse>
                                     throw new WSManProtocolException("Unexpected WinRS command state content.");
                                 if (raw is not null)
                                 {
-                                    if (!int.TryParse(WSManEnvelope.Scalar(raw), NumberStyles.Integer, CultureInfo.InvariantCulture, out var exit))
-                                        throw new WSManProtocolException("Invalid WinRS exit status.");
+                                    string value = WSManEnvelope.Scalar(raw);
+                                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var exit))
+                                    {
+                                        if (!uint.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var unsigned))
+                                            throw new WSManProtocolException("Invalid WinRS exit status.");
+                                        // Preserve the bit pattern of DWORD process exit codes in the signed result.
+                                        exit = unchecked((int)unsigned);
+                                    }
                                     exitCode = exit;
                                 }
                             }

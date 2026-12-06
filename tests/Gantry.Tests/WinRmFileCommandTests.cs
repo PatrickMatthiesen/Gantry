@@ -42,6 +42,7 @@ public sealed class WinRmFileCommandTests
         Assert.Contains("[IO.Path]::Combine($directory, 'backup')", cleanup);
         Assert.Contains("[IO.FileAttributes]::ReparsePoint", cleanup);
         Assert.Contains("$backupItem.IsReadOnly = $false", cleanup);
+        Assert.Contains("$fileItem.IsReadOnly = $false", cleanup);
         Assert.Contains("[IO.File]::Delete($backupStage)", cleanup);
         Assert.Contains("[IO.File]::Delete($file)", cleanup);
         Assert.Contains("[IO.Directory]::Delete($directory, $false)", cleanup);
