@@ -287,7 +287,11 @@ public sealed class WinRmTests
         var san = new SubjectAlternativeNameBuilder();
         san.AddDnsName(dnsName);
         request.CertificateExtensions.Add(san.Build());
-        using var certificate = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(5));
+        using var generated = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddMinutes(5));
+        // Schannel cannot consistently use ephemeral private keys. Import the
+        // generated test certificate with the ordinary, dispose-owned key storage.
+        var pkcs12 = generated.Export(X509ContentType.Pkcs12);
+        using var certificate = ImportTestCertificate(pkcs12);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
@@ -337,8 +341,18 @@ public sealed class WinRmTests
         using var client = new HttpClient(handler);
         if (accepted)
         {
-            using var response = await client.PostAsync(testUri, null, timeout.Token);
-            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            try
+            {
+                using var response = await client.PostAsync(testUri, null, timeout.Token);
+                Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            }
+            catch
+            {
+                // Report the server-side authentication failure rather than only
+                // the client's EOF when Schannel cannot establish TLS.
+                await server;
+                throw;
+            }
         }
         else
         {
@@ -349,6 +363,12 @@ public sealed class WinRmTests
         }
         Assert.False(timeout.IsCancellationRequested);
         Assert.Equal(accepted, await server);
+
+        static X509Certificate2 ImportTestCertificate(byte[] encoded)
+        {
+            try { return X509CertificateLoader.LoadPkcs12(encoded, (string?)null, X509KeyStorageFlags.UserKeySet); }
+            finally { CryptographicOperations.ZeroMemory(encoded); }
+        }
     }
 
     [Theory]
@@ -517,6 +537,22 @@ public sealed class WinRmTests
         var error = await Assert.ThrowsAsync<IOException>(() => transport.OpenSessionAsync(Target).AsTask());
         Assert.Equal("WinRM received an invalid or incomplete response.", error.Message);
         Assert.DoesNotContain("private-io-value", error.ToString());
+    }
+
+    [Fact]
+    public async Task HttpsErrorReportsOnlySafeCategory()
+    {
+        var handler = new LocalWinRs
+        {
+            OverrideResponse = (_, _) => throw new HttpRequestException(HttpRequestError.SecureConnectionError,
+                "private-http-value", new IOException("private-inner-value"))
+        };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => transport.OpenSessionAsync(Target).AsTask());
+        Assert.Equal(HttpRequestError.SecureConnectionError, error.HttpRequestError);
+        Assert.Equal("WinRM HTTPS request failed (SecureConnectionError).", error.Message);
+        Assert.Null(error.InnerException);
+        Assert.DoesNotContain("private-", error.ToString());
     }
 
     [Fact]

@@ -172,7 +172,7 @@ jobs:
           Write-TestEnvironment 'GANTRY_TEST_WINRM_PASSWORD' $password
           Write-TestEnvironment 'GANTRY_TEST_WINRM_DOMAIN' $env:COMPUTERNAME
           Write-TestEnvironment 'GANTRY_TEST_WINRM_CERT_SHA256' $sha256
-      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm"
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm" --logger "console;verbosity=detailed"
       - name: Remove test listener and restore administrator enabled state
         if: always()
         shell: powershell

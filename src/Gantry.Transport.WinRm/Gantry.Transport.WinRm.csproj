@@ -9,5 +9,6 @@
     <None Remove="Vendor/PSWSMan.Lib/LICENSE;Vendor/PSWSMan.Lib/NOTICE.md" />
     <None Include="Vendor/PSWSMan.Lib/LICENSE;Vendor/PSWSMan.Lib/NOTICE.md" Pack="true" PackagePath="licenses/PSWSMan/" />
     <InternalsVisibleTo Include="Gantry.Tests" />
+    <InternalsVisibleTo Include="Gantry.IntegrationTests" />
   </ItemGroup>
 </Project>

@@ -277,7 +277,8 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             }
             catch (HttpRequestException error)
             {
-                throw new HttpRequestException(error.HttpRequestError, "WinRM HTTPS request failed.", null, error.StatusCode);
+                throw new HttpRequestException(error.HttpRequestError,
+                    $"WinRM HTTPS request failed ({error.HttpRequestError}).", null, error.StatusCode);
             }
             catch (UnauthorizedAccessException) { throw new UnauthorizedAccessException("WinRM authentication or authorization failed."); }
             catch (TimeoutException) { throw new TimeoutException("WinRM HTTP operation timed out."); }

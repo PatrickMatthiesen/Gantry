@@ -1,5 +1,8 @@
 using System.Net;
+using System.Net.Security;
+using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using Gantry.Core.Abstractions;
@@ -11,12 +14,65 @@ using Gantry.IntegrationTests.Fixtures;
 using Gantry.Secrets;
 using Gantry.Transport.WinRm;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Gantry.IntegrationTests;
 
 [Trait("Category", "WindowsWinRm")]
-public sealed class WindowsWinRmIntegrationTests
+public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
 {
+    [WindowsWinRmFact]
+    public async Task HttpsListenerCompletesTlsWithPinnedCertificate()
+    {
+        var hex = Setting("CERT_SHA256").Replace(":", "", StringComparison.Ordinal);
+        Assert.True(hex.Length == 64 && hex.All(Uri.IsHexDigit), "Invalid fixture SHA-256 certificate pin.");
+        var pin = Convert.FromHexString(hex);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var tcp = new TcpClient();
+        var tcpFailure = await Record.ExceptionAsync(async () =>
+            await tcp.ConnectAsync("localhost", 5986, deadline.Token));
+        Assert.True(tcpFailure is null, $"WinRM TCP connection failed: {FailureCategory(tcpFailure)}.");
+        output.WriteLine("WinRM TCP connection succeeded.");
+
+        SslPolicyErrors? policyErrors = null;
+        X509ChainStatusFlags[]? chainStatus = null;
+        bool? pinMatches = null;
+        bool? accepted = null;
+        using var tls = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false,
+            (_, certificate, chain, errors) =>
+            {
+                policyErrors = errors;
+                chainStatus = chain?.ChainStatus.Select(status => status.Status).ToArray();
+                using var converted = certificate is not null and not X509Certificate2
+                    ? X509CertificateLoader.LoadCertificate(certificate.GetRawCertData()) : null;
+                var leaf = certificate as X509Certificate2 ?? converted;
+                pinMatches = leaf is not null && CryptographicOperations.FixedTimeEquals(
+                    leaf.GetCertHash(HashAlgorithmName.SHA256), pin);
+                accepted = WinRmTargetTransport.ValidatePinnedCertificate(leaf, chain, errors, pin);
+                return accepted.Value;
+            });
+        var tlsFailure = await Record.ExceptionAsync(() => tls.AuthenticateAsClientAsync(
+            new SslClientAuthenticationOptions { TargetHost = "localhost" }, deadline.Token));
+        var diagnostics = $"SslPolicyErrors={policyErrors?.ToString() ?? "not observed"}; " +
+            $"ChainStatus={(chainStatus is null ? "unavailable" : chainStatus.Length == 0 ? "none" : string.Join(", ", chainStatus))}; " +
+            $"PinMatches={pinMatches?.ToString() ?? "not observed"}; " +
+            $"CertificateAccepted={accepted?.ToString() ?? "not observed"}";
+        output.WriteLine(diagnostics);
+        var stage = accepted == false ? "certificate policy rejected" : "TLS handshake failed";
+        Assert.True(tlsFailure is null, $"WinRM {stage}: {FailureCategory(tlsFailure)}. {diagnostics}.");
+        Assert.True(accepted == true && tls.IsAuthenticated && tls.IsEncrypted,
+            $"WinRM TLS did not establish a validated encrypted connection. {diagnostics}.");
+        output.WriteLine("WinRM TLS handshake succeeded.");
+
+        string FailureCategory(Exception? failure) => failure switch
+        {
+            null => "none",
+            OperationCanceledException => "timeout",
+            SocketException socket => socket.SocketErrorCode.ToString(),
+            _ => failure.GetType().Name
+        };
+    }
+
     [WindowsWinRmFact]
     public async Task RootAndChildStateFileTransferStagingBackupAndValidation()
     {
