@@ -78,7 +78,7 @@ internal sealed partial class PipelineRun
                     throw new DeferredValueException();
                 var service = read.Service.Select(host.Os);
                 var state = await ReadService(host, service, probeToken).ConfigureAwait(false);
-                if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
+                if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
                 host.Set(read.Output, state);
                 return OperationResult.NoChange;
@@ -702,9 +702,13 @@ internal sealed partial class PipelineRun
             RequireValues(host, node.ReloadOnChange);
         }
         var service = node.Service.Select(host.Os);
-        if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
+        if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         var state = await ReadService(host, service).ConfigureAwait(false);
+        if (usePlannedTriggers && state == ServiceState.Missing && node.RestartOnChange.Concat(node.ReloadOnChange)
+                .Any(trigger => !host.CanRead(trigger) &&
+                    host.PlannedChanges.GetValueOrDefault(trigger, PlanDisposition.Deferred) == PlanDisposition.Change))
+            throw new DeferredValueException();
         ValidateServiceState(state);
         var settingsChanged = false;
         var settingsRequireRestart = false;
@@ -781,7 +785,7 @@ internal sealed partial class PipelineRun
             !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
 
-        if (Planning && (host.Plan.Services.Contains(service.Name) || host.Plan.UnknownEffects))
+        if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         ServiceState state;
         try
@@ -1051,10 +1055,22 @@ internal sealed partial class PipelineRun
             host.Plan.Mutations++;
             if (potentiallyChanged)
             {
-                host.Plan.Services.Add(service.Name);
+                host.Plan.Services.Add(PlanServiceKey(service));
                 host.Plan.StoppedService |= stops;
             }
         }
+    }
+
+    private static string PlanServiceKey(ServiceSpec service)
+    {
+        if (service is not SystemdServiceSpec)
+            return service.Name;
+
+        var dot = service.Name.LastIndexOf('.');
+        // systemctl appends .service only when the name has no recognized unit suffix.
+        return dot >= 0 && service.Name[dot..] is (".service" or ".socket" or ".device" or ".mount" or
+            ".automount" or ".swap" or ".target" or ".path" or ".timer" or ".slice" or ".scope")
+            ? service.Name : service.Name + ".service";
     }
 
     private static bool IsProvisional(HostContext host, string path) =>

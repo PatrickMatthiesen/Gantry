@@ -579,6 +579,8 @@ public sealed class InMemoryTargetSession : ITargetSession
                         (expected.User is null || expected.User == observed.User) &&
                         (expected.WorkingDirectory is null || expected.WorkingDirectory == observed.WorkingDirectory)
                         => expected.Enabled is null || expected.Enabled == observed.Enabled ? "1" : "2",
+                    (SystemdServiceSpec { User: null, WorkingDirectory: null } expected, null)
+                        => expected.Enabled is null ? "1" : "2",
                     (WindowsServiceSpec expected, WindowsServiceSpec observed) when
                         expected.Account is null || string.Equals(expected.Account, observed.Account, StringComparison.OrdinalIgnoreCase)
                         => expected.StartupType == observed.StartupType ? "1" : "2",

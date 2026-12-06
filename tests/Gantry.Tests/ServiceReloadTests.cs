@@ -62,6 +62,25 @@ public sealed class ServiceReloadTests
         target.AssertService(Name, ServiceState.Stopped);
     }
 
+    [Theory]
+    [InlineData(Name, Name + ".service")]
+    [InlineData(Name + ".service", Name)]
+    public async Task PlannedStartDefersReloadOfSameUnitWithDifferentName(string startName, string reloadName)
+    {
+        var fixture = LinuxFixture(ServiceState.Stopped);
+        var target = fixture.Target(TargetId).WithService(Name + ".service", ServiceState.Stopped);
+        var pipeline = PipelineBuilder.Build("start then reload", graph =>
+        {
+            graph.ServiceAction(graph.Platform.Linux(new SystemdServiceSpec(startName)), ServiceAction.Start, "Start");
+            graph.ServiceAction(graph.Platform.Linux(new SystemdServiceSpec(reloadName)), ServiceAction.Reload, "Reload");
+        });
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertChanged(TargetId, "Start")
+            .AssertStep(TargetId, "Reload", PlanDisposition.Deferred);
+        Assert.Empty(target.ServiceActions);
+    }
+
     [Fact]
     public async Task ChangedConfigReloadsOnceAndSecondApplyDoesNothing()
     {
@@ -92,6 +111,59 @@ public sealed class ServiceReloadTests
             .AssertStep(TargetId, Step, StepOutcome.Unchanged);
         target.AssertServiceAction(Name, ServiceAction.Reload, 1);
         Assert.Single(target.ServiceActions);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlannedUnitFileDefersMissingServiceEnsure(bool serviceAppears)
+    {
+        const string unitPath = "/etc/systemd/system/app.service";
+        var unit = "[Service]\nExecStart=/usr/bin/app\n"u8.ToArray();
+        var target = Host(TargetId, TargetOs.Linux);
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(target);
+        if (serviceAppears)
+        {
+            host.BeforeFilePublication = (path, _) =>
+            {
+                if (path == unitPath)
+                    host.Services[Name] = ServiceState.Stopped;
+                return ValueTask.CompletedTask;
+            };
+        }
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([]));
+        var pipeline = PipelineBuilder.Build("install unit then ensure", graph =>
+        {
+            var reload = graph.WriteFile(graph.Platform.Linux(unitPath), unit, name: "Unit");
+            graph.ServiceEnsure(graph.Platform.Linux(Service), name: Step, reloadOnChange: [reload]);
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [target] });
+
+        (await engine.PlanAsync(request)).AssertSucceeded()
+            .AssertChanged(TargetId, "Unit")
+            .AssertStep(TargetId, Step, PlanDisposition.Deferred);
+        Assert.False(host.Files.ContainsKey(unitPath));
+        Assert.False(host.Services.ContainsKey(Name));
+        Assert.Empty(host.ServiceActions);
+
+        var apply = await engine.ApplyAsync(request);
+        apply.AssertChanged(TargetId, "Unit");
+        Assert.Equal(unit, host.Files[unitPath]);
+        if (serviceAppears)
+        {
+            apply.AssertSucceeded().AssertChanged(TargetId, Step);
+            Assert.Equal(ServiceState.Running, host.Services[Name]);
+            Assert.Equal((Name, ServiceAction.Start), Assert.Single(host.ServiceActions));
+        }
+        else
+        {
+            Assert.False(apply.Succeeded);
+            apply.AssertStep(TargetId, Step, StepOutcome.Failed);
+            Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_STATE");
+            Assert.False(host.Services.ContainsKey(Name));
+            Assert.Empty(host.ServiceActions);
+        }
     }
 
     [Theory]
@@ -162,6 +234,28 @@ public sealed class ServiceReloadTests
             Assert.Equal([(Name, ServiceAction.Stop), (Name, ServiceAction.Start)], host.ServiceActions);
         else
             Assert.Equal((Name, ServiceAction.Reload), Assert.Single(host.ServiceActions));
+    }
+
+    [Fact]
+    public async Task EnsureUpdatesUnseededEnablementBeforeReloadWithoutStoppingService()
+    {
+        var fixture = LinuxFixture(ServiceState.Running);
+        var target = fixture.Target(TargetId);
+        var service = Service with { Enabled = true };
+        var pipeline = PipelineBuilder.Build("enable and reload", graph =>
+        {
+            var reload = graph.WriteFile(graph.Platform.Linux(Config), "new"u8.ToArray());
+            graph.ServiceEnsure(graph.Platform.Linux(service), name: Step, reloadOnChange: [reload]);
+        });
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertChanged(TargetId, Step);
+        Assert.Equal("Service settings need updating. Will reload.",
+            Assert.Single(plan.Steps, step => step.Path[^1] == Step).Summary);
+        Assert.Empty(target.ServiceActions);
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged(TargetId, Step);
+        target.AssertService(Name, ServiceState.Running);
+        Assert.Equal((Name, ServiceAction.Reload), Assert.Single(target.ServiceActions));
     }
 
     [Fact]
