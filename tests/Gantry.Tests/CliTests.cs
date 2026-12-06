@@ -554,7 +554,7 @@ public sealed class CliTests
             using var output = new StringWriter();
             string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
             var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
-                .AddPipeline("verify", () => PipelineBuilder.Build("verify", graph =>
+                .AddPipeline("verify", () => PipelineBuilder.Build($"verify {token}", graph =>
                     graph.Reconcile("setting", $"Update {token}", new ShellCommand(" "),
                         (_, _) => new ReconcilePlan<bool>(false, false),
                         (_, _) => throw new InvalidOperationException())))
@@ -564,6 +564,7 @@ public sealed class CliTests
             var display = json ? output.ToString() : terminal.ToString();
             Assert.NotEqual(0, exit);
             Assert.Contains("RECONCILE_PROBE", display);
+            Assert.Contains("verify [redacted]", display);
             Assert.Contains("Update [redacted]", display);
             Assert.Contains("requires a valid Linux probe command",
                 string.Join(" ", display.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
