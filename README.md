@@ -133,6 +133,34 @@ Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a 
 
 Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
 
+### APT package management
+
+Add `Gantry.Modules.Apt` to your host project with `gantry add Gantry.Modules.Apt` or `dotnet add package Gantry.Modules.Apt`. Use the module in pipelines scoped to Debian or Ubuntu targets with suitable privileges:
+
+```csharp
+using Gantry.Modules.Apt;
+
+// Inside a Linux target scope:
+scope.EnsureAptPackages(["curl", "ca-certificates"], updateCache: true);
+var installed = scope.EnsureAptPackage("nginx", AptPackageState.Latest);
+scope.EnsureAptPackage("example-agent", version: "1.2.3-1");
+scope.EnsureAptPackage("old-agent", AptPackageState.Absent, purge: true);
+scope.ServiceEnsure(scope.Platform.Linux(new SystemdServiceSpec("nginx")),
+    restartOnChange: [installed]);
+```
+
+Use concrete binary package names without an architecture suffix. The module manages the target's native architecture and architecture-independent packages. `Present` accepts any installed version unless you specify an exact version. `Latest` uses the candidate in the target's current APT cache, including a downgrade selected by APT pinning. `Absent` removes an installed package. The `purge` option removes residual configuration, and `autoremove` removes unused dependencies during removal. To pin several packages to exact installed versions, pass a dictionary of package names and versions to `EnsureAptPackages`. Install and upgrade commands refuse package removals and preserve locally modified dpkg configuration files when dpkg has no default decision. Use an explicit Absent step before installing a conflicting package.
+
+Plan reads the package database and does not refresh the APT cache or change packages. `updateCache: true` runs `apt-get update` before a required package change, not on a no-op. If any index update fails, the package transaction stops. Refresh the cache separately before checking for new versions if necessary. Each helper returns a change reference for service restarts or conditional reboots.
+
+The repository and pin helpers write deb822 sources and APT preference files. The keyring must already exist on the target.
+
+```csharp
+scope.EnsureAptRepository("example", "https://packages.example.invalid/debian",
+    ["stable"], ["main"], "/etc/apt/keyrings/example.gpg");
+scope.EnsureAptPin("example-agent", ["example-agent"], "version 1.2.*", 900);
+```
+
 ### CyberArk Central Credential Provider (CCP)
 
 Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:
