@@ -160,7 +160,8 @@ internal sealed partial class PipelineRun
         var probeResult = await host.Session.ExecuteAsync(probe, cancellationToken).ConfigureAwait(false);
         var values = new ReconcileValueReader(host, node.Dependencies);
         var plan = node.Evaluate(probeResult, values);
-        var summary = node.Redacted || plan.Summary is null ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
+        var summary = node.Redacted || _suppressSummaries || plan.Summary is null
+            ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
         var changed = plan.Changed;
         if (!Planning && changed)
         {

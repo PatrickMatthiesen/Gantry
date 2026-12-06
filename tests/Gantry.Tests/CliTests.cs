@@ -553,21 +553,23 @@ public sealed class CliTests
             using var terminal = new StringWriter();
             using var output = new StringWriter();
             string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+            var console = ConsoleFor(terminal);
+            console.Profile.Width = 96;
             var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
                 .AddPipeline("verify", () => PipelineBuilder.Build($"verify {token}", graph =>
                     graph.Reconcile("setting", $"Update {token}", new ShellCommand(" "),
                         (_, _) => new ReconcilePlan<bool>(false, false),
                         (_, _) => throw new InvalidOperationException())))
-                .RunAsync(ConsoleFor(terminal), output,
+                .RunAsync(console, output,
                     serviceFactory: new InMemoryServiceFactory(new InMemoryTargetTransport()));
 
             var display = json ? output.ToString() : terminal.ToString();
+            var normalized = string.Join(" ", display.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             Assert.NotEqual(0, exit);
-            Assert.Contains("RECONCILE_PROBE", display);
-            Assert.Contains("verify [redacted]", display);
-            Assert.Contains("Update [redacted]", display);
-            Assert.Contains("requires a valid Linux probe command",
-                string.Join(" ", display.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)));
+            Assert.Contains("RECONCILE_PROBE", normalized);
+            Assert.Contains("verify [redacted]", normalized);
+            Assert.Contains("Update [redacted]", normalized);
+            Assert.Contains("requires a valid Linux probe command", normalized);
             Assert.DoesNotContain(token, display);
         }
         finally

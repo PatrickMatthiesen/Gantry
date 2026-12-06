@@ -234,6 +234,53 @@ public sealed class ReconcileTests
     }
 
     [Fact]
+    public async Task ReconcileDefersUntilControllerActionProducesDeclaredDependency()
+    {
+        var fixture = new PipelineFixture().WithTarget(Target(), target => target
+            .WithCommandResponse(Probe, Drift)
+            .WithCommandResponse("write-value previous desired", Success));
+        var pipeline = PipelineBuilder.Build("controller dependency", graph =>
+        {
+            var desired = graph.LocalAction(_ => ValueTask.FromResult(Desired), name: "Get desired value");
+            graph.Reconcile(Kind, Name, new ShellCommand(Probe),
+                (current, values) => new ReconcilePlan<string>(current.StandardOutput != values.Read(desired),
+                    current.StandardOutput, "Value differs."),
+                (state, values) => new ShellCommand($"write-value {state} {values.Read(desired)}"),
+                dependencies: [desired]);
+        });
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, null);
+        fixture.Target("node").AssertCommandInvoked(Probe, 0);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, true);
+        fixture.Target("node").AssertCommandInvoked(Probe, 1);
+        fixture.Target("node").AssertCommandInvoked("write-value previous desired", 1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReconcileParticipatesInControllerSummarySuppression(bool redactReconcile)
+    {
+        const string sensitive = "unpatterned-controller-data";
+        var fixture = new PipelineFixture().WithTarget(Target(), target => target.WithCommandResponse(Probe, Current));
+        var pipeline = PipelineBuilder.Build("controller redaction", graph =>
+        {
+            var input = graph.LocalRead(_ => ValueTask.FromResult(sensitive), redacted: !redactReconcile);
+            graph.ReadExec(new ShellCommand(Probe), name: "Independent probe");
+            graph.Reconcile(Kind, Name, new ShellCommand(Probe),
+                (_, values) => new ReconcilePlan<string>(false, Desired, values.Read(input)),
+                (_, _) => throw new InvalidOperationException(), dependencies: [input], redacted: redactReconcile);
+        });
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, false);
+        var apply = (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, false);
+        Assert.All(plan.Steps, step => Assert.Null(step.Summary));
+        Assert.All(apply.Steps, step => Assert.Null(step.Summary));
+        Assert.True(Assert.Single(plan.Steps, step => step.IsController).IsController);
+        Assert.True(Assert.Single(apply.Steps, step => step.IsController).IsController);
+    }
+
+    [Fact]
     public void CheckerValidatesSelectedPlatformAndDeclaredDependencies()
     {
         var linux = Target();
@@ -352,6 +399,7 @@ public sealed class ReconcileTests
             var resource = graph.Reconcile($"setting-{token}", $"resource-{token}", new ShellCommand(Probe), Decide,
                 (_, _) => new ShellCommand("write-value"));
             graph.Compute(resource, change => change.Changed);
+            graph.LocalRead(_ => ValueTask.FromResult(true), name: $"local-{token}");
             graph.Scope(new AllTargets(), scope =>
                 scope.Session($"session-{token}", init =>
                         init.WaitUntil(new ShellCommand(Probe), _ => true, TimeSpan.FromSeconds(1),

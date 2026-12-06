@@ -102,7 +102,7 @@ public static class PipelineInspector
                     };
 
                 case LocalStepNode local:
-                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", local.Name);
+                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", name);
 
                 case ReconcileNode reconcile:
                     selected.UnionWith(hosts.Select(host => host.Id));
