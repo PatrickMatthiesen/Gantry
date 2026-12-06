@@ -100,7 +100,10 @@ internal static class TargetCommands
 
     private const string DesiredNtfs = """
         $desired = @{}
-        foreach ($grant in @(ConvertFrom-Json -InputObject $env:GANTRY_ENGINE_ARGUMENT)) {
+        # Windows PowerShell 5.1 emits a JSON array as one pipeline object.
+        # Enumerate the assigned result directly on both PowerShell editions.
+        $grants = ConvertFrom-Json -InputObject $env:GANTRY_ENGINE_ARGUMENT
+        foreach ($grant in $grants) {
             $account = [Security.Principal.NTAccount]::new([string]$grant.Identity)
             $sid = $account.Translate([Security.Principal.SecurityIdentifier])
             $rights = [Enum]::Parse([Security.AccessControl.FileSystemRights], [string]$grant.Rights)

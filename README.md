@@ -133,6 +133,31 @@ Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a 
 
 Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
 
+### Windows WinRM transport
+
+Add `Gantry.Transport.WinRm` to your host project for Windows targets with a WinRM HTTPS listener on port 5986. The package uses WinRS and Windows PowerShell without installing Gantry on the target. Register it for the Windows targets that use WinRM:
+
+```csharp
+using Gantry.Core.Model;
+using Gantry.Host;
+using Gantry.Transport.WinRm;
+
+var builder = GantryHost.CreateBuilder(args);
+var winrm = new WinRmTargetTransport(
+    target => new UriBuilder("https", target.Address, 5986, "wsman").Uri,
+    target => GetWinRmCredential(target));
+
+builder.AddTargetTransport(target => target.Os == TargetOs.Windows ? winrm : null);
+```
+
+Supply your own `GetWinRmCredential` function that returns a `System.Net.NetworkCredential` from a trusted credential source. The default, `WinRmAuthentication.Integrated`, accepts NTLM and Negotiate HTTP challenges. Select `WinRmAuthentication.Ntlm` for bare NTLM challenges only or `WinRmAuthentication.Negotiate` for Negotiate challenges only. Negotiate can select NTLM or Kerberos. All three require an explicit nonblank password. Select `WinRmAuthentication.Basic` explicitly if your HTTPS listener requires Basic authentication. Certificate validation uses the controller's trust store by default. For an explicitly pinned server, supply `certificateSha256: target => GetWinRmCertificateSha256(target)` with the SHA-256 digest of the expected certificate obtained through a trusted channel. Each root session resolves the endpoint, credentials, and pin once, then retains those values across its child sessions and reboot replacements. Plain HTTP and disabling TLS certificate verification are not supported.
+
+WinRM supports direct Windows targets. SSH proxy configuration does not apply to this transport. The login account needs the permissions required by the pipeline; use a separate account with only the required access. File publication requires an NTFS destination directory that the deployment account trusts. Do not stage secrets under directories that other accounts can rename or replace.
+
+The transport sets the process-wide `System.Net.Security.UseManagedNtlm` switch on Linux. Set the same switch before any other .NET NTLM client starts if the host also uses NTLM outside Gantry. On Windows, the runtime uses Windows authentication. WinRM uses separate PowerShell shells for commands and file operations. Command environment variable names must be unique without regard to case. Cancellation closes the affected shell after bounded attempts to signal and delete it. If the network is unavailable, the server controls when the abandoned shell expires.
+
+WinRM sends and receives file contents in chunks. Files are limited to 47 MiB for both reads and writes. Command output streams have a 64 MiB limit.
+
 ### APT package management
 
 Add `Gantry.Modules.Apt` to your host project with `gantry add Gantry.Modules.Apt` or `dotnet add package Gantry.Modules.Apt`. Use the module in pipelines scoped to Debian or Ubuntu targets with suitable privileges:
@@ -301,6 +326,7 @@ Commands not handled by the fixture's built-in behavior or an explicit `WithComm
 | Project | Core interfaces |
 | --- | --- |
 | Gantry.Transport.Ssh | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
+| Gantry.Transport.WinRm | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
 | Gantry.Secrets | [ISecretProvider, ISecretResolver, and SecretLease](src/Gantry.Core/Abstractions/Secrets.cs) |
 | Gantry.Engine | [IGantryEngine and result types](src/Gantry.Core/Abstractions/Engine.cs), [IR](src/Gantry.Core/Ir), [IValueReader](src/Gantry.Core/Ir/ValueRef.cs) |
 | Gantry.Host | [GantryHost and GantryHostBuilder](src/Gantry.Host/GantryHost.cs) |

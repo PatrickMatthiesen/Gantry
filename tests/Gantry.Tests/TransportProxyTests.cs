@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Transport.Ssh;
 using Xunit;
 

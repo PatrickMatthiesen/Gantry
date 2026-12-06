@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Authenticated HTTPS WinRM transport for Gantry Windows targets.</Description>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
+    <Compile Include="../Gantry.Transport.Shared/WindowsFileCommands.cs" Link="WindowsFileCommands.cs" />
+    <None Remove="Vendor/PSWSMan.Lib/LICENSE;Vendor/PSWSMan.Lib/NOTICE.md" />
+    <None Include="Vendor/PSWSMan.Lib/LICENSE;Vendor/PSWSMan.Lib/NOTICE.md" Pack="true" PackagePath="licenses/PSWSMan/" />
+    <InternalsVisibleTo Include="Gantry.Tests" />
+    <InternalsVisibleTo Include="Gantry.IntegrationTests" />
+  </ItemGroup>
+</Project>

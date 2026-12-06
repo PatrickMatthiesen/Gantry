@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
+    <Compile Include="../Gantry.Transport.Shared/WindowsFileCommands.cs" Link="WindowsFileCommands.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="SSH.NET" />

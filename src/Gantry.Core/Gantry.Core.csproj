@@ -2,4 +2,9 @@
   <PropertyGroup>
     <Description>Gantry's configuration model, pipeline DSL, and execution interfaces.</Description>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Gantry.Transport.Ssh" />
+    <InternalsVisibleTo Include="Gantry.Transport.WinRm" />
+    <InternalsVisibleTo Include="Gantry.Tests" />
+  </ItemGroup>
 </Project>

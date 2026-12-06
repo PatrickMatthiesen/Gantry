@@ -2,6 +2,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Gantry.Modules.Windows;
 using Gantry.Testing;
 using Gantry.Transport.Ssh;

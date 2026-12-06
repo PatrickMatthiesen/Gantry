@@ -64,7 +64,7 @@ jobs:
       - name: Pack NuGet packages
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        # Gantry.slnx includes the standalone CyberArk and Windows module packages.
+        # Gantry.slnx includes the standalone CyberArk, Windows module, and WinRM transport packages.
         run: dotnet pack Gantry.slnx -c Release -p:Version="$VERSION" -o artifacts/packages
 
       - name: Build release archives

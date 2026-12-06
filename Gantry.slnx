@@ -1,6 +1,7 @@
 <Solution>
   <Project Path="src/Gantry.Core/Gantry.Core.csproj" />
   <Project Path="src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
+  <Project Path="src/Gantry.Transport.WinRm/Gantry.Transport.WinRm.csproj" />
   <Project Path="src/Gantry.Secrets/Gantry.Secrets.csproj" />
   <Project Path="src/modules/Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />
   <Project Path="src/modules/Gantry.Secrets.CyberArk/Gantry.Secrets.CyberArk.csproj" />

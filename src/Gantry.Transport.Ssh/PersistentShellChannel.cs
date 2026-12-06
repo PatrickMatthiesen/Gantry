@@ -3,8 +3,9 @@ using System.Globalization;
 using System.Runtime.ExceptionServices;
 using System.Security.Cryptography;
 using System.Text;
-using Gantry.Core.Ir;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Platform;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 
