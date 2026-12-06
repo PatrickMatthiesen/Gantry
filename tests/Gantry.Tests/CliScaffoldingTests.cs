@@ -20,7 +20,7 @@ public sealed class CliScaffoldingTests
         [
             "gantry.cs", "gantry.solution.yaml", ".gitignore", "environments/dev.yaml", "environments/prod.yaml",
             "modules/Baseline.cs", "projects/example/pipeline.cs", "projects/example/config.yaml",
-            "projects/example/envs/dev.yaml"
+            "projects/example/envs/dev.yaml", "projects/example/envs/prod.yaml"
         ];
         Assert.Equal(files.Order(), init.RootElement.GetProperty("result").GetProperty("files").EnumerateArray()
             .Select(file => file.GetString()!.Replace('\\', '/')).Order());
@@ -33,6 +33,24 @@ public sealed class CliScaffoldingTests
         Assert.False(manifest.Environments[0].Protected);
         Assert.True(manifest.Environments[1].Protected);
 
+        solution.UseLocalHost();
+        using var list = await RunJsonAsync(solution.Root, "list");
+        Assert.Equal("example", list.RootElement.GetProperty("pipelines")[0].GetString());
+        await VerifyPipelineAsync(solution.Root, "example", "example-01");
+
+        using var checkAll = await RunJsonAsync(solution.Root, "check", "--all");
+        Assert.True(checkAll.RootElement.GetProperty("succeeded").GetBoolean());
+        var entries = checkAll.RootElement.GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "dev", "prod" }, entries.Select(entry => entry.GetProperty("environment").GetString()).Order());
+        Assert.All(entries, entry =>
+        {
+            Assert.Equal("example", entry.GetProperty("pipeline").GetString());
+            Assert.True(entry.GetProperty("succeeded").GetBoolean());
+        });
+        using var prod = await RunJsonAsync(solution.Root, "show", "example", "--env", "prod");
+        Assert.Equal("example-prod-01", Assert.Single(prod.RootElement.GetProperty("targets").EnumerateArray())
+            .GetProperty("id").GetString());
+
         File.AppendAllText(solution.Host, "// Keep this without --force.\n");
         File.AppendAllText(solution.PathFor(".gitignore"), "local.txt\n");
         var refused = await RunFromAsync(solution.Root, ["init", "--json"]);
@@ -43,11 +61,6 @@ public sealed class CliScaffoldingTests
         using var forced = await RunJsonAsync(solution.Root, "init", "--force");
         Assert.DoesNotContain("Keep this", File.ReadAllText(solution.Host));
         Assert.Contains("local.txt", File.ReadAllLines(solution.PathFor(".gitignore")));
-
-        solution.UseLocalHost();
-        using var list = await RunJsonAsync(solution.Root, "list");
-        Assert.Equal("example", list.RootElement.GetProperty("pipelines")[0].GetString());
-        await VerifyPipelineAsync(solution.Root, "example");
     }
 
     [Fact]
@@ -56,6 +69,15 @@ public sealed class CliScaffoldingTests
         using var solution = new ScaffoldedSolution();
         using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
         var nested = solution.PathFor("projects/example");
+        File.AppendAllText(solution.PathFor("environments/dev.yaml"), """
+            targets:
+              - id: shared-01
+                address: 192.0.2.20
+                os: linux
+                variables:
+                  ip: 192.0.2.20
+                  fqdn: shared-01.example.com
+            """ + Environment.NewLine);
 
         using var billing = await RunJsonAsync(nested, "new", "project", "billing");
         Assert.True(File.Exists(solution.PathFor("projects/billing/pipeline.cs")));
@@ -76,7 +98,7 @@ public sealed class CliScaffoldingTests
 
         Assert.False(Directory.Exists(solution.PathFor("obj")));
         solution.UseLocalHost();
-        await VerifyPipelineAsync(nested, "billing");
+        await VerifyPipelineAsync(nested, "billing", "billing-01");
     }
 
     [Theory]
@@ -123,11 +145,16 @@ public sealed class CliScaffoldingTests
     {
         using var solution = new ScaffoldedSolution();
         Directory.CreateDirectory(solution.Root);
-        File.WriteAllText(solution.Manifest, "name: test\nprojects: [] # keep comment\n");
+        File.WriteAllText(solution.Manifest, "name: test\nenvironments: [dev.yaml]\nprojects: [] # keep comment\n");
+        File.WriteAllText(solution.PathFor("dev.yaml"), "name: dev\n");
 
         using var response = await RunJsonAsync(solution.Root, "new", "project", "null");
         Assert.Contains("projects: ['null'] # keep comment", File.ReadAllText(solution.Manifest));
-        Assert.Equal(["null"], new SolutionLoader().Load(solution.Manifest).PipelineProjects);
+        var manifest = new SolutionLoader().Load(solution.Manifest);
+        Assert.Equal(["null"], manifest.PipelineProjects);
+        var target = Assert.Single(Assert.Single(manifest.Environments).ProjectConfigs["null"].Targets);
+        Assert.Equal("null-01", target.Id);
+        Assert.Equal(["null"], target.Groups);
         Assert.True(File.Exists(solution.PathFor("projects/null/envs/dev.yaml")));
     }
 
@@ -309,11 +336,12 @@ public sealed class CliScaffoldingTests
         return JsonDocument.Parse(output.ToString());
     }
 
-    private static async Task VerifyPipelineAsync(string root, string pipeline)
+    private static async Task VerifyPipelineAsync(string root, string pipeline, string target)
     {
         using var shown = await RunJsonAsync(root, "show", pipeline);
         Assert.Equal(pipeline, shown.RootElement.GetProperty("pipeline").GetString());
-        Assert.Single(shown.RootElement.GetProperty("targets").EnumerateArray());
+        Assert.Equal(target, Assert.Single(shown.RootElement.GetProperty("targets").EnumerateArray())
+            .GetProperty("id").GetString());
         using var checkedResult = await RunJsonAsync(root, "check", pipeline, "--explain");
         Assert.True(checkedResult.RootElement.GetProperty("succeeded").GetBoolean());
         Assert.Contains(checkedResult.RootElement.GetProperty("provenance").EnumerateArray(),
