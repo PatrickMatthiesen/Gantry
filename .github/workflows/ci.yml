@@ -1,12 +1,129 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      linux_integration: ${{ steps.filter.outputs.linux_integration }}
+      windows_ssh_integration: ${{ steps.filter.outputs.windows_ssh_integration }}
+      windows_winrm_integration: ${{ steps.filter.outputs.windows_winrm_integration }}
+      winrm_package: ${{ steps.filter.outputs.winrm_package }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Detect changed areas
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          def emit(values):
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  for key, value in values.items():
+                      out.write(f"{key}={'true' if value else 'false'}\n")
+              print("Detected change gates:", values)
+
+          all_true = {
+              "code": True,
+              "linux_integration": True,
+              "windows_ssh_integration": True,
+              "windows_winrm_integration": True,
+              "winrm_package": True,
+          }
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_dispatch":
+              emit(all_true)
+              raise SystemExit(0)
+
+          if event == "pull_request":
+              base, head = os.environ["PR_BASE"], os.environ["PR_HEAD"]
+              diff_spec = f"{base}...{head}"
+          else:
+              base, head = os.environ["PUSH_BEFORE"], os.environ["HEAD_SHA"]
+              if not base or set(base) == {"0"}:
+                  emit(all_true)
+                  raise SystemExit(0)
+              check = subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], capture_output=True)
+              if check.returncode != 0:
+                  emit(all_true)
+                  raise SystemExit(0)
+              diff_spec = f"{base}..{head}"
+
+          files = [
+              line.strip()
+              for line in subprocess.check_output(["git", "diff", "--name-only", diff_spec], text=True).splitlines()
+              if line.strip()
+          ]
+          print("Changed files:", files)
+
+          docs_only_re = re.compile(r"^(docs/|.*\.md$|\.gitignore$)")
+          shared_build_re = re.compile(r"^(Gantry\.slnx|global\.json|Directory\.Build\.(props|targets)|\.github/workflows/ci\.yml)$")
+          shared_core_re = re.compile(r"^(src/Gantry\.(Core|Engine|Secrets)/|tests/Gantry\.IntegrationTests/)")
+
+          def any_match(patterns):
+              return any(any(p.search(f) for p in patterns) for f in files)
+
+          code = any(not docs_only_re.search(f) for f in files)
+          linux_integration = any_match([
+              shared_build_re,
+              shared_core_re,
+              re.compile(r"^src/Gantry\.Transport\.Ssh/"),
+              re.compile(r"^src/modules/Gantry\.Modules\.Apt/"),
+          ])
+          windows_ssh_integration = any_match([
+              shared_build_re,
+              shared_core_re,
+              re.compile(r"^src/Gantry\.Transport\.Ssh/"),
+              re.compile(r"^src/modules/Gantry\.Modules\.Windows/"),
+          ])
+          windows_winrm_integration = any_match([
+              shared_build_re,
+              shared_core_re,
+              re.compile(r"^src/Gantry\.Transport\.WinRm/"),
+          ])
+          winrm_package = any_match([
+              shared_build_re,
+              re.compile(r"^(src/Gantry\.Transport\.WinRm/|LICENSE$)"),
+          ])
+
+          emit({
+              "code": code,
+              "linux_integration": linux_integration,
+              "windows_ssh_integration": windows_ssh_integration,
+              "windows_winrm_integration": windows_winrm_integration,
+              "winrm_package": winrm_package,
+          })
+          PY
+
   unit-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -18,7 +135,7 @@ jobs:
           global-json-file: global.json
       - run: dotnet test tests/Gantry.Tests
       - name: Verify WinRM package contents
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.changes.outputs.winrm_package == 'true'
         shell: bash
         run: |
           dotnet pack src/Gantry.Transport.WinRm -c Release -o "$RUNNER_TEMP/gantry-winrm-package"
@@ -48,6 +165,8 @@ jobs:
           PY
 
   linux-integration:
+    needs: changes
+    if: needs.changes.outputs.linux_integration == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -58,6 +177,8 @@ jobs:
       - run: dotnet test tests/Gantry.IntegrationTests --filter "Category!=WindowsSsh&Category!=WindowsWinRm"
 
   windows-integration:
+    needs: changes
+    if: needs.changes.outputs.windows_ssh_integration == 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -104,6 +225,8 @@ jobs:
       - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsSsh"
 
   windows-winrm-integration:
+    needs: changes
+    if: needs.changes.outputs.windows_winrm_integration == 'true'
     runs-on: windows-latest
     timeout-minutes: 20
     env:
