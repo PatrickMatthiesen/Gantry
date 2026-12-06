@@ -1,0 +1,165 @@
+using System.Net;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Model;
+
+namespace Gantry.Transport.WinRm;
+
+/// <summary>The HTTP authentication scheme used over the validated TLS connection.</summary>
+public enum WinRmAuthentication
+{
+    Ntlm,
+    Negotiate,
+    Basic
+}
+
+/// <summary>Direct Windows WinRM transport over HTTPS on port 5986.</summary>
+public sealed class WinRmTargetTransport : ITargetTransport
+{
+    private readonly Func<TargetHost, Uri> _endpoint;
+    private readonly Func<TargetHost, Uri, HttpMessageHandler> _handler;
+
+    public WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
+        Func<TargetHost, NetworkCredential> credentials,
+        WinRmAuthentication authentication = WinRmAuthentication.Ntlm,
+        Func<TargetHost, string?>? certificateSha256 = null)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(credentials);
+        if (!Enum.IsDefined(authentication))
+            throw new ArgumentOutOfRangeException(nameof(authentication));
+
+        _endpoint = endpoint;
+        _handler = (target, uri) => CreateHandler(uri, credentials(target), authentication, certificateSha256?.Invoke(target));
+    }
+
+    internal WinRmTargetTransport(Func<TargetHost, Uri> endpoint, Func<TargetHost, HttpMessageHandler> handler)
+    {
+        ArgumentNullException.ThrowIfNull(endpoint);
+        ArgumentNullException.ThrowIfNull(handler);
+        _endpoint = endpoint;
+        _handler = (target, _) => handler(target);
+    }
+
+    internal static HttpClientHandler CreateHandler(Uri endpoint, NetworkCredential credentials,
+        WinRmAuthentication authentication, string? certificateSha256)
+    {
+        ValidateEndpoint(endpoint);
+        ArgumentNullException.ThrowIfNull(credentials);
+        if (ReferenceEquals(credentials, CredentialCache.DefaultNetworkCredentials) || string.IsNullOrWhiteSpace(credentials.UserName))
+            throw new ArgumentException("WinRM requires explicit credentials.", nameof(credentials));
+
+        var scheme = authentication switch
+        {
+            WinRmAuthentication.Ntlm => "NTLM",
+            WinRmAuthentication.Negotiate => "Negotiate",
+            WinRmAuthentication.Basic => "Basic",
+            _ => throw new ArgumentOutOfRangeException(nameof(authentication))
+        };
+
+        if (OperatingSystem.IsLinux() && authentication is WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate)
+            AppContext.SetSwitch("System.Net.Security.UseManagedNtlm", true);
+
+        byte[]? pin = null;
+        if (certificateSha256 is not null)
+        {
+            var hex = certificateSha256.Replace(":", "", StringComparison.Ordinal);
+            if (hex.Length != 64 || !hex.All(Uri.IsHexDigit))
+                throw new ArgumentException("WinRM certificate pin must be a SHA-256 hexadecimal digest.", nameof(certificateSha256));
+            pin = Convert.FromHexString(hex);
+        }
+
+        var cache = new CredentialCache();
+        var credential = new NetworkCredential(credentials.UserName, credentials.Password, credentials.Domain);
+        cache.Add(endpoint, scheme, credential);
+        // Windows WinRM can advertise Negotiate rather than a bare NTLM challenge.
+        // The same credential permits NTLM via SPNEGO. No Basic fallback is enabled.
+        if (authentication == WinRmAuthentication.Ntlm)
+            cache.Add(endpoint, "Negotiate", credential);
+        var handler = new HttpClientHandler
+        {
+            Credentials = new EndpointCredentials(endpoint, cache),
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = false,
+            PreAuthenticate = false
+        };
+
+        if (pin is not null)
+            handler.ServerCertificateCustomValidationCallback = (_, certificate, chain, errors) =>
+                ValidatePinnedCertificate(certificate, chain, errors, pin);
+
+        return handler;
+    }
+
+    // CredentialCache alone matches URI directory prefixes. Restrict the
+    // handler's credentials to the precise configured endpoint.
+    private sealed class EndpointCredentials(Uri endpoint, CredentialCache cache) : ICredentials
+    {
+        public NetworkCredential? GetCredential(Uri uri, string authType) =>
+            uri == endpoint ? cache.GetCredential(uri, authType) : null;
+    }
+
+    internal static bool ValidatePinnedCertificate(X509Certificate2? certificate, X509Chain? chain,
+        SslPolicyErrors errors, ReadOnlySpan<byte> pin)
+    {
+        if (certificate is null || (errors & ~SslPolicyErrors.RemoteCertificateChainErrors) != 0)
+            return false;
+
+        var now = DateTime.UtcNow;
+        if (now < certificate.NotBefore.ToUniversalTime() || now > certificate.NotAfter.ToUniversalTime())
+            return false;
+
+        // The explicit pin may replace an unknown trust anchor, but does not waive
+        // hostname, validity, usage or other certificate errors.
+        if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0 &&
+            (chain is null || chain.ChainStatus.Any(status =>
+                (status.Status & ~(X509ChainStatusFlags.UntrustedRoot | X509ChainStatusFlags.PartialChain)) != 0)))
+            return false;
+
+        return CryptographicOperations.FixedTimeEquals(certificate.GetCertHash(HashAlgorithmName.SHA256), pin);
+    }
+
+    private static void ValidateEndpoint(Uri? endpoint)
+    {
+        if (endpoint is null || !endpoint.IsAbsoluteUri || endpoint.Scheme != Uri.UriSchemeHttps ||
+            endpoint.Port != 5986 || string.IsNullOrEmpty(endpoint.Host) ||
+            endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0)
+            throw new NotSupportedException("WinRM requires an HTTPS endpoint on port 5986 without URL credentials, query or fragment.");
+    }
+
+    public async ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (target.Os != TargetOs.Windows || target.ResolvedProxy is not null || !string.IsNullOrEmpty(target.Proxy))
+            throw new NotSupportedException("WinRM supports direct Windows targets only.");
+
+        Uri endpoint;
+        try { endpoint = _endpoint(target); }
+        catch (Exception) { throw new IOException("Could not resolve the WinRM endpoint."); }
+        ValidateEndpoint(endpoint);
+
+        HttpClient CreateClient()
+        {
+            HttpMessageHandler handler;
+            try { handler = _handler(target, endpoint); }
+            catch (Exception) { throw new IOException("Could not configure WinRM authentication or TLS."); }
+            return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+        }
+
+        var session = new WinRmTargetSession(target, endpoint, CreateClient, OpenSessionAsync);
+        try
+        {
+            await session.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            return session;
+        }
+        catch
+        {
+            await session.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+}

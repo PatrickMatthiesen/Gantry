@@ -1,0 +1,260 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Core.Platform;
+using Gantry.Engine;
+using Gantry.IntegrationTests.Fixtures;
+using Gantry.Secrets;
+using Gantry.Transport.WinRm;
+using Xunit;
+
+namespace Gantry.IntegrationTests;
+
+[Trait("Category", "WindowsWinRm")]
+public sealed class WindowsWinRmIntegrationTests
+{
+    [WindowsWinRmFact]
+    public async Task RootAndChildStateFileTransferStagingBackupAndValidation()
+    {
+        var target = Target();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        var token = deadline.Token;
+        await using var session = await Transport().OpenSessionAsync(target, token);
+        Assert.True(await session.CheckElevationAsync(token));
+        await Run("$gantryTestValue = 'root'");
+        await using (var child = await session.OpenChildSessionAsync("child", cancellationToken: token))
+        {
+            var isolated = await child.ExecuteAsync(new ShellCommand("$null -eq $gantryTestValue"), token);
+            Assert.Equal("True", isolated.StandardOutput.Trim());
+            await child.ExecuteAsync(new ShellCommand("$gantryTestValue = 'child'"), token);
+            Assert.Equal("child", (await child.ExecuteAsync(new ShellCommand("$gantryTestValue"), token)).StandardOutput.Trim());
+        }
+        Assert.Equal("root", (await Run("$gantryTestValue")).StandardOutput.Trim());
+        var probe = await Run("[Console]::Error.Write('stderr-probe'); 'stdout-probe'");
+        Assert.Equal("stdout-probe", probe.StandardOutput.Trim());
+        Assert.Equal("stderr-probe", probe.StandardError.Trim());
+
+        var directory = (await Run("""
+            $testDirectory = New-Item -ItemType Directory -Path (Join-Path $env:ProgramData ('Gantry-winrm-' + [Guid]::NewGuid().ToString('N')))
+            $testDirectory.FullName
+            """)).StandardOutput.Trim();
+        var path = directory + @"\binary [test].bin";
+        try
+        {
+            await Run($$"""
+                $folderAcl = Get-Acl -LiteralPath {{Literal(directory)}}
+                $sid = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+                $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                    $sid, 'ReadAndExecute', 'ObjectInherit', 'None', 'Allow')
+                $folderAcl.AddAccessRule($rule)
+                Set-Acl -LiteralPath {{Literal(directory)}} -AclObject $folderAcl
+                """);
+            Assert.Null(await session.ReadFileAsync(path, token));
+            var original = "original"u8.ToArray();
+            await session.WriteFileAsync(path, original, token);
+            Assert.Equal(original, (await session.ReadFileAsync(path, token))!.Value.ToArray());
+
+            // Exceeds a single WSMan envelope even before base64/XML encoding.
+            var payload = new byte[350_017];
+            new Random(731).NextBytes(payload);
+            var stage = await session.GetFileStagePathAsync(path, Guid.NewGuid(), token);
+            try
+            {
+                await session.StageFileAsync(stage, payload, token);
+                Assert.Equal("False", await HasInheritedUsersRule(stage));
+                var valid = await session.ValidateStagedFileAsync(stage,
+                    "Get-Item -LiteralPath %s | ForEach-Object { if ($_.Length -ne 350017) { exit 9 } }", token);
+                Assert.Equal(0, valid.ExitCode);
+                var invalid = await session.ValidateStagedFileAsync(stage, "Get-Item -LiteralPath %s | Out-Null; exit 12", token);
+                Assert.Equal(12, invalid.ExitCode);
+                Assert.Equal(original, (await session.ReadFileAsync(path, token))!.Value.ToArray());
+                Assert.Equal(payload, (await session.ReadFileAsync(stage, token))!.Value.ToArray());
+                var revision = new FileRevision(Convert.ToHexString(SHA256.HashData(original)));
+                Assert.True(await session.PublishStagedFileAsync(stage, path, revision, cancellationToken: token, backup: true));
+            }
+            finally
+            {
+                await session.DeleteStagedFileAsync(stage, token);
+            }
+            Assert.Null(await session.StatAsync(stage, token));
+            Assert.Equal("True", await HasInheritedUsersRule(path));
+            Assert.Equal(payload, (await session.ReadFileAsync(path, token))!.Value.ToArray());
+            Assert.Equal(original, (await session.ReadFileAsync(path + ".bak", token))!.Value.ToArray());
+            Assert.Equal(payload.LongLength, (await session.StatAsync(path, token))!.Length);
+
+            using (var secret = await session.ReadSecretFileAsync(path, token))
+            {
+                Assert.NotNull(secret);
+                Assert.Equal(payload, secret.Bytes.ToArray());
+                var buffer = secret.Bytes;
+                secret.Dispose();
+                Assert.Equal(new byte[payload.Length], buffer.ToArray());
+            }
+
+            var directory2 = directory + @"\subfolder";
+            Assert.True(await session.EnsureDirectoryAsync(directory2, false, token));
+            Assert.Null(await session.StatAsync(directory2, token));
+            Assert.True(await session.EnsureDirectoryAsync(directory2, true, token));
+            Assert.False(await session.EnsureDirectoryAsync(directory2, true, token));
+            var link = directory + @"\link";
+            Assert.True(await session.EnsureSymlinkAsync(link, path, false, token));
+            Assert.Null(await session.StatAsync(link, token));
+            Assert.True(await session.EnsureSymlinkAsync(link, path, true, token));
+            Assert.Equal(RemoteFileKind.SymbolicLink, (await session.StatAsync(link, token))!.Kind);
+            Assert.False(await session.EnsureSymlinkAsync(link, path, true, token));
+            await Run($"Remove-Item -LiteralPath {Literal(link)} -Force");
+            var replacement = payload.AsMemory(0, 170_003);
+            await session.WriteFileAsync(path, replacement, token);
+            Assert.Equal(replacement.ToArray(), (await session.ReadFileAsync(path, token))!.Value.ToArray());
+            await session.DeleteFileAsync(path, token);
+            Assert.Null(await session.ReadFileAsync(path, token));
+        }
+        finally
+        {
+            await SshFixture.RunAsync(session, $"Remove-Item -LiteralPath {Literal(directory)} -Recurse -Force");
+        }
+
+        async Task<string> HasInheritedUsersRule(string file) =>
+            (await Run($$"""
+                $rules = (Get-Acl -LiteralPath {{Literal(file)}}).GetAccessRules($false, $true, [Security.Principal.SecurityIdentifier])
+                [bool]($rules | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-32-545' -and $_.AccessControlType -eq 'Allow' })
+                """)).StandardOutput.Trim();
+
+        async Task<CommandResult> Run(string script)
+        {
+            var result = await session.ExecuteAsync(new ShellCommand(script), token);
+            Assert.True(result.ExitCode == 0, result.StandardError);
+            return result;
+        }
+    }
+
+    [WindowsWinRmFact]
+    public async Task EngineWritesSecretWithProtectedAclAndRedactedDiagnostics()
+    {
+        const string secretKey = "fixture-reference";
+        const string value = "fixture-private-content";
+        var target = Target();
+        var transport = Transport();
+        await using var session = await transport.OpenSessionAsync(target);
+        var account = (await SshFixture.RunAsync(session, "[Security.Principal.WindowsIdentity]::GetCurrent().Name")).StandardOutput.Trim();
+        var sid = (await SshFixture.RunAsync(session, "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value")).StandardOutput.Trim();
+        var directory = (await SshFixture.RunAsync(session,
+            "(New-Item -ItemType Directory -Path (Join-Path $env:ProgramData ('Gantry-secret-' + [Guid]::NewGuid().ToString('N')))).FullName"))
+            .StandardOutput.Trim();
+        var path = directory + @"\credential";
+        try
+        {
+            var provider = new InMemorySecretProvider("fixture", new Dictionary<string, string> { [secretKey] = value });
+            var engine = new GantryEngine(transport, new CompositeSecretResolver([provider]));
+            var request = SshFixture.Request(target, "Write fixture secret", graph =>
+                graph.WriteSecretFile(graph.Platform.Windows(path), new SecretRef("fixture", secretKey),
+                    graph.Platform.Windows(new NtfsFileAccess([], [], [account, "SYSTEM"])), "Write credentials"));
+            request = request with
+            {
+                Environment = request.Environment with { SecretProviders = [new SecretProviderConfig("fixture", "custom")] }
+            };
+
+            var first = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(first);
+            Assert.Equal(StepOutcome.Changed, Assert.Single(first.Steps, step => step.Path[^1] == "Write credentials").Outcome);
+            using (var secret = await session.ReadSecretFileAsync(path))
+            {
+                Assert.NotNull(secret);
+                Assert.Equal(Encoding.UTF8.GetBytes(value), secret.Bytes.ToArray());
+            }
+
+            var acl = (await SshFixture.RunAsync(session, $$"""
+                $acl = Get-Acl -LiteralPath {{Literal(path)}}
+                $acl.AreAccessRulesProtected
+                $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) |
+                    Sort-Object { $_.IdentityReference.Value } |
+                    ForEach-Object { $_.IdentityReference.Value + ':' + $_.FileSystemRights + ':' + $_.AccessControlType }
+                """)).StandardOutput.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            Assert.Equal("True", acl[0]);
+            Assert.Equal(3, acl.Length);
+            Assert.Contains("S-1-5-18:FullControl:Allow", acl);
+            Assert.Contains(sid + ":FullControl:Allow", acl);
+
+            var second = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(second);
+            Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps, step => step.Path[^1] == "Write credentials").Outcome);
+            var report = JsonSerializer.Serialize(new { first, second });
+            Assert.DoesNotContain(value, report, StringComparison.Ordinal);
+            Assert.DoesNotContain(secretKey, report, StringComparison.Ordinal);
+            Assert.DoesNotContain(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))), report, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await SshFixture.RunAsync(session, $"Remove-Item -LiteralPath {Literal(directory)} -Recurse -Force");
+        }
+    }
+
+    [WindowsWinRmFact]
+    public async Task Win32ServiceEnsureUpdatesStartupTypeAndIsIdempotent()
+    {
+        var target = Target();
+        var transport = Transport();
+        await using var session = await transport.OpenSessionAsync(target);
+        var name = "Gantry-test-" + Guid.NewGuid().ToString("N");
+        await SshFixture.RunAsync(session, $"New-Service -Name '{name}' -BinaryPathName \"$env:SystemRoot\\System32\\cmd.exe\" -StartupType Manual | Out-Null");
+        try
+        {
+            var request = SshFixture.Request(target, "Ensure Windows SCM settings", graph =>
+            {
+                var service = graph.Platform.Windows(new WindowsServiceSpec(name, null, WindowsServiceStartupType.Disabled));
+                graph.Assert(graph.Compute(graph.ReadService(service), state => state == ServiceState.Stopped));
+                graph.ServiceEnsure(service, ServiceState.Stopped, name: "Ensure service");
+                graph.ServiceAction(service, ServiceAction.Stop, "Stop service");
+            });
+            var engine = SshFixture.Engine(transport);
+            var first = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(first);
+            Assert.Equal(StepOutcome.Changed, Assert.Single(first.Steps, step => step.Path[^1] == "Ensure service").Outcome);
+            var startMode = await SshFixture.RunAsync(session, $"(Get-CimInstance Win32_Service -Filter \"Name = '{name}'\").StartMode");
+            Assert.Equal("Disabled", startMode.StandardOutput.Trim());
+
+            var second = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(second);
+            Assert.Equal(StepOutcome.Unchanged, Assert.Single(second.Steps, step => step.Path[^1] == "Ensure service").Outcome);
+        }
+        finally
+        {
+            await SshFixture.RunAsync(session, $"sc.exe delete '{name}'; if ($LASTEXITCODE -ne 0) {{ throw 'Could not delete fixture service' }}");
+        }
+    }
+
+    private static string Literal(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
+
+    private static TargetHost Target() =>
+        new("windows-winrm", "localhost", TargetOs.Windows)
+        {
+            User = Setting("USER"),
+            Elevate = true
+        };
+
+    private static WinRmTargetTransport Transport() => new(
+        _ => new Uri("https://localhost:5986/wsman"),
+        _ => new NetworkCredential(Setting("USER"), Setting("PASSWORD"), Setting("DOMAIN")),
+        WinRmAuthentication.Ntlm, _ => Setting("CERT_SHA256"));
+
+    private static string Setting(string name) =>
+        Environment.GetEnvironmentVariable("GANTRY_TEST_WINRM_" + name) is { Length: > 0 } value
+            ? value
+            : throw new InvalidOperationException("Missing GANTRY_TEST_WINRM_" + name + ".");
+}
+
+internal sealed class WindowsWinRmFactAttribute : FactAttribute
+{
+    public WindowsWinRmFactAttribute()
+    {
+        // In the dedicated CI job, missing setup must fail tests rather than skip them.
+        if (Environment.GetEnvironmentVariable("GANTRY_TEST_WINRM_REQUIRED") != "1" &&
+            new[] { "USER", "PASSWORD", "DOMAIN", "CERT_SHA256" }.Any(name =>
+                string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("GANTRY_TEST_WINRM_" + name))))
+            Skip = "Set GANTRY_TEST_WINRM_USER, PASSWORD, DOMAIN and CERT_SHA256 for an authenticated local HTTPS WinRM listener.";
+    }
+}

@@ -1,7 +1,7 @@
 using System.Text;
 using Gantry.Core.Ir;
 
-namespace Gantry.Transport.Ssh;
+namespace Gantry.Core.Platform;
 
 internal static class ShellProtocol
 {

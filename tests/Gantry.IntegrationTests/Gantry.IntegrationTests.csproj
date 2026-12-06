@@ -6,6 +6,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Gantry.Core/Gantry.Core.csproj" />
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
+    <ProjectReference Include="../../src/Gantry.Transport.WinRm/Gantry.Transport.WinRm.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../../src/Gantry.Engine/Gantry.Engine.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />

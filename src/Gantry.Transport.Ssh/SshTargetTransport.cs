@@ -1,6 +1,7 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 

@@ -1,7 +1,7 @@
-using System.Text;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
+using Gantry.Transport.Shared;
 
 namespace Gantry.Transport.Ssh;
 
@@ -68,36 +68,7 @@ public sealed partial class SshTargetSession
             return new ShellCommand($"sh -e -c {ShellProtocol.QuoteSh(script)}", environment);
         }
 
-        var body = template.Replace("%s", "$env:" + variable, StringComparison.Ordinal);
-        var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes($$"""
-            $ErrorActionPreference = 'Stop'
-            $PSNativeCommandUseErrorActionPreference = $true
-            $global:LASTEXITCODE = 0
-            try {
-                & {
-                {{body}}
-                }
-                $success = $?
-            } catch {
-                if ($_.Exception.GetType().Name -eq 'NativeCommandExitException') { exit $LASTEXITCODE }
-                throw
-            }
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            if (!$success) { exit 1 }
-            exit 0
-            """));
-        return new ShellCommand(WindowsScript($$"""
-            $executable = if ([IO.Path]::DirectorySeparatorChar -eq '/') { 'pwsh' }
-                elseif ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
-            # The child is authoritative for validation status. Route its diagnostic stderr
-            # as text so the generic shell framing does not turn diagnostics into failure.
-            $ErrorActionPreference = 'Continue'
-            $PSNativeCommandUseErrorActionPreference = $false
-            $global:LASTEXITCODE = $null
-            & ([IO.Path]::Combine($PSHOME, $executable)) -NoLogo -NoProfile -NonInteractive -EncodedCommand '{{encoded}}' 2>&1 |
-                ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { $_.ToString() } else { $_ } }
-            if ($null -eq $LASTEXITCODE) { throw 'Could not launch the validator.' }
-            """), environment);
+        return WindowsFileCommands.ValidationCommand(path, template);
     }
 
     // Walk one component at a time. realpath -ms is lexical, unlike realpath's default.
@@ -190,73 +161,10 @@ public sealed partial class SshTargetSession
         )
         """);
 
-    private const string WindowsDirectoryWalk = """
-        function Find-GantryItem([string] $path) {
-            try { Get-Item -LiteralPath $path -Force }
-            catch [Management.Automation.ItemNotFoundException] {}
-        }
-        function Walk-GantryDirectory([string] $path, [bool] $apply) {
-            $root = [IO.Path]::GetPathRoot($path)
-            $current = $root
-            $changed = $false
-            $components = @($path.Substring($root.Length).Split([char]'\') | Where-Object { $_ })
-            foreach ($component in @('') + $components) {
-                if ($component) { $current = [IO.Path]::Combine($current, $component) }
-                $item = Find-GantryItem $current
-                if ($null -eq $item) {
-                    $changed = $true
-                    if (!$apply) { return $true }
-                    [void][IO.Directory]::CreateDirectory($current)
-                    $item = Find-GantryItem $current
-                }
-                if ($null -eq $item -or !$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    throw 'The path must name a directory without reparse points.'
-                }
-            }
-            return $changed
-        }
-        """;
-
-    internal static ShellCommand WindowsDirectoryCommand(string path, bool apply) => new(WindowsScript($$"""
-        {{WindowsPathGuard}}
-        {{WindowsDirectoryWalk}}
-        $path = Get-GantryFullPath {{path}}
-        if (Walk-GantryDirectory $path ${{(apply ? "true" : "false")}}) { 'changed' } else { 'unchanged' }
-        """));
+    internal static ShellCommand WindowsDirectoryCommand(string path, bool apply) =>
+        WindowsFileCommands.WindowsDirectoryCommand(path, apply);
 
     internal static ShellCommand WindowsSymlinkCommand(string path, string target, bool apply,
-        bool allowMissingParent = false)
-    {
-        if (target.Any(char.IsControl))
-            throw new ArgumentException("A Windows symbolic link target cannot contain control characters.", nameof(target));
-        return new(WindowsScript($$"""
-            {{WindowsPathGuard}}
-            {{WindowsDirectoryWalk}}
-            $path = Get-GantryFullPath {{path}}
-            $parent = [IO.Path]::GetDirectoryName($path)
-            $target = {{ShellProtocol.QuotePowerShell(target)}}
-            if (Walk-GantryDirectory $parent $false) {
-                {{(!apply && allowMissingParent ? "'changed'; return" : "$global:LASTEXITCODE = 47; return")}}
-            }
-            $item = Find-GantryItem $path
-            if ($null -ne $item) {
-                if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.LinkType -ne 'SymbolicLink') {
-                    throw 'The path must name a symbolic link.'
-                }
-                $actual = if ($null -ne $item.LinkTarget) { $item.LinkTarget } else { [string]$item.Target }
-                if ([string]::Equals($actual, $target, [StringComparison]::Ordinal)) { 'unchanged'; return }
-                $global:LASTEXITCODE = 48
-                return
-            }
-            {{(apply ? WindowsCreateSymlink : "")}}
-            'changed'
-            """));
-    }
-
-    private static string WindowsCreateSymlink => $$"""
-        {{WindowsNativeFile}}
-        $directoryTarget = if ([IO.Path]::IsPathRooted($target)) { $target } else { [IO.Path]::Combine($parent, $target) }
-        $isDirectory = [IO.Directory]::Exists($directoryTarget) -or $target.EndsWith('\')
-        [Gantry.AtomicFile]::CreateLink($path, $target, $isDirectory)
-        """;
+        bool allowMissingParent = false) =>
+        WindowsFileCommands.WindowsSymlinkCommand(path, target, apply, allowMissingParent);
 }

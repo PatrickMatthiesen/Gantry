@@ -17,6 +17,35 @@ jobs:
         with:
           global-json-file: global.json
       - run: dotnet test tests/Gantry.Tests
+      - name: Verify WinRM package contents
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dotnet pack src/Gantry.Transport.WinRm -c Release -o "$RUNNER_TEMP/gantry-winrm-package"
+          python3 - "$RUNNER_TEMP/gantry-winrm-package" <<'PY'
+          import pathlib
+          import sys
+          import xml.etree.ElementTree as ET
+          import zipfile
+
+          package, = pathlib.Path(sys.argv[1]).glob("Gantry.Transport.WinRm.*.nupkg")
+          with zipfile.ZipFile(package) as archive:
+              names = archive.namelist()
+              assert "LICENSE" in names, names
+              assert "licenses/PSWSMan/LICENSE" in names, names
+              assert "licenses/PSWSMan/NOTICE.md" in names, names
+              assert b"MIT License" in archive.read("licenses/PSWSMan/LICENSE")
+              assemblies = [name for name in names if name.endswith(".dll")]
+              assert assemblies == ["lib/net11.0/Gantry.Transport.WinRm.dll"], assemblies
+              assert not any(
+                  name.startswith("runtimes/") or name.lower().endswith((".so", ".dylib", ".exe", ".a", ".lib"))
+                  for name in names
+              ), names
+              nuspec, = [name for name in names if name.endswith(".nuspec")]
+              dependencies = {node.attrib["id"] for node in ET.fromstring(archive.read(nuspec)).iter()
+                              if node.tag.rsplit("}", 1)[-1] == "dependency"}
+              assert dependencies == {"Gantry.Core"}, dependencies
+          PY
 
   linux-integration:
     runs-on: ubuntu-latest
@@ -26,7 +55,7 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
-      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category!=WindowsSsh"
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category!=WindowsSsh&Category!=WindowsWinRm"
 
   windows-integration:
     runs-on: windows-latest
@@ -73,3 +102,77 @@ jobs:
           "GANTRY_TEST_WIN_KEY=$identity" >> $env:GITHUB_ENV
           "GANTRY_TEST_WIN_HOSTKEY=$fingerprint" >> $env:GITHUB_ENV
       - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsSsh"
+
+  windows-winrm-integration:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GANTRY_TEST_WINRM_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - name: Configure loopback-only authenticated WinRM HTTPS
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Start-Service WinRM
+
+          # Remove any inherited listeners. Do not enable HTTP, Basic, CredSSP,
+          # unencrypted messages, TrustedHosts or a machine-wide UAC exemption.
+          Get-ChildItem WSMan:\localhost\Listener | Remove-Item -Recurse -Force
+          Set-Item WSMan:\localhost\Service\AllowUnencrypted -Value $false
+          Set-Item WSMan:\localhost\Service\Auth\Basic -Value $false
+          Set-Item WSMan:\localhost\Service\Auth\CredSSP -Value $false
+          Set-Item WSMan:\localhost\Service\Auth\Negotiate -Value $true
+          Set-Item WSMan:\localhost\Service\IPv4Filter -Value '127.0.0.1'
+          Set-Item WSMan:\localhost\Service\IPv6Filter -Value ''
+          Get-NetFirewallRule -Name 'WINRM*' | Disable-NetFirewallRule
+          New-NetFirewallRule -Name 'GantryWinRmLoopback' -DisplayName 'Gantry WinRM loopback' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 5986 -LocalAddress 127.0.0.1 -RemoteAddress 127.0.0.1 | Out-Null
+
+          $certificate = New-SelfSignedCertificate -Type SSLServerAuthentication -DnsName localhost `
+            -CertStoreLocation Cert:\LocalMachine\My -NotAfter (Get-Date).AddHours(2)
+          "GANTRY_TEST_WINRM_CERT_THUMBPRINT=$($certificate.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $hasher = [Security.Cryptography.SHA256]::Create()
+          try { $sha256 = [BitConverter]::ToString($hasher.ComputeHash($certificate.RawData)).Replace('-', '') }
+          finally { $hasher.Dispose() }
+          New-Item WSMan:\localhost\Listener -Address 'IP:127.0.0.1' -Transport HTTPS -Hostname localhost -CertificateThumbPrint $certificate.Thumbprint -Force | Out-Null
+          Restart-Service WinRM
+          $listeners = @(Get-ChildItem WSMan:\localhost\Listener)
+          if ($listeners.Count -ne 1) { throw 'Expected exactly one WinRM listener.' }
+          $properties = Get-ChildItem ("WSMan:\localhost\Listener\" + $listeners[0].Name)
+          if (($properties | Where-Object Name -eq 'Transport').Value -ne 'HTTPS') { throw 'Expected HTTPS.' }
+          $addresses = @(($properties | Where-Object Name -eq 'ListeningOn').Value)
+          if ($addresses.Count -ne 1 -or $addresses[0] -ne '127.0.0.1') { throw 'WinRM must listen on loopback only.' }
+
+          # The built-in administrator has a full local token over NTLM without
+          # weakening the remote UAC policy for any other account.
+          $administrator = Get-LocalUser | Where-Object { $_.SID.Value -like '*-500' }
+          if ($administrator.Enabled) { throw 'Expected a disabled built-in administrator on the ephemeral runner.' }
+          $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+          $bytes = New-Object byte[] 32
+          try { $random.GetBytes($bytes) }
+          finally { $random.Dispose() }
+          $password = 'Gantry!aA1' + [Convert]::ToBase64String($bytes)
+          Write-Output "::add-mask::$password"
+          "GANTRY_TEST_WINRM_USER=$($administrator.Name)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Set-LocalUser -Name $administrator.Name -Password (ConvertTo-SecureString $password -AsPlainText -Force)
+          Enable-LocalUser -Name $administrator.Name
+          "GANTRY_TEST_WINRM_PASSWORD=$password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GANTRY_TEST_WINRM_DOMAIN=$env:COMPUTERNAME" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "GANTRY_TEST_WINRM_CERT_SHA256=$sha256" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - run: dotnet test tests/Gantry.IntegrationTests --filter "Category=WindowsWinRm"
+      - name: Remove test listener and disable ephemeral credentials
+        if: always()
+        shell: powershell
+        run: |
+          if ($env:GANTRY_TEST_WINRM_USER) {
+            Disable-LocalUser -Name $env:GANTRY_TEST_WINRM_USER
+          }
+          Get-ChildItem WSMan:\localhost\Listener -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+          Remove-NetFirewallRule -Name 'GantryWinRmLoopback' -ErrorAction SilentlyContinue
+          if ($env:GANTRY_TEST_WINRM_CERT_THUMBPRINT) {
+            Remove-Item "Cert:\LocalMachine\My\$env:GANTRY_TEST_WINRM_CERT_THUMBPRINT" -ErrorAction SilentlyContinue
+          }
+          Stop-Service WinRM -ErrorAction SilentlyContinue
