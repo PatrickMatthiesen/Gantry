@@ -4,6 +4,7 @@
   <Project Path="src/Gantry.Transport.WinRm/Gantry.Transport.WinRm.csproj" />
   <Project Path="src/Gantry.Secrets/Gantry.Secrets.csproj" />
   <Project Path="src/modules/Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />
+  <Project Path="src/modules/Gantry.Modules.Docker/Gantry.Modules.Docker.csproj" />
   <Project Path="src/modules/Gantry.Secrets.CyberArk/Gantry.Secrets.CyberArk.csproj" />
   <Project Path="src/modules/Gantry.Modules.Windows/Gantry.Modules.Windows.csproj" />
   <Project Path="src/Gantry.Engine/Gantry.Engine.csproj" />
