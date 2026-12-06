@@ -162,8 +162,8 @@ internal sealed partial class PipelineRun
         var plan = node.Evaluate(probeResult, values);
         var summary = node.Redacted || _suppressSummaries || plan.Summary is null
             ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
-        var changed = plan.Changed;
-        if (!Planning && changed)
+        var change = new ChangeResult(plan.Changed);
+        if (!Planning && change.Changed)
         {
             var apply = node.BuildApply(plan.State, values);
             if (!PipelineChecker.ValidReconcileCommand(apply))
@@ -171,11 +171,11 @@ internal sealed partial class PipelineRun
             var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
                 "The reconcile apply command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
             if (node.Result is { } map)
-                changed = (map(result) ?? throw new StepException("RECONCILE_RESULT",
-                    "The reconcile result callback returned no change result.")).Changed;
+                change = map(result) ?? throw new StepException("RECONCILE_RESULT",
+                    "The reconcile result callback returned no change result.");
         }
 
-        return SetChange(host, node.Output, changed) with { Summary = summary };
+        return SetChange(host, node.Output, change) with { Summary = summary };
     }
 
     private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
@@ -886,13 +886,16 @@ internal sealed partial class PipelineRun
         return result;
     }
 
-    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed)
+    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed) =>
+        SetChange(host, output, new ChangeResult(changed));
+
+    private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, ChangeResult change)
     {
         if (Planning)
             host.Defer(output);
         else
-            host.Set(output, new ChangeResult(changed));
-        return changed ? OperationResult.Change : OperationResult.NoChange;
+            host.Set(output, change);
+        return change.Changed ? OperationResult.Change : OperationResult.NoChange;
     }
 
     private static void MarkMutation(IrNode node, HostContext host, bool potentiallyChanged = true, bool knownDirectory = false)

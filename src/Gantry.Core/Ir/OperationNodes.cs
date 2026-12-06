@@ -43,7 +43,11 @@ public enum ServiceAction
     RestoreIfStoppedByRun
 }
 
-public sealed record ChangeResult(bool Changed);
+public sealed record ChangeResult(bool Changed)
+{
+    /// <summary>Whether this operation reported that a reboot is required.</summary>
+    public bool RebootRequired { get; init; }
+}
 
 public sealed record ReadFileNode(
     string Name,
