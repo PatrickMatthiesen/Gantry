@@ -83,7 +83,12 @@ public sealed class CliScaffoldingTests
         Assert.True(File.Exists(solution.PathFor("projects/billing/pipeline.cs")));
         Assert.True(File.Exists(solution.PathFor("projects/billing/config.yaml")));
         Assert.True(File.Exists(solution.PathFor("projects/billing/envs/dev.yaml")));
+        Assert.True(File.Exists(solution.PathFor("projects/billing/envs/prod.yaml")));
         Assert.Contains("projects: [example, billing]", File.ReadAllText(solution.Manifest));
+
+        var repeated = await RunFromAsync(nested, ["new", "project", "billing", "--json"]);
+        Assert.Equal(1, repeated.ExitCode);
+        Assert.Contains("--force", repeated.Output);
 
         using var reapply = await RunJsonAsync(nested, "new", "project", "billing", "--force");
         var registration = """.AddPipeline("billing", BillingProject.Build, project: "billing")""";
@@ -99,6 +104,18 @@ public sealed class CliScaffoldingTests
         Assert.False(Directory.Exists(solution.PathFor("obj")));
         solution.UseLocalHost();
         await VerifyPipelineAsync(nested, "billing", "billing-01");
+
+        using var checkAll = await RunJsonAsync(solution.Root, "check", "--all");
+        Assert.True(checkAll.RootElement.GetProperty("succeeded").GetBoolean());
+        var entries = checkAll.RootElement.GetProperty("results").EnumerateArray().ToArray();
+        Assert.Equal(new[] { ("billing", "dev"), ("billing", "prod"), ("example", "dev"), ("example", "prod") },
+            entries.Select(entry => (entry.GetProperty("pipeline").GetString()!, entry.GetProperty("environment").GetString()!)).Order());
+        Assert.All(entries, entry =>
+        {
+            Assert.True(entry.GetProperty("succeeded").GetBoolean());
+            Assert.DoesNotContain(entry.GetProperty("diagnostics").EnumerateArray(),
+                diagnostic => diagnostic.GetProperty("severity").GetString() == "error");
+        });
     }
 
     [Theory]
@@ -119,25 +136,130 @@ public sealed class CliScaffoldingTests
     }
 
     [Fact]
-    public async Task NewProjectPreservesBlockListAndUsesFirstInventoryWithoutDefault()
+    public async Task NewProjectPreservesBlockListAndUsesInventoryFilenamesWithoutDefault()
     {
         using var solution = new ScaffoldedSolution();
         Directory.CreateDirectory(solution.Root);
         File.WriteAllText(solution.Manifest, """
             name: test
-            environments: [staging.yaml]
+            environments: [staging.yaml, production]
             projects: # keep list comment
               - existing # keep project comment
             defaults: { shared: true }
             """.ReplaceLineEndings("\r\n"));
         File.WriteAllText(solution.PathFor("staging.yaml"), "name: display-name\n");
+        Directory.CreateDirectory(solution.PathFor("production"));
+        File.WriteAllText(solution.PathFor("production/env.yaml"), "name: another-display-name\n");
 
         using var response = await RunJsonAsync(solution.Root, "new", "project", "BillingApi");
         Assert.True(File.Exists(solution.PathFor("projects/billing-api/envs/staging.yaml")));
+        Assert.True(File.Exists(solution.PathFor("projects/billing-api/envs/production.yaml")));
+        Assert.False(File.Exists(solution.PathFor("projects/billing-api/envs/display-name.yaml")));
+        Assert.False(File.Exists(solution.PathFor("projects/billing-api/envs/another-display-name.yaml")));
+        Assert.All(new SolutionLoader().Load(solution.Manifest).Environments, environment =>
+        {
+            var target = Assert.Single(environment.ProjectConfigs["billing-api"].Targets);
+            Assert.Equal(["billing-api"], target.Groups);
+        });
         Assert.Contains("  - existing # keep project comment\r\n  - billing-api\r\ndefaults:", File.ReadAllText(solution.Manifest));
         var steps = response.RootElement.GetProperty("result").GetProperty("nextSteps");
         Assert.Contains(""".AddPipeline("billing-api", BillingApiProject.Build, project: "billing-api")""",
             steps[0].GetString());
+    }
+
+    [Fact]
+    public async Task NewProjectUsesDevOverlayWhenNoEnvironmentsExist()
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.Root);
+        File.WriteAllText(solution.Manifest, "name: test\n");
+
+        using var response = await RunJsonAsync(solution.Root, "new", "project", "billing");
+        Assert.True(File.Exists(solution.PathFor("projects/billing/envs/dev.yaml")));
+    }
+
+    [Theory]
+    [InlineData("environments/dev.yaml", false)]
+    [InlineData("projects/example/envs/prod.yaml", false)]
+    [InlineData("projects/example/envs/prod.yaml", true)]
+    public async Task NewProjectRejectsGroupCollisionsWithoutChangingFiles(string collisionFile, bool existingProject)
+    {
+        using var solution = new ScaffoldedSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
+        if (existingProject)
+        {
+            using var billing = await RunJsonAsync(solution.Root, "new", "project", "billing");
+            File.AppendAllText(solution.PathFor("projects/billing/pipeline.cs"), "// Preserve customized pipeline\n");
+        }
+
+        var path = solution.PathFor(collisionFile);
+        if (collisionFile == "environments/dev.yaml")
+        {
+            File.AppendAllText(path, """
+                targets:
+                  - id: shared-01
+                    address: 192.0.2.20
+                    os: linux
+                    groups: [billing]
+                    variables:
+                      ip: 192.0.2.20
+                      fqdn: shared-01.example.com
+                """ + Environment.NewLine);
+        }
+        else
+        {
+            File.WriteAllText(path, File.ReadAllText(path).Replace("groups: [example]", "groups: [example, billing]"));
+        }
+
+        var before = Directory.GetFiles(solution.Root, "*", SearchOption.AllDirectories)
+            .ToDictionary(file => file, File.ReadAllText);
+        foreach (var force in existingProject ? new[] { true } : new[] { false, true })
+        {
+            string[] args = force ? ["new", "project", "billing", "--force", "--json"] : ["new", "project", "billing", "--json"];
+            var result = await RunFromAsync(solution.Root, args);
+            Assert.Equal(1, result.ExitCode);
+            using var json = JsonDocument.Parse(result.Output);
+            Assert.False(json.RootElement.GetProperty("success").GetBoolean());
+            var error = json.RootElement.GetProperty("error").GetString()!;
+            Assert.Contains("group", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("billing", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("choose another project name", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(existingProject, Directory.Exists(solution.PathFor("projects/billing")));
+            Assert.Equal(before.Keys.Order(), Directory.GetFiles(solution.Root, "*", SearchOption.AllDirectories).Order());
+            Assert.All(before, file => Assert.Equal(file.Value, File.ReadAllText(file.Key)));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NewProjectForceRejectsCollisionInLegacyProject(bool partialProject)
+    {
+        using var solution = new ScaffoldedSolution();
+        Directory.CreateDirectory(solution.PathFor("environments/prod/billing"));
+        File.WriteAllText(solution.Manifest, "name: test\nenvironments: [environments/prod]\n");
+        File.WriteAllText(solution.PathFor("environments/prod/env.yaml"), "name: prod\n");
+        File.WriteAllText(solution.PathFor("environments/prod/billing/config.yaml"), """
+            targets:
+              - id: legacy-01
+                address: 192.0.2.20
+                os: linux
+                groups: [billing]
+            """);
+        if (partialProject)
+        {
+            Directory.CreateDirectory(solution.PathFor("projects/billing/envs"));
+            File.WriteAllText(solution.PathFor("projects/billing/envs/dev.yaml"), "inputs: {}\n");
+        }
+
+        var before = Directory.GetFiles(solution.Root, "*", SearchOption.AllDirectories)
+            .ToDictionary(file => file, File.ReadAllText);
+        var result = await RunFromAsync(solution.Root, ["new", "project", "billing", "--force", "--json"]);
+        Assert.Equal(1, result.ExitCode);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert.Contains("Group 'billing' is already used by existing targets", json.RootElement.GetProperty("error").GetString());
+        Assert.Equal(before.Keys.Order(), Directory.GetFiles(solution.Root, "*", SearchOption.AllDirectories).Order());
+        Assert.All(before, file => Assert.Equal(file.Value, File.ReadAllText(file.Key)));
     }
 
     [Fact]
