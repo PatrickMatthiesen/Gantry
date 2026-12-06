@@ -33,18 +33,26 @@ public static class LinuxAccountExtensions
             result: result => Verify(DecideGroup(group, state, gid, system, result with { StandardError = "" })));
     }
 
+    /// <summary>Ensures a Linux user using the original account creation defaults.</summary>
+    public static ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user,
+        LinuxResourceState state, int? uid, string? primaryGroup, IEnumerable<string>? groups,
+        string? home, string? shell, string? comment, bool system, string? name) =>
+        EnsureLinuxUser(builder, user, state, uid, primaryGroup, groups, home, shell, comment, system, name, createHome: null);
+
     /// <summary>Ensures a Linux user exists with the specified account attributes, or is absent.</summary>
     /// <remarks>Requires the Linux getent, GNU id and shadow account administration tools and sufficient privileges.
     /// Null attributes leave the corresponding fields unmanaged. Groups is the exact supplementary group set
     /// apart from the primary group; an empty collection clears supplementary groups. The system flag is used
-    /// only during creation. Home specifies the account's home path, not directory contents, and changes do not
+    /// only during creation. The createHome flag requests home directory creation when true, prevents creation
+    /// when false, and uses the target's useradd default when null. It has no effect on existing users and requires
+    /// Present state when specified. Home specifies the account's home path, not directory contents, and changes do not
     /// move files. Removing a user preserves the home directory. UID and group changes do not reconcile arbitrary
     /// file ownership. Mutations manage local accounts only. Account creation uses the target's useradd defaults
     /// for unspecified attributes.</remarks>
     public static ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user,
         LinuxResourceState state = LinuxResourceState.Present, int? uid = null, string? primaryGroup = null,
         IEnumerable<string>? groups = null, string? home = null, string? shell = null, string? comment = null,
-        bool system = false, string? name = null)
+        bool system = false, string? name = null, bool? createHome = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ValidateName(user, nameof(user));
@@ -61,12 +69,13 @@ public static class LinuxAccountExtensions
         ValidatePath(shell, nameof(shell));
         ValidateField(comment, nameof(comment));
         if (state == LinuxResourceState.Absent && (uid is not null || primaryGroup is not null ||
-            supplementary is not null || home is not null || shell is not null || comment is not null || system))
+            supplementary is not null || home is not null || shell is not null || comment is not null || system ||
+            createHome is not null))
             throw new ArgumentException("User attributes require Present state.", nameof(state));
 
         var probe = Snapshot("passwd", user, primaryGroup is not null || supplementary is not null,
             supplementary is not null);
-        var request = new UserRequest(user, state, uid, primaryGroup, supplementary, home, shell, comment, system);
+        var request = new UserRequest(user, state, uid, primaryGroup, supplementary, home, shell, comment, system, createHome);
         return builder.Reconcile<string?>(
             kind: "linux-user",
             name: name ?? $"Ensure Linux user {user} {state}",
@@ -131,7 +140,8 @@ public static class LinuxAccountExtensions
             var groups = request.Groups?.Where(group => group != request.PrimaryGroup).ToArray();
             var createOptions = (request.System ? " -r" : "") + IdOption("-u", request.Uid) +
                 Option("-g", request.PrimaryGroup) + GroupsOption(groups) + Option("-d", request.Home) +
-                Option("-s", request.Shell) + Option("-c", request.Comment);
+                Option("-s", request.Shell) + Option("-c", request.Comment) +
+                (request.CreateHome switch { true => " -m", false => " -M", null => "" });
             return Changed($"useradd{createOptions} -- {Quote(request.User)}", $"Create user {request.User}.");
         }
 
@@ -271,5 +281,5 @@ public static class LinuxAccountExtensions
     }
 
     private sealed record UserRequest(string User, LinuxResourceState State, int? Uid, string? PrimaryGroup,
-        string[]? Groups, string? Home, string? Shell, string? Comment, bool System);
+        string[]? Groups, string? Home, string? Shell, string? Comment, bool System, bool? CreateHome);
 }

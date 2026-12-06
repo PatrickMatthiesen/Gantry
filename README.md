@@ -225,19 +225,19 @@ using Gantry.Modules.Linux;
 
 // Inside a Linux target scope:
 scope.EnsureLinuxGroup("reporting");
-scope.EnsureLinuxUser("reporter", primaryGroup: "reporting", home: "/home/reporter");
+scope.EnsureLinuxUser("reporter", primaryGroup: "reporting", home: "/home/reporter", createHome: true);
 scope.EnsureCronJob("report_check", "15 3 * * *", "reporter", "/usr/bin/true");
 scope.EnsureSystemdTimer("report_check", "/usr/bin/true", "daily");
 scope.EnsureCronJob("old_report_check", state: LinuxResourceState.Absent);
 ```
 
-Unspecified account attributes are left unmanaged on existing accounts. A supplied supplementary group list replaces the existing supplementary groups. `system: true` applies on creation only. User removal preserves the home directory, and setting a different home path does not move files. Account ID changes do not migrate arbitrary file ownership.
+Unspecified account attributes are left unmanaged on existing accounts. A supplied supplementary group list replaces the existing supplementary groups. `system: true` applies on creation only. Set `createHome: true` or `createHome: false` to explicitly create or omit the home directory on account creation. The default uses the target's `useradd` defaults. User removal preserves the home directory, and setting a different home path does not move files. Account ID changes do not migrate arbitrary file ownership.
 
-`EnsureAuthorizedKeys(user, group, homePath, keys)` manages the complete `authorized_keys` file. Supply an explicit list of bare public keys. An empty list intentionally removes all entries. Key validation checks the encoded public key structure but cannot confirm that a corresponding private key exists. Run it through a target session that trusts the entire destination path, typically a session authenticated as the home directory owner. Gantry rejects unsafe staging paths in another account's home directory. Do not bypass this check by changing permissions on the home directory. Use an independent authorized session for system-wide administration.
+`EnsureAuthorizedKeys(user, group, homePath, keys)` manages the complete `authorized_keys` file by default. Supply an explicit list of bare public keys. In exclusive mode an empty list intentionally removes all entries. Use `exclusive: false` to preserve existing entries and append only missing keys. Additive mode matches keys by type and decoded base64 blob, regardless of comments or leading key options (preserving existing restricted entries). An empty additive list preserves existing entries. `Absent` removes the entire file in either mode. Key validation checks the encoded public key structure but cannot confirm that a corresponding private key exists. Run it through a target session that trusts the entire destination path, typically a session authenticated as the home directory owner. Gantry rejects unsafe staging paths in another account's home directory. Do not bypass this check by changing permissions on the home directory. Use an independent authorized session for system-wide administration.
 
 `EnsureSudoersRule(id, rule)` manages a dedicated drop-in with one explicit user or group rule. Sudoers rules are validated by `visudo` before publication. Validation checks syntax, not whether the rule grants the intended permissions. Keep a separate administrative login available while changing sudoers or SSH access. Use only the access required by the managed account.
 
-The systemd timer owns both unit files with the specified ID. Supply a systemd `ExecStart` expression and calendar expression. The oneshot service uses the system manager's default execution identity. Removing the timer stops and disables it, but does not stop a oneshot service that is already running. A cron command uses normal cron syntax, including `%` handling.
+The systemd timer owns both unit files with the specified ID. Supply a systemd `ExecStart` expression and calendar expression. The oneshot service uses the system manager's default execution identity. For custom units, call `EnsureSystemdTimer(id, units: (serviceContent, timerContent))` with complete unit text. The timer must target the paired service and use `WantedBy=timers.target`; the module manages only the direct timer installation links. Do not declare other installation targets, aliases, or `Also` directives. Removing the timer stops and disables it, but does not stop a oneshot service that is already running. A cron command uses normal cron syntax, including `%` handling.
 
 ### CyberArk Central Credential Provider (CCP)
 

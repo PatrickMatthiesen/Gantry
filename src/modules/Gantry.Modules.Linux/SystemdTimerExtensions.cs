@@ -37,10 +37,6 @@ public static class SystemdTimerExtensions
         if (name is not null)
             ArgumentException.ThrowIfNullOrWhiteSpace(name);
 
-        var serviceName = id + ".service";
-        var timerName = id + ".timer";
-        var servicePath = "/etc/systemd/system/" + serviceName;
-        var timerPath = "/etc/systemd/system/" + timerName;
         var prefix = name ?? $"Ensure systemd timer {id}";
 
         if (state == LinuxResourceState.Absent)
@@ -49,17 +45,55 @@ public static class SystemdTimerExtensions
                 throw new ArgumentException("ExecStart is only valid when present.", nameof(execStart));
             if (onCalendar is not null)
                 throw new ArgumentException("OnCalendar is only valid when present.", nameof(onCalendar));
-            return RemoveTimer(builder, timerName, serviceName, timerPath, servicePath, prefix);
+            return RemoveTimer(builder, id, prefix);
         }
         ValidateField(execStart, nameof(execStart));
         ValidateField(onCalendar, nameof(onCalendar));
 
+        return PresentTimer(builder, id,
+            $"[Service]\nType=oneshot\nExecStart={execStart}\n",
+            $"[Timer]\nOnCalendar={onCalendar}\nPersistent={(persistent ? "true" : "false")}\n" +
+            $"Unit={id}.service\n\n[Install]\nWantedBy=timers.target\n", prefix);
+    }
+
+    /// <summary>Writes a systemd timer and its associated service from complete unit texts, then enables and starts the timer on Linux.</summary>
+    /// <param name="builder">The step builder.</param>
+    /// <param name="id">The common unit name without the .service or .timer suffix. Reserve this name for this resource.</param>
+    /// <param name="units">The complete service and timer unit texts, written as UTF-8 without modification.</param>
+    /// <param name="name">An optional step name prefix.</param>
+    /// <returns>The combined changes from the managed timer operations.</returns>
+    /// <remarks>Requires systemd and permission to manage system units. Supply trusted unit content that uses
+    /// <paramref name="id"/> for both unit names and targets the associated service. The timer must declare
+    /// WantedBy=timers.target in its [Install] section. The service must not declare installation links.
+    /// Neither unit may declare additional installation targets, aliases or Also directives.
+    /// This resource owns only the two unit files and direct timers.target installation links. It does not parse
+    /// or validate systemd directives. Use the overload with state set to Absent to remove the managed timer
+    /// and both unit files. Removal does not stop an already running service.</remarks>
+    public static ValueRef<ChangeResult> EnsureSystemdTimer(
+        this StepBuilder builder, string id, (string ServiceContent, string TimerContent) units, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ValidateId(id);
+        if (name is not null)
+            ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        ArgumentException.ThrowIfNullOrWhiteSpace(units.ServiceContent);
+        ArgumentException.ThrowIfNullOrWhiteSpace(units.TimerContent);
+
+        return PresentTimer(builder, id, units.ServiceContent, units.TimerContent, name ?? $"Ensure systemd timer {id}");
+    }
+
+    private static ValueRef<ChangeResult> PresentTimer(StepBuilder builder, string id,
+        string serviceContent, string timerContent, string prefix)
+    {
+        var serviceName = id + ".service";
+        var timerName = id + ".timer";
+        var servicePath = "/etc/systemd/system/" + serviceName;
+        var timerPath = "/etc/systemd/system/" + timerName;
         var service = builder.WriteFile(builder.Platform.Linux(servicePath),
-            Encoding.UTF8.GetBytes($"[Service]\nType=oneshot\nExecStart={execStart}\n"),
+            Encoding.UTF8.GetBytes(serviceContent),
             builder.Platform.Linux(UnitAccess), $"{prefix}: write service");
         var timer = builder.WriteFile(builder.Platform.Linux(timerPath),
-            Encoding.UTF8.GetBytes($"[Timer]\nOnCalendar={onCalendar}\nPersistent={(persistent ? "true" : "false")}\n" +
-                $"Unit={serviceName}\n\n[Install]\nWantedBy=timers.target\n"),
+            Encoding.UTF8.GetBytes(timerContent),
             builder.Platform.Linux(UnitAccess), $"{prefix}: write timer");
 
         // A cached not-found unit (or a cached vendor fragment) can survive a failed prior reload,
@@ -106,9 +140,12 @@ public static class SystemdTimerExtensions
     private static ChangeResult CombineChanges(ChangeResult first, ChangeResult second) =>
         new(first.Changed || second.Changed) { RebootRequired = first.RebootRequired || second.RebootRequired };
 
-    private static ValueRef<ChangeResult> RemoveTimer(StepBuilder builder, string timerName, string serviceName,
-        string timerPath, string servicePath, string prefix)
+    private static ValueRef<ChangeResult> RemoveTimer(StepBuilder builder, string id, string prefix)
     {
+        var serviceName = id + ".service";
+        var timerName = id + ".timer";
+        var servicePath = "/etc/systemd/system/" + serviceName;
+        var timerPath = "/etc/systemd/system/" + timerName;
         // Inspect both paths before any service action. Retain the stop result even if systemd
         // drops the cached local fragment after stopping and no installation files remain.
         var stopped = builder.Reconcile("systemd-timer-stop", $"{prefix}: stop timer",
