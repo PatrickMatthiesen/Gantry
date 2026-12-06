@@ -30,9 +30,9 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var tcp = new TcpClient();
         var tcpFailure = await Record.ExceptionAsync(async () =>
-            await tcp.ConnectAsync("localhost", 5986, deadline.Token));
+            await tcp.ConnectAsync(IPAddress.Loopback, 5986, deadline.Token));
         Assert.True(tcpFailure is null, $"WinRM TCP connection failed: {FailureCategory(tcpFailure)}.");
-        output.WriteLine("WinRM TCP connection succeeded.");
+        output.WriteLine($"WinRM TCP connection succeeded to {tcp.Client.RemoteEndPoint}.");
 
         SslPolicyErrors? policyErrors = null;
         X509ChainStatusFlags[]? chainStatus = null;
@@ -52,7 +52,7 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
                 return accepted.Value;
             });
         var tlsFailure = await Record.ExceptionAsync(() => tls.AuthenticateAsClientAsync(
-            new SslClientAuthenticationOptions { TargetHost = "localhost" }, deadline.Token));
+            new SslClientAuthenticationOptions { TargetHost = IPAddress.Loopback.ToString() }, deadline.Token));
         var diagnostics = $"SslPolicyErrors={policyErrors?.ToString() ?? "not observed"}; " +
             $"ChainStatus={(chainStatus is null ? "unavailable" : chainStatus.Length == 0 ? "none" : string.Join(", ", chainStatus))}; " +
             $"PinMatches={pinMatches?.ToString() ?? "not observed"}; " +
@@ -322,14 +322,14 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
     private static string Literal(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
 
     private static TargetHost Target() =>
-        new("windows-winrm", "localhost", TargetOs.Windows)
+        new("windows-winrm", "127.0.0.1", TargetOs.Windows)
         {
             User = Setting("USER"),
             Elevate = true
         };
 
     private static WinRmTargetTransport Transport() => new(
-        _ => new Uri("https://localhost:5986/wsman"),
+        _ => new Uri("https://127.0.0.1:5986/wsman"),
         _ => new NetworkCredential(Setting("USER"), Setting("PASSWORD"), Setting("DOMAIN")),
         WinRmAuthentication.Ntlm, _ => Setting("CERT_SHA256"));
 
