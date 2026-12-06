@@ -71,6 +71,9 @@ public sealed class TargetFixture
     /// <summary>A snapshot of all commands executed so far, including built-in simulation and plan probes.</summary>
     public IReadOnlyList<ShellCommand> Commands => Array.AsReadOnly(_commands.ToArray());
 
+    /// <summary>A snapshot of successfully simulated service actions.</summary>
+    public IReadOnlyList<(string Name, ServiceAction Action)> ServiceActions => _host.ServiceActions;
+
     public TargetFixture WithFile(string path, string content)
     {
         ArgumentNullException.ThrowIfNull(content);
@@ -156,6 +159,23 @@ public sealed class TargetFixture
         if (actual != state)
             throw new InvalidOperationException(
                 $"Expected service '{name}' on target '{Target.Id}' to be {state}, but it was {actual}.");
+    }
+
+    /// <summary>Requires at least one successful simulated action for the service, or exactly the supplied count.</summary>
+    public void AssertServiceAction(string name, ServiceAction action, int? count = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        if (count is < 0)
+            throw new ArgumentOutOfRangeException(nameof(count));
+        var comparison = Target.Os == TargetOs.Windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var actual = ServiceActions.Count(entry => entry.Action == action &&
+            string.Equals(entry.Name, name, comparison));
+        if (count is { } expected ? actual != expected : actual == 0)
+        {
+            var expectation = count?.ToString() ?? "at least one";
+            throw new InvalidOperationException(
+                $"Expected {expectation} {action} action(s) for service '{name}' on target '{Target.Id}', but observed {actual}.");
+        }
     }
 
     /// <summary>Requires at least one exact script match, or exactly the supplied count.</summary>

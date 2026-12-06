@@ -159,6 +159,8 @@ The probe must be read-only, like `ReadExec`. The decision callback interprets t
 
 Apply probes the current target again. It runs the apply command only when the decision reports drift and checks the command's exit code. The returned `ValueRef<ChangeResult>` can trigger `ServiceEnsure` or `Reboot`. Use the optional `result` callback if a successful apply command can report that it made no change. Gantry redacts and bounds decision summaries. Use `redacted: true` to suppress a sensitive summary. Gantry never renders the typed state.
 
+For systemd services that support reload, pass change references to `ServiceEnsure` with `reloadOnChange: [configured]` to reload a running service after a configuration change. If both reload and restart triggers change, Gantry restarts once. If the service is stopped and the desired state is running, Gantry starts it without reloading. Use `ServiceAction.Reload` for an explicit reload. Windows services do not support either reload operation.
+
 To test a custom reconciliation, register probe and apply command responses with `PipelineFixture`. Use a sequence of probe responses to simulate convergence, then call `AssertIdempotentAsync` to check that the second apply makes no changes.
 
 ## Upgrade APT systems

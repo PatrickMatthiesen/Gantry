@@ -114,6 +114,49 @@ public sealed class PipelineBuilderTests
         var ensure = Assert.IsType<ServiceEnsureNode>(scope.Body[1]);
         Assert.IsType<SystemdServiceSpec>(ensure.Service.Select(TargetOs.Linux));
         Assert.Same(secret.Output, Assert.Single(ensure.RestartOnChange));
+        Assert.Empty(ensure.ReloadOnChange);
+    }
+
+    [Fact]
+    public void ServiceEnsureCapturesReloadDependenciesWithoutChangingExistingCallers()
+    {
+        var pipeline = PipelineBuilder.Build("reload", builder =>
+        {
+            var service = builder.Platform.Linux(new SystemdServiceSpec("app"));
+            var binary = builder.EnsureDirectory(builder.Platform.Linux("/opt/app"));
+            var config = builder.WriteFile(builder.Platform.Linux("/etc/app.conf"), "config"u8.ToArray());
+            List<ValueRef<ChangeResult>> reload = [config];
+            builder.ServiceEnsure(service, ServiceState.Running, [binary], "Ensure app", reloadOnChange: reload);
+            reload.Clear();
+            builder.ServiceEnsure(service, ServiceState.Running, [binary], "Existing call");
+            builder.ServiceAction(service, ServiceAction.Reload);
+        });
+
+        var binary = Assert.IsType<EnsureDirectoryNode>(pipeline.Body[0]);
+        var config = Assert.IsType<WriteFileNode>(pipeline.Body[1]);
+        var ensure = Assert.IsType<ServiceEnsureNode>(pipeline.Body[2]);
+        Assert.Equal("Ensure app", ensure.Name);
+        Assert.Same(binary.Output, Assert.Single(ensure.RestartOnChange));
+        Assert.Same(config.Output, Assert.Single(ensure.ReloadOnChange));
+        var existing = Assert.IsType<ServiceEnsureNode>(pipeline.Body[3]);
+        Assert.Equal("Existing call", existing.Name);
+        Assert.Empty(existing.ReloadOnChange);
+
+        var (name, service, desiredState, restartOnChange, output) = ensure;
+        var positional = new ServiceEnsureNode(name, service, desiredState, restartOnChange, output);
+        Assert.Equal(ensure.Name, positional.Name);
+        Assert.Empty(positional.ReloadOnChange);
+        Assert.Equal(ServiceAction.Reload, Assert.IsType<ServiceActionNode>(pipeline.Body[4]).Action);
+    }
+
+    [Fact]
+    public void ServiceActionPreservesExistingNumericValues()
+    {
+        Assert.Equal(0, (int)ServiceAction.Start);
+        Assert.Equal(1, (int)ServiceAction.Stop);
+        Assert.Equal(2, (int)ServiceAction.Restart);
+        Assert.Equal(3, (int)ServiceAction.RestoreIfStoppedByRun);
+        Assert.Equal(4, (int)ServiceAction.Reload);
     }
 
     [Fact]

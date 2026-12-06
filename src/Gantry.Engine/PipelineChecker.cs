@@ -458,12 +458,17 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case ServiceEnsureNode ensure:
                         Profile(ensure.Service);
                         Dependencies(ensure.RestartOnChange);
+                        Dependencies(ensure.ReloadOnChange);
+                        if (ensure.ReloadOnChange.Count > 0)
+                            ServiceReload(ensure.Service);
                         if (ensure.DesiredState is not (ServiceState.Running or ServiceState.Stopped))
                             Error("SERVICE_STATE", $"{path} requires Running or Stopped as its desired state.");
                         Define(ensure.Output);
                         break;
                     case ServiceActionNode action:
                         Profile(action.Service);
+                        if (action.Action == ServiceAction.Reload)
+                            ServiceReload(action.Service);
                         Define(action.Output);
                         break;
                     case RebootNode reboot:
@@ -498,6 +503,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
                 IEnumerable<TargetOs> OperatingSystems() =>
                     targets.Select(target => target.Os).Where(os => Enum.IsDefined(os)).Distinct();
+
+                void ServiceReload(PlatformProfile<ServiceSpec>? profile)
+                {
+                    if (profile is null || !profile.HasLinux || targets.Count > 0 && targets.All(target => target.Os == TargetOs.Windows))
+                        Error("SERVICE_RELOAD_UNSUPPORTED", $"{path} can only reload Linux systemd services.");
+                }
 
                 void Profile<T>(PlatformProfile<T>? profile)
                 {

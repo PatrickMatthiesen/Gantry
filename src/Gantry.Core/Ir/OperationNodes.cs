@@ -40,7 +40,8 @@ public enum ServiceAction
     Start,
     Stop,
     Restart,
-    RestoreIfStoppedByRun
+    RestoreIfStoppedByRun,
+    Reload
 }
 
 public sealed record ChangeResult(bool Changed)
@@ -177,7 +178,10 @@ public sealed record ServiceEnsureNode(
     PlatformProfile<ServiceSpec> Service,
     ServiceState DesiredState,
     IReadOnlyList<ValueRef<ChangeResult>> RestartOnChange,
-    ValueRef<ChangeResult> Output) : IrNode(Name);
+    ValueRef<ChangeResult> Output) : IrNode(Name)
+{
+    public IReadOnlyList<ValueRef<ChangeResult>> ReloadOnChange { get; init; } = [];
+}
 
 public sealed record ServiceActionNode(
     string Name,

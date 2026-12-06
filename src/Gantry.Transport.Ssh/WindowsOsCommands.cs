@@ -32,6 +32,7 @@ public static class WindowsOsCommands
             ServiceAction.Start => "Start-Service",
             ServiceAction.Stop => "Stop-Service",
             ServiceAction.Restart => "Restart-Service",
+            ServiceAction.Reload => throw new NotSupportedException("Windows services do not support reload."),
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
         return Isolated($$"""
