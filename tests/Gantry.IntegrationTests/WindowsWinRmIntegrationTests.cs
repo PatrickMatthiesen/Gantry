@@ -37,6 +37,16 @@ public sealed class WindowsWinRmIntegrationTests
         var probe = await Run("[Console]::Error.Write('stderr-probe'); 'stdout-probe'");
         Assert.Equal("stdout-probe", probe.StandardOutput.Trim());
         Assert.Equal("stderr-probe", probe.StandardError.Trim());
+        var powerShellError = await session.ExecuteAsync(new ShellCommand(
+            "Write-Error 'powershell-diagnostic' -ErrorAction Continue; 'stdout-probe'"), token);
+        Assert.Equal(1, powerShellError.ExitCode);
+        Assert.Equal("stdout-probe", powerShellError.StandardOutput.Trim());
+        Assert.Contains("powershell-diagnostic", powerShellError.StandardError);
+        var nativeError = await session.ExecuteAsync(new ShellCommand(
+            """cmd.exe /d /c "echo native-out& echo native-diagnostic 1>&2& exit /b 23" """), token);
+        Assert.Equal(23, nativeError.ExitCode);
+        Assert.Equal("native-out", nativeError.StandardOutput.Trim());
+        Assert.Contains("native-diagnostic", nativeError.StandardError);
 
         var directory = (await Run("""
             $testDirectory = New-Item -ItemType Directory -Path (Join-Path $env:ProgramData ('Gantry-winrm-' + [Guid]::NewGuid().ToString('N')))

@@ -147,7 +147,7 @@ jobs:
           if ($listeners.Count -ne 1) { throw 'Expected exactly one WinRM listener.' }
           $properties = Get-ChildItem ("WSMan:\localhost\Listener\" + $listeners[0].Name)
           if (($properties | Where-Object Name -eq 'Transport').Value -ne 'HTTPS') { throw 'Expected HTTPS.' }
-          $addresses = @(($properties | Where-Object Name -eq 'ListeningOn').Value)
+          $addresses = @(($properties | Where-Object Name -like 'ListeningOn_*').Value)
           if ($addresses.Count -ne 1 -or $addresses[0] -ne '127.0.0.1') { throw 'WinRM must listen on loopback only.' }
 
           # The built-in administrator has a full local token over NTLM without

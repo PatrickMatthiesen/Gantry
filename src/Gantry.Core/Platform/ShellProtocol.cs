@@ -12,7 +12,8 @@ internal static class ShellProtocol
         "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); " +
         "$OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; ";
 
-    internal static string Build(ShellKind shell, ShellCommand command, string? workingDirectory, string nonce, bool input = false)
+    internal static string Build(ShellKind shell, ShellCommand command, string? workingDirectory, string nonce,
+        bool input = false, bool inMemoryPowerShellErrors = false)
     {
         ArgumentNullException.ThrowIfNull(command.Script);
         if (command.Script.Contains('\0'))
@@ -31,7 +32,7 @@ internal static class ShellProtocol
 
         return shell == ShellKind.Sh
             ? BuildSh(command.Script, environment, workingDirectory, nonce, input, command.PreserveShellState == true)
-            : BuildPowerShell(command.Script, environment, workingDirectory, nonce, input);
+            : BuildPowerShell(command.Script, environment, workingDirectory, nonce, input, inMemoryPowerShellErrors);
     }
 
     internal static string PayloadDelimiter(string nonce) => "__gantry_payload_" + nonce;
@@ -96,7 +97,7 @@ internal static class ShellProtocol
     }
 
     private static string BuildPowerShell(string script, KeyValuePair<string, string>[] environment, string? directory,
-        string nonce, bool input)
+        string nonce, bool input, bool inMemoryErrors)
     {
         var setup = new StringBuilder();
         var cleanup = new StringBuilder();
@@ -124,23 +125,37 @@ internal static class ShellProtocol
         var expression = PowerShellString(script);
         if (input)
             setup.Append($"$__gantryPayloadReady = ([char]30 + '{nonce}:input' + [char]31); ");
+        // WinRM may terminate the interpreter without running finally. Keep diagnostics
+        // in memory on that transport, and pass success objects through the normal formatter.
+        var initializeErrors = inMemoryErrors
+            ? "$__gantryErr = [IO.StringWriter]::new(); "
+            : "$__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; ";
+        var captureErrors = inMemoryErrors
+            ? "2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
+              "$__gantryErr.Write(($_ | Out-String)) } else { ,$_ } } "
+            : "2> $__gantryErr ";
+        var emitErrors = inMemoryErrors
+            ? "if ($null -ne $__gantryErr) { try { [Console]::Write($__gantryErr.ToString()); " +
+              "if ($__gantryStatus -eq 0 -and $__gantryErr.GetStringBuilder().Length -ne 0) { $__gantryStatus = 1 } " +
+              "} finally { $__gantryErr.Dispose(); $__gantryErr = $null } }; "
+            : "if ($null -ne $__gantryErr) { try { $__gantryErrorText = Get-Content -LiteralPath $__gantryErr -Raw " +
+              "-ErrorAction Stop; [Console]::Write($__gantryErrorText); " +
+              "if ($__gantryStatus -eq 0 -and $__gantryErrorText) { $__gantryStatus = 1 } " +
+              "} finally { Remove-Item -LiteralPath $__gantryErr -Force -ErrorAction SilentlyContinue } }; ";
         return $"[Console]::Write(([char]30 + '{nonce}:out' + [char]31)); " +
             "$__gantryStatus = $null; $__gantryCwd = $null; $__gantryErr = $null; " +
             "$__gantryOldError = [Console]::Error; $__gantryDirectError = [IO.StringWriter]::new(); " +
-            "try { [Console]::SetError($__gantryDirectError); $__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; " +
+            "try { [Console]::SetError($__gantryDirectError); " + initializeErrors +
             ". { try { " + setup + "$global:LASTEXITCODE = 0; " +
             $". ([scriptblock]::Create({expression})); " +
             "$__gantrySuccess = $?; " +
             "if ($LASTEXITCODE -ne 0) { $__gantryStatus = $LASTEXITCODE } " +
             "elseif ($__gantrySuccess) { $__gantryStatus = 0 } else { $__gantryStatus = 1 } " +
-            "} catch { $__gantryStatus = 1; Write-Error -ErrorRecord $_ -ErrorAction Continue } } 2> $__gantryErr " +
+            "} catch { $__gantryStatus = 1; Write-Error -ErrorRecord $_ -ErrorAction Continue } } " + captureErrors +
             "| Out-Default } catch { $__gantryStatus = 125 } finally { [Console]::SetError($__gantryOldError); " + cleanup +
             $"[Console]::Write(([char]30 + '{nonce}:err' + [char]31)); " +
             "[Console]::Write($__gantryDirectError.ToString()); $__gantryDirectError.Dispose(); " +
-            "if ($null -ne $__gantryErr) { try { $__gantryErrorText = Get-Content -LiteralPath $__gantryErr -Raw " +
-            "-ErrorAction Stop; [Console]::Write($__gantryErrorText); " +
-            "if ($__gantryStatus -eq 0 -and $__gantryErrorText) { $__gantryStatus = 1 } " +
-            "} finally { Remove-Item -LiteralPath $__gantryErr -Force -ErrorAction SilentlyContinue } }; " +
+            emitErrors +
             $"if ($null -ne $__gantryStatus) {{ [Console]::Write(([char]30 + '{nonce}:exit:' + " +
             "[string]$__gantryStatus + [char]31)) } }\n";
     }

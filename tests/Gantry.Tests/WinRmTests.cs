@@ -102,6 +102,115 @@ public sealed class WinRmTests
     }
 
     [WinRmPowerShellFact]
+    public async Task FramedPowerShellSeparatesErrorsAndPreservesFormattingAndStatus()
+    {
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => new LocalWinRs());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        await using var session = await transport.OpenSessionAsync(Target, token);
+
+        const string rows = "[pscustomobject]@{ Name = 'first'; Count = 1 }; [pscustomobject]@{ Name = 'second'; Count = 2 }";
+        var expected = await session.ExecuteAsync(new ShellCommand($"& {{ {rows} }} | Format-Table"), token);
+        Assert.Equal(0, expected.ExitCode);
+        Assert.Contains("first", expected.StandardOutput);
+        Assert.Contains("second", expected.StandardOutput);
+        Assert.Contains("Count", expected.StandardOutput);
+        var direct = await session.ExecuteAsync(new ShellCommand(
+            "[Console]::Error.Write('direct-only'); 'success'"), token);
+        Assert.Equal(0, direct.ExitCode);
+        Assert.Equal("success", direct.StandardOutput.Trim());
+        Assert.Equal("direct-only", direct.StandardError);
+
+        var nonTerminating = await session.ExecuteAsync(new ShellCommand(
+            $"Write-Error 'nonterminating-error'; & {{ {rows} }} | Format-Table"), token);
+        Assert.Equal(1, nonTerminating.ExitCode);
+        Assert.Equal(expected.StandardOutput, nonTerminating.StandardOutput);
+        Assert.Contains("nonterminating-error", nonTerminating.StandardError);
+
+        var terminating = await session.ExecuteAsync(new ShellCommand(
+            "'before-throw'; Write-Error 'terminating-error' -ErrorAction Stop; 'unreachable'"), token);
+        Assert.Equal(1, terminating.ExitCode);
+        Assert.Equal("before-throw", terminating.StandardOutput.Trim());
+        Assert.Contains("terminating-error", terminating.StandardError);
+
+        var native = OperatingSystem.IsWindows()
+            ? """cmd.exe /d /c "echo native-out& echo native-error 1>&2& exit /b 23" """
+            : """sh -c 'echo native-out; echo native-error >&2; exit 23' """;
+        var nativeFailure = await session.ExecuteAsync(new ShellCommand(
+            $"'pipeline-out'; [Console]::Error.WriteLine('direct-error'); {native}"), token);
+        Assert.Equal(23, nativeFailure.ExitCode);
+        Assert.Contains("pipeline-out", nativeFailure.StandardOutput);
+        Assert.Contains("native-out", nativeFailure.StandardOutput);
+        Assert.DoesNotContain("native-error", nativeFailure.StandardOutput);
+        Assert.DoesNotContain("direct-error", nativeFailure.StandardOutput);
+        Assert.Contains("native-error", nativeFailure.StandardError);
+        Assert.Contains("direct-error", nativeFailure.StandardError);
+
+        var nativeSuccess = await session.ExecuteAsync(new ShellCommand(
+            native.Replace("23", "0", StringComparison.Ordinal)), token);
+        Assert.Equal(1, nativeSuccess.ExitCode);
+        Assert.Equal("native-out", nativeSuccess.StandardOutput.Trim());
+        Assert.Contains("native-error", nativeSuccess.StandardError);
+
+        Assert.Equal(0, (await session.ExecuteAsync(new ShellCommand(
+            "$env:GANTRY_FRAMING_TEST = 'original'"), token)).ExitCode);
+        var scoped = await session.ExecuteAsync(new ShellCommand(
+            "$gantryFramingState = 'retained'; [Console]::Error.Write('scoped-error'); $env:GANTRY_FRAMING_TEST",
+            new Dictionary<string, string> { ["GANTRY_FRAMING_TEST"] = "temporary" }), token);
+        Assert.Equal(0, scoped.ExitCode);
+        Assert.Equal("temporary", scoped.StandardOutput.Trim());
+        Assert.Equal("scoped-error", scoped.StandardError);
+        var restored = await session.ExecuteAsync(new ShellCommand(
+            "$gantryFramingState; $env:GANTRY_FRAMING_TEST"), token);
+        Assert.Equal(0, restored.ExitCode);
+        Assert.Equal(new[] { "retained", "original" }, restored.StandardOutput.Trim().Split(
+            ['\r', '\n'], StringSplitOptions.RemoveEmptyEntries));
+        Assert.Empty(restored.StandardError);
+    }
+
+    [WinRmPowerShellFact]
+    public async Task ForcedCancellationLeavesNoDiagnosticFileAfterAnError()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-winrm-cancel-");
+        try
+        {
+            var temp = directory.CreateSubdirectory("temp");
+            var marker = Path.Combine(directory.FullName, "error-emitted");
+            var handler = new LocalWinRs { TempDirectory = temp.FullName };
+            var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var token = deadline.Token;
+            await using var session = await transport.OpenSessionAsync(Target, token);
+            var tempProbe = await session.ExecuteAsync(new ShellCommand("[IO.Path]::GetTempPath()"), token);
+            Assert.Equal(temp.FullName, Path.TrimEndingDirectorySeparator(tempProbe.StandardOutput.Trim()));
+            // pwsh can create a host IPC socket at startup, unrelated to stderr.
+            var initialFiles = temp.GetFiles().Select(file => file.Name).ToHashSet();
+
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var execution = session.ExecuteAsync(new ShellCommand(
+                $"Write-Error 'diagnostic-before-cancel' -ErrorAction Continue; " +
+                $"[void][IO.Directory]::CreateDirectory({ShellProtocol.QuotePowerShell(marker)}); " +
+                "Start-Sleep -Seconds 60"), cancellation.Token).AsTask();
+            // The interpreter creates the marker only after emitting an error.
+            // Cancel while it is still running rather than allowing finally to run.
+            while (!Directory.Exists(marker))
+            {
+                Assert.False(execution.IsCompleted);
+                await Task.Delay(25, token);
+            }
+            Assert.False(execution.IsCompleted);
+            var inFlightFiles = temp.GetFiles();
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution.WaitAsync(token));
+            Assert.Contains(WSManAction.Signal, handler.Actions);
+            Assert.True(handler.Disposed);
+            Assert.DoesNotContain(inFlightFiles, file => !initialFiles.Contains(file.Name));
+            Assert.DoesNotContain(temp.GetFiles(), file => !initialFiles.Contains(file.Name));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [WinRmPowerShellFact]
     public async Task LargeFileChannelPayloadSurvivesFragmentedResponsesAndBuffersAreZeroed()
     {
         var handlers = new List<LocalWinRs>();
@@ -708,6 +817,7 @@ public sealed class WinRmTests
         public Func<string, string>? TransformCreateResponse { get; init; }
         public Func<string, string, HttpResponseMessage?>? OverrideResponse { get; set; }
         public bool StallReceive { get; set; }
+        public string? TempDirectory { get; init; }
         public int ReceiveChunkSize { get; init; } = 97;
         public long? BootTicks { get; init; }
         public Guid MachineId { get; init; } = Guid.Parse("00000000-0000-0000-0000-000000000001");
@@ -757,6 +867,14 @@ public sealed class WinRmTests
                         RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                         UseShellExecute = false
                     };
+                    if (TempDirectory is not null)
+                    {
+                        start.Environment["TMP"] = TempDirectory;
+                        start.Environment["TEMP"] = TempDirectory;
+                        start.Environment["TMPDIR"] = TempDirectory;
+                        // Avoid unrelated .NET diagnostic socket files in the isolated temp folder.
+                        start.Environment["DOTNET_EnableDiagnostics"] = "0";
+                    }
                     _process = Process.Start(start)!;
                     _process.BeginErrorReadLine();
                     responseAction = WSManAction.CommandResponse;
