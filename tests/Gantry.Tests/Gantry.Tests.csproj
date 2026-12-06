@@ -16,6 +16,7 @@
     <ProjectReference Include="../../src/Gantry.Host/Gantry.Host.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Modules.Docker/Gantry.Modules.Docker.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Modules.Linux/Gantry.Modules.Linux.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
