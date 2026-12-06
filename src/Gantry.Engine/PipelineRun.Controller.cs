@@ -33,16 +33,10 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private BlockResult PublishExport(ScopeExport export, IReadOnlyList<HostContext> producers,
+    private BlockResult PublishExport(ScopeExport export, IReadOnlyDictionary<string, object?> values,
         IReadOnlyList<TargetHost> selected, string[] path)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var values = new Dictionary<string, object?>(StringComparer.Ordinal);
-        foreach (var host in producers)
-        {
-            if (host.TryReadExport(export.Source, out var value))
-                values.Add(host.Id, value);
-        }
 
         // Publish the complete selected cohort or defer the entire value. A recovered failure
         // can leave a producer without an output even though the body reported success.
@@ -54,7 +48,7 @@ internal sealed partial class PipelineRun
 
             var missing = selected.First(target => !values.ContainsKey(target.Id));
             return new BlockResult([new Failure(ControllerId, path, "SCOPE_EXPORT_MISSING",
-                $"The scope export has no producer value for target '{missing.Id}'.")]);
+                $"The scope export has no producer value for target '{missing.Id}'.", IsController: true)]);
         }
 
         _controller.Set(export.Output, export.Collect(values));
@@ -64,7 +58,7 @@ internal sealed partial class PipelineRun
     private async Task<BlockResult> LocalStep(LocalStepNode node, string[] path)
     {
         var started = Stopwatch.GetTimestamp();
-        Report(ExecutionEventKind.StepStarted, path, ControllerId);
+        Report(ExecutionEventKind.StepStarted, path, ControllerId, isController: true);
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -74,7 +68,7 @@ internal sealed partial class PipelineRun
                 _controller.Defer(node.Output);
                 RecordPlan(ControllerId, path, PlanDisposition.Deferred,
                     node.IsReadOnly ? "Pending a prior operation." : "Pending controller action.",
-                    Stopwatch.GetElapsedTime(started));
+                    Stopwatch.GetElapsedTime(started), isController: true);
                 return new BlockResult();
             }
 
@@ -85,22 +79,24 @@ internal sealed partial class PipelineRun
             cancellationToken.ThrowIfCancellationRequested();
             _controller.Set(node.Output, value);
             if (Planning)
-                RecordPlan(ControllerId, path, PlanDisposition.NoChange, duration: Stopwatch.GetElapsedTime(started));
+                RecordPlan(ControllerId, path, PlanDisposition.NoChange, duration: Stopwatch.GetElapsedTime(started),
+                    isController: true);
             else
                 RecordApply(ControllerId, path, node.IsReadOnly ? StepOutcome.Unchanged : StepOutcome.Changed,
-                    Stopwatch.GetElapsedTime(started));
+                    Stopwatch.GetElapsedTime(started), isController: true);
             return new BlockResult();
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             if (Planning)
-                Report(ExecutionEventKind.StepCompleted, path, ControllerId, StepOutcome.Failed, Stopwatch.GetElapsedTime(started));
+                Report(ExecutionEventKind.StepCompleted, path, ControllerId, StepOutcome.Failed,
+                    Stopwatch.GetElapsedTime(started), isController: true);
             else
-                RecordApply(ControllerId, path, StepOutcome.Failed, Stopwatch.GetElapsedTime(started));
+                RecordApply(ControllerId, path, StepOutcome.Failed, Stopwatch.GetElapsedTime(started), isController: true);
             // Never expose delegate exceptions: even an unmarked delegate can include input values.
             return new BlockResult([new Failure(ControllerId, path,
                 exception is StepException step ? step.Code : "LOCAL_STEP_FAILED",
-                exception is StepException error ? error.Message : "The controller step failed.")]);
+                exception is StepException error ? error.Message : "The controller step failed.", IsController: true)]);
         }
     }
 

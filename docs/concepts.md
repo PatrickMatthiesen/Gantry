@@ -131,7 +131,7 @@ pipeline.Scope(new GroupSelector("app"), scope =>
 
 `ScopeOutputs` exports an `IReadOnlyDictionary<string, T>` keyed by target ID. It collects values across all dispatch batches before the next scope starts. Both export methods require a value defined directly in the producing scope. An export is available only after that scope completes. The target filter must include all hosts in an exporting scope. If a producer value is deferred in plan, the entire export is deferred.
 
-Use `LocalRead` to run an asynchronous read once on the controller in plan and apply, or `LocalAction` to run an apply-only action. Both accept a cancellation token and can take a previously exported value as a typed input. Local steps run at the pipeline level, without a target session. Since apply first runs a plan, local reads must not modify state.
+Use `LocalRead` to run an asynchronous read once on the controller in plan and apply, or `LocalAction` to run an apply-only action. Both accept a cancellation token and can take a previously exported value as a typed input. Local steps run at the pipeline level, without a target session. Since apply first runs a plan, local reads must not modify state. Controller steps have `isController: true` in JSON results and events, distinct from a target named `controller`.
 
 Set `redacted: true` when exporting sensitive runtime data or producing it in a local step. For pipelines with exports or local steps, any redacted export, local step, or command probe makes Gantry omit runtime summaries and file diffs for the entire run. Derived values can also contain sensitive data. Step outcomes and safe diagnostics remain visible. Do not include secrets in step names.
 

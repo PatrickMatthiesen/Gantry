@@ -1016,13 +1016,15 @@ internal sealed partial class PipelineRun
         _ => null
     };
 
-    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null)
+    private void RecordApply(string target, string[] path, StepOutcome outcome, TimeSpan duration, string? summary = null,
+        bool isController = false)
     {
         AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration)
         {
-            Summary = ReportSummary(summary)
+            Summary = ReportSummary(summary),
+            IsController = isController
         });
-        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary);
+        Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary, isController: isController);
     }
 
     private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null)

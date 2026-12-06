@@ -93,6 +93,9 @@ public enum StepOutcome
 /// <summary>Contains sanitized display text only.</summary>
 public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, PlanDisposition Disposition, string? Summary = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsController { get; init; }
+
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
     public string? Diff { get; init; }
 }
@@ -100,6 +103,9 @@ public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, Pl
 /// <summary>Contains sanitized display text only.</summary>
 public sealed record AppliedStep(string TargetId, IReadOnlyList<string> Path, StepOutcome Outcome, TimeSpan Duration)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsController { get; init; }
+
     public string? Summary { get; init; }
 }
 
@@ -133,6 +139,9 @@ public sealed record ExecutionEvent(
     Diagnostic? Diagnostic = null,
     PlanDisposition? Disposition = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsController { get; init; }
+
     public string? Summary { get; init; }
 
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>

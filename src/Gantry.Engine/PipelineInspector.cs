@@ -56,7 +56,7 @@ public static class PipelineInspector
             switch (node)
             {
                 case ScopeNode scope:
-                    var scoped = selection.Resolve(scope.Targets);
+                    var scoped = selection.Resolve(scope);
                     var ids = scoped.Select(host => host.Id).ToArray();
                     selected.UnionWith(ids);
                     var scopeShells = scoped.Where(host => parentShells.ContainsKey(host.Id))

@@ -260,23 +260,22 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         {
                             if (nested.Export is { } export)
                             {
-                                // A filter must not change the declared cardinality or membership of a producing scope.
-                                var producers = nested.Targets.Resolve(environment.Targets);
-                                var selectedIds = selection.Targets.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
-                                selected = producers.Where(target => selectedIds.Contains(target.Id)).ToArray();
+                                var (producers, filteredProducers) = selection.ResolveExport(nested);
+                                selected = filteredProducers;
                                 if (export.IsSingle && producers.Count != 1)
                                     Error("SCOPE_EXPORT_CARDINALITY", $"{path} exports a scalar value and must select exactly one target in the full inventory; found {producers.Count}.");
                                 else if (producers.Count == 0)
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");
-                                if (selected.Count != producers.Count)
+                                else if (selected.Count != producers.Count)
                                 {
+                                    var selectedIds = selected.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
                                     var missing = producers.Where(target => !selectedIds.Contains(target.Id)).Select(target => target.Id);
                                     Error("SCOPE_EXPORT_TARGET_FILTER", $"{path} exports '{export.Output.Name}', but the target filter excludes producer target(s): {string.Join(", ", missing)}. Include all producer targets or remove the target filter.");
                                 }
                             }
                             else
                             {
-                                selected = selection.Resolve(nested.Targets);
+                                selected = selection.Resolve(nested);
                                 if (selected.Count == 0 &&
                                     (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");

@@ -6,6 +6,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Engine;
 using Gantry.Testing;
 using Spectre.Console;
 using Xunit;
@@ -140,6 +141,60 @@ public sealed class ScopeOutputTests
         fixture.Target("a").AssertCommandInvoked(command, count: 1);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedProducerStopsConsumersEvenWhenRescued(bool rescue)
+    {
+        const string command = "generate fixture result";
+        var fixture = new PipelineFixture().WithTarget(Host("a"), target =>
+            target.WithCommandResponse(command, new CommandResult(1, "", "failed")));
+        var consumed = 0;
+        var pipeline = PipelineBuilder.Build("failed producer", graph =>
+        {
+            var result = graph.ScopeOutput(new AllTargets(),
+                scope => scope.ExecWrite(new ShellCommand(command), name: "Generate"),
+                onFailure: rescue ? StepBuilder.Rescue(scope => scope.Assert(true), RescueReport.Recovered) : null);
+            graph.LocalRead(result, (_, _) => ValueTask.FromResult(++consumed), name: "Consume");
+        });
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertStep("controller", "Consume", PlanDisposition.Deferred);
+        var apply = await fixture.ApplyAsync(pipeline);
+        Assert.False(apply.Succeeded);
+        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Severity == DiagnosticSeverity.Error &&
+            diagnostic.Code == (rescue ? "SCOPE_EXPORT_MISSING" : "EXEC_WRITE_FAILED"));
+        if (rescue)
+            Assert.Contains(apply.Steps, step => step.Outcome == StepOutcome.Recovered);
+        Assert.DoesNotContain(apply.Steps, step => step.Path[^1] == "Consume");
+        Assert.Equal(0, consumed);
+        fixture.Target("a").AssertCommandInvoked(command, count: 1);
+    }
+
+    [Fact]
+    public async Task ReusedPipelineExportsCurrentStateIncludingNull()
+    {
+        var fixture = new PipelineFixture().WithTarget(Host("a"));
+        var values = new List<string?>();
+        var pipeline = PipelineBuilder.Build("nullable export", graph =>
+        {
+            var output = graph.ScopeOutput(new AllTargets(), scope =>
+                scope.ReadFile(scope.Platform.Linux("/source")));
+            graph.LocalRead(output, (value, _) =>
+            {
+                var text = value is { } data ? Encoding.UTF8.GetString(data.Span) : null;
+                values.Add(text);
+                return ValueTask.FromResult(text);
+            });
+        });
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        Assert.Equal(new string?[] { null, null }, values);
+        fixture.Target("a").WithFile("/source", "current");
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        Assert.Equal(new string?[] { null, null, "current", "current" }, values);
+    }
+
     [Fact]
     public async Task PartialMapDefersWholeExportForLaterScope()
     {
@@ -242,7 +297,42 @@ public sealed class ScopeOutputTests
         var scalarPlan = await fixture.PlanAsync(scalar);
         Assert.False(scalarPlan.Succeeded);
         Assert.Contains(scalarPlan.Diagnostics, diagnostic => diagnostic.Code == "SCOPE_EXPORT_CARDINALITY");
+        Assert.DoesNotContain(scalarPlan.Diagnostics, diagnostic => diagnostic.Code == "SCOPE_EXPORT_TARGET_FILTER");
         Assert.Empty(scalarPlan.Steps);
+    }
+
+    [Fact]
+    public async Task ExportSelectorResolvesAgainstFullInventoryBeforeFiltering()
+    {
+        TargetHost[] hosts = [Host("lab-a"), Host("lab-b"), Host("lab-c"), Host("other-d")];
+        var environment = new EnvironmentConfig("test") { Targets = hosts };
+        var fixture = new PipelineFixture(environment);
+        var consumed = new List<string>();
+        var pipeline = PipelineBuilder.Build("midpoint", graph =>
+        {
+            var output = graph.ScopeOutput(new MidpointSelector(), scope =>
+                scope.Compute(scope.Target(), target => target.Id, name: "Produce"));
+            graph.LocalRead(output, (value, _) =>
+            {
+                consumed.Add(value);
+                return ValueTask.FromResult(value);
+            });
+        });
+
+        foreach (var filter in new string?[] { null, "lab-*" })
+        {
+            fixture.WithTargetFilter(filter);
+            var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded();
+            var apply = (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+            Assert.Equal("lab-c", Assert.Single(plan.Steps, step => step.Path[^1] == "Produce").TargetId);
+            Assert.Equal("lab-c", Assert.Single(apply.Steps, step => step.Path[^1] == "Produce").TargetId);
+            var inspection = PipelineInspector.Inspect(new EngineRequest(pipeline, environment) { TargetFilter = filter });
+            Assert.Equal("lab-c", Assert.Single(inspection.Targets).Id);
+            Assert.Equal("lab-c", Assert.Single(inspection.Tree[0].TargetIds!));
+        }
+
+        Assert.Equal(6, consumed.Count);
+        Assert.All(consumed, value => Assert.Equal("lab-c", value));
     }
 
     [Theory]
@@ -318,6 +408,87 @@ public sealed class ScopeOutputTests
         Assert.Empty(leakedPlan.Steps);
     }
 
+    [Fact]
+    public async Task RejectsNestedExportAndLocalStepInManuallyComposedIr()
+    {
+        var fixture = new PipelineFixture().WithTarget(Host("a"));
+        var pipeline = PipelineBuilder.Build("nested nodes", graph =>
+        {
+            graph.ScopeOutput(new AllTargets(), scope => scope.Compute(() => 1));
+            graph.LocalRead(_ => ValueTask.FromResult(1));
+        });
+        var wrapper = new ScopeNode("Outer scope", new AllTargets(), new DispatchPolicy.All(),
+            null, pipeline.Body, new FailurePolicy.Stop());
+        var nested = pipeline with { Body = [wrapper] };
+
+        var plan = await fixture.PlanAsync(nested);
+        Assert.False(plan.Succeeded);
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "SCOPE_EXPORT_NESTED");
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "LOCAL_STEP_NESTED");
+        Assert.Empty(plan.Steps);
+    }
+
+    [Fact]
+    public async Task RejectsExportOfTargetAndInheritedReferences()
+    {
+        var fixture = new PipelineFixture().WithTarget(Host("a"));
+        var target = PipelineBuilder.Build("target export", graph =>
+            graph.ScopeOutput(new AllTargets(), scope => scope.Target()));
+        var inherited = PipelineBuilder.Build("inherited export", graph =>
+        {
+            var value = graph.Compute(() => 1);
+            graph.ScopeOutput(new AllTargets(), _ => value);
+        });
+
+        foreach (var pipeline in new[] { target, inherited })
+        {
+            var plan = await fixture.PlanAsync(pipeline);
+            Assert.False(plan.Succeeded);
+            Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "SCOPE_EXPORT_SOURCE");
+            Assert.Empty(plan.Steps);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LocalFailureStopsLaterStepsWithoutLeakingDelegateException(bool applyOnly)
+    {
+        const string sensitive = "synthetic-private-exception-123";
+        var events = new RecordedEvents();
+        var fixture = new PipelineFixture().WithEvents(events).WithTarget(Host("a"));
+        var calls = 0;
+        var laterCalls = 0;
+        ValueTask<int> Fail(CancellationToken _)
+        {
+            calls++;
+            throw new InvalidOperationException(sensitive);
+        }
+        var pipeline = PipelineBuilder.Build("local failure", graph =>
+        {
+            if (applyOnly)
+                graph.LocalAction(Fail, name: "Fail locally");
+            else
+                graph.LocalRead(Fail, name: "Fail locally");
+            graph.LocalAction(_ => ValueTask.FromResult(++laterCalls), name: "Later local");
+            graph.Scope(new AllTargets(), scope =>
+                scope.WriteFile(scope.Platform.Linux("/result"), Bytes("later"), name: "Later host"));
+        });
+
+        var apply = await fixture.ApplyAsync(pipeline);
+        Assert.False(apply.Succeeded);
+        Assert.Contains(apply.Diagnostics, diagnostic => diagnostic.Code == "LOCAL_STEP_FAILED");
+        Assert.Equal(1, calls);
+        Assert.Equal(0, laterCalls);
+        fixture.Target("a").AssertFileMissing("/result");
+        Assert.Contains(events.Items, item => item.Path[^1] == "Fail locally" &&
+            item.Kind == ExecutionEventKind.StepCompleted && item.Outcome == StepOutcome.Failed);
+        var failingPhase = applyOnly ? ExecutionPhase.Apply : ExecutionPhase.Plan;
+        Assert.DoesNotContain(events.Items, item => item.Phase == failingPhase &&
+            item.Path[^1] is "Later local" or "Later host");
+        Assert.DoesNotContain(sensitive, JsonSerializer.Serialize(new { apply, events = events.Items }), StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -382,9 +553,102 @@ public sealed class ScopeOutputTests
         renderer.Render(apply, TimeSpan.Zero);
         foreach (var item in events.Items)
             renderer.Report(item);
-        Assert.Contains("[controller]", output.ToString());
+        Assert.Contains("[controller (local)]", output.ToString());
         Assert.Contains("Read locally", output.ToString());
         Assert.Contains("Act locally", output.ToString());
+    }
+
+    [Fact]
+    public async Task LocalOnlyInspectionHasNoTargetsAndRejectsTargetFilter()
+    {
+        var environment = new EnvironmentConfig("test") { Targets = [Host("a")] };
+        var pipeline = PipelineBuilder.Build("local inspection", graph =>
+        {
+            graph.LocalRead(_ => ValueTask.FromResult(1), name: "Read locally");
+            graph.LocalAction(_ => ValueTask.FromResult(2), name: "Act locally");
+        });
+        var inspection = PipelineInspector.Inspect(new EngineRequest(pipeline, environment));
+        Assert.Empty(inspection.Targets);
+        Assert.Collection(inspection.Tree,
+            node => { Assert.Equal("localRead", node.Kind); Assert.Equal("Read locally", node.Name); },
+            node => { Assert.Equal("localAction", node.Kind); Assert.Equal("Act locally", node.Name); });
+
+        var plan = await new PipelineFixture(environment).WithTargetFilter("a").PlanAsync(pipeline);
+        Assert.False(plan.Succeeded);
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "TARGET_FILTER_NO_PIPELINE_MATCH");
+        Assert.Empty(plan.Steps);
+    }
+
+    [Fact]
+    public async Task ControllerHostAndLocalStepHaveDistinctMetadataAndRendering()
+    {
+        var events = new RecordedEvents();
+        var fixture = new PipelineFixture().WithTarget(Host("controller")).WithEvents(events);
+        var pipeline = PipelineBuilder.Build("collision", graph =>
+        {
+            graph.Compute(() => 1, name: "Host step");
+            graph.LocalRead(_ => ValueTask.FromResult(2), name: "Local step");
+        });
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded();
+        var apply = (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        Assert.Equal(2, plan.Steps.Count);
+        Assert.Equal(2, apply.Steps.Count);
+        Assert.All(plan.Steps, step =>
+        {
+            Assert.Equal("controller", step.TargetId);
+            Assert.Equal(step.Path[^1] == "Local step", step.IsController);
+        });
+        Assert.All(apply.Steps, step =>
+        {
+            Assert.Equal("controller", step.TargetId);
+            Assert.Equal(step.Path[^1] == "Local step", step.IsController);
+        });
+        var stepEvents = events.Items.Where(item => item.Kind is ExecutionEventKind.StepStarted or ExecutionEventKind.StepCompleted).ToArray();
+        Assert.Equal(3, stepEvents.Count(item => item.Kind == ExecutionEventKind.StepCompleted && item.Path[^1] == "Local step"));
+        Assert.Equal(3, stepEvents.Count(item => item.Kind == ExecutionEventKind.StepCompleted && item.Path[^1] == "Host step"));
+        Assert.All(stepEvents, item =>
+        {
+            Assert.Equal("controller", item.TargetId);
+            Assert.Equal(item.Path[^1] == "Local step", item.IsController);
+        });
+
+        using var json = new StringWriter();
+        var jsonRenderer = new JsonEventRenderer(json);
+        jsonRenderer.Render(plan, TimeSpan.Zero);
+        jsonRenderer.Render(apply, TimeSpan.Zero);
+        foreach (var item in stepEvents)
+            jsonRenderer.Report(item);
+        foreach (var line in json.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            if (root.TryGetProperty("steps", out var steps))
+                Assert.All(steps.EnumerateArray(), AssertJsonStep);
+            else
+                AssertJsonStep(root);
+        }
+
+        using var output = new StringWriter();
+        var spectre = new SpectreRenderer(ConsoleFor(output));
+        spectre.Render(plan, TimeSpan.Zero);
+        spectre.Render(apply, TimeSpan.Zero);
+        var tree = output.ToString();
+        Assert.Equal(2, tree.Split("[controller]", StringSplitOptions.None).Length - 1);
+        Assert.Equal(2, tree.Split("[controller (local)]", StringSplitOptions.None).Length - 1);
+        output.GetStringBuilder().Clear();
+        foreach (var item in stepEvents)
+            spectre.Report(item);
+        Assert.Contains("Host step [controller]", output.ToString());
+        Assert.Contains("Local step [controller (local)]", output.ToString());
+
+        static void AssertJsonStep(JsonElement step)
+        {
+            Assert.Equal("controller", step.GetProperty("targetId").GetString());
+            var local = step.GetProperty("path").EnumerateArray().Last().GetString() == "Local step";
+            Assert.Equal(local, step.TryGetProperty("isController", out var controller));
+            if (local)
+                Assert.True(controller.GetBoolean());
+        }
     }
 
     [Theory]
@@ -445,6 +709,12 @@ public sealed class ScopeOutputTests
         new(id, $"{id}.example.test", TargetOs.Linux) { Groups = [group] };
 
     private static ReadOnlyMemory<byte> Bytes(string text) => Encoding.UTF8.GetBytes(text);
+
+    private sealed record MidpointSelector : TargetSelector
+    {
+        public override IReadOnlyList<TargetHost> Resolve(IReadOnlyList<TargetHost> inventory) =>
+            inventory.Count == 0 ? [] : [inventory[inventory.Count / 2]];
+    }
 
     private static IAnsiConsole ConsoleFor(TextWriter output)
     {

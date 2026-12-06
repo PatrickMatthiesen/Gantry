@@ -83,7 +83,7 @@ internal sealed partial class PipelineRun(
                 case LocalStepNode:
                     break;
                 case ScopeNode scope:
-                    var targets = _selection.Resolve(scope.Targets);
+                    var targets = _selection.Resolve(scope);
                     selected.UnionWith(targets.Select(target => target.Id));
                     CollectTargets(scope.Body, targets, selected);
                     if (scope.OnFailure is FailurePolicy.Rescue rescue)
@@ -148,7 +148,7 @@ internal sealed partial class PipelineRun(
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
         HashSet<string> excluded, ScopeLimit[] limits, string[] path)
     {
-        var selected = _selection.Resolve(scope.Targets);
+        var selected = _selection.Resolve(scope);
         var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
@@ -166,24 +166,32 @@ internal sealed partial class PipelineRun(
         try
         {
             var result = new BlockResult();
-            var producers = new List<HostContext>();
+            var export = scope.Export;
+            var values = export is null ? null : new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var cohort in hosts.Chunk(size))
             {
                 var cohortExcluded = ExcludeOtherHosts(excluded, selected.Select(target => target.Id), cohort);
                 var forks = cohort.Select(host => host.Fork()).ToArray();
-                if (scope.Export is not null)
-                    producers.AddRange(forks);
                 var block = await Block(scope.Body, forks, cohortExcluded,
                     narrowed, path, scope.OnFailure).ConfigureAwait(false);
                 if (!block.Succeeded && !Planning && scope.OnFailure is FailurePolicy.Rescue rescue)
                     block = await Rescue(rescue, block, cohort, cohortExcluded, narrowed, path).ConfigureAwait(false);
 
+                if (block.Succeeded && export is not null && values is not null)
+                {
+                    // Retain exported values only, rather than each cohort's execution contexts.
+                    foreach (var host in forks)
+                    {
+                        if (host.TryReadExport(export.Source, out var value))
+                            values.Add(host.Id, value);
+                    }
+                }
                 result.Merge(block);
                 if (!block.Succeeded && scope.OnFailure is not FailurePolicy.Continue)
                     break;
             }
-            if (result.Succeeded && scope.Export is { } export)
-                result.Merge(PublishExport(export, producers, selected, path));
+            if (result.Succeeded && export is not null && values is not null)
+                result.Merge(PublishExport(export, values, selected, path));
             return result;
         }
         finally
@@ -330,7 +338,7 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var selected = _selection.Resolve(scope.Targets);
+                    var selected = _selection.Resolve(scope);
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
                     DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
                         selected.Select(target => target.Id), selectedHosts), path, reason);
@@ -463,10 +471,12 @@ internal sealed partial class PipelineRun(
     private void Record(Failure failure, DiagnosticSeverity severity)
     {
         var path = string.Join(" / ", failure.Path);
+        var target = failure.IsController ? "controller (local)" : failure.Target;
         var diagnostic = new Diagnostic(failure.Code, severity,
-            _redactor.Redact($"{path} on '{failure.Target}': {failure.Message}"));
+            _redactor.Redact($"{path} on '{target}': {failure.Message}"));
         Diagnostics.Add(diagnostic);
-        Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic);
+        Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic,
+            isController: failure.IsController);
     }
 
     private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
@@ -474,21 +484,25 @@ internal sealed partial class PipelineRun(
         RecordPlan(host.Id, path, disposition, summary, duration, diff);
 
     private void RecordPlan(string target, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null)
+        TimeSpan? duration = null, string? diff = null, bool isController = false)
     {
         PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(target), RedactPath(path), disposition, ReportSummary(summary))
         {
-            Diff = _suppressSummaries ? null : diff
+            Diff = _suppressSummaries ? null : diff,
+            IsController = isController
         });
         Report(ExecutionEventKind.StepCompleted, path, target, duration: duration, disposition: disposition, summary: summary,
-            diff: diff);
+            diff: diff, isController: isController);
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
         TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null,
-        string? diff = null) =>
+        string? diff = null, bool isController = false) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
-            diagnostic, disposition) { Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff });
+            diagnostic, disposition)
+        {
+            Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff, IsController = isController
+        });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);
 
@@ -514,7 +528,7 @@ internal sealed partial class PipelineRun(
         public void Dispose() => Permit.Dispose();
     }
 
-    private sealed record Failure(string Target, string[] Path, string Code, string Message);
+    private sealed record Failure(string Target, string[] Path, string Code, string Message, bool IsController = false);
 
     private sealed class BlockResult
     {
@@ -523,7 +537,7 @@ internal sealed partial class PipelineRun(
         public BlockResult(IEnumerable<Failure> failures)
         {
             Failures.AddRange(failures);
-            FailedHosts.UnionWith(Failures.Select(failure => failure.Target));
+            FailedHosts.UnionWith(Failures.Where(failure => !failure.IsController).Select(failure => failure.Target));
         }
 
         public List<Failure> Failures { get; } = [];

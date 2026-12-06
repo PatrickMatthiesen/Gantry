@@ -30,6 +30,7 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         value.Kind,
         value.Path,
         value.TargetId,
+        isController = value.IsController ? true : (bool?)null,
         value.Outcome,
         durationMs = value.Duration?.TotalMilliseconds,
         value.Diagnostic,
@@ -67,6 +68,7 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         result.Steps.Select(step => new
         {
             step.TargetId,
+            isController = step.IsController ? true : (bool?)null,
             step.Path,
             step.Outcome,
             durationMs = step.Duration.TotalMilliseconds,
