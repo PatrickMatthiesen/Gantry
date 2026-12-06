@@ -129,7 +129,7 @@ jobs:
           Set-Item WSMan:\localhost\Service\Auth\Basic -Value $false
           Set-Item WSMan:\localhost\Service\Auth\CredSSP -Value $false
           Set-Item WSMan:\localhost\Service\Auth\Negotiate -Value $true
-          Set-Item WSMan:\localhost\Service\IPv4Filter -Value '127.0.0.1'
+          Set-Item WSMan:\localhost\Service\IPv4Filter -Value '127.0.0.1-127.0.0.1'
           Set-Item WSMan:\localhost\Service\IPv6Filter -Value ''
           $existingRules = @(Get-NetFirewallRule -Name 'WINRM*' -ErrorAction SilentlyContinue)
           if ($existingRules.Count -gt 0) { $existingRules | Disable-NetFirewallRule }
