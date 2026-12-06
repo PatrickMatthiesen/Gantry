@@ -322,11 +322,18 @@ public static class LinuxConfigurationExtensions
     private static InvalidOperationException AmbiguousKeyOptions(int lineNumber) =>
         new($"A requested key has unrecognized or malformed authorized_keys options on line {lineNumber}.");
 
-    private static string NormalizeExistingKeyType(ReadOnlySpan<byte> type)
+    private static bool NormalizeExistingCString(ref ReadOnlySpan<byte> value)
     {
-        // OpenSSH accepts a single terminal NUL in a wire algorithm name.
-        if (!type.IsEmpty && type[^1] == 0)
-            type = type[..^1];
+        // OpenSSH accepts a single terminal NUL in wire C-strings, but no embedded NUL.
+        if (!value.IsEmpty && value[^1] == 0)
+            value = value[..^1];
+        return !value.Contains((byte)0);
+    }
+
+    private static string? NormalizeExistingKeyType(ReadOnlySpan<byte> type)
+    {
+        if (!NormalizeExistingCString(ref type))
+            return null;
         return Encoding.ASCII.GetString(type) switch
         {
             "rsa-sha2-256" or "rsa-sha2-512" => "ssh-rsa",
@@ -339,6 +346,8 @@ public static class LinuxConfigurationExtensions
     private static (string Type, string Blob)? ExistingKeyIdentity(ReadOnlySpan<byte> type, ReadOnlySpan<byte> blob)
     {
         var name = NormalizeExistingKeyType(type);
+        if (name is null)
+            return null;
         // OpenSSH's base64 decoder ignores ASCII whitespace, including vertical tab and form feed.
         var encoded = string.Concat(Encoding.ASCII.GetString(blob).Where(c => c is not (' ' or '\t' or '\r' or '\n' or '\v' or '\f')));
         var bytes = new byte[encoded.Length];
@@ -358,33 +367,10 @@ public static class LinuxConfigurationExtensions
         var fields = blob;
         if (!ReadString(ref fields, out var wireType) || NormalizeExistingKeyType(wireType) != type)
             return null;
-        // Existing keys can contain redundant positive mpint sign bytes. Declarations cannot.
-        if (type is "ssh-rsa" or "ssh-dss")
-            return NormalizeMpints(type, fields);
-
-        var remaining = fields;
-        if (!ReadKeyFields(type, ref remaining) || !remaining.IsEmpty)
-            return null;
-        var canonicalType = Encoding.ASCII.GetBytes(type);
-        if (wireType.SequenceEqual(canonicalType))
-            return blob.ToArray();
-        using var output = new MemoryStream();
-        WriteWireString(output, canonicalType);
-        output.Write(fields);
-        return output.ToArray();
-    }
-
-    private static byte[]? NormalizeMpints(string type, ReadOnlySpan<byte> blob)
-    {
         using var output = new MemoryStream();
         WriteWireString(output, Encoding.ASCII.GetBytes(type));
-        for (var i = 0; i < (type == "ssh-rsa" ? 2 : 4); i++)
-        {
-            if (!ReadString(ref blob, out var value) || !NormalizePositiveMpint(ref value))
-                return null;
-            WriteWireString(output, value);
-        }
-        return blob.IsEmpty ? output.ToArray() : null;
+        return ReadKeyFields(type, ref fields, existing: true, canonical: output) && fields.IsEmpty
+            ? output.ToArray() : null;
     }
 
     private static void WriteWireString(Stream output, ReadOnlySpan<byte> value)
@@ -484,26 +470,29 @@ public static class LinuxConfigurationExtensions
         return ReadKeyFields(type, ref blob) && blob.IsEmpty;
     }
 
-    private static bool ReadKeyFields(string type, ref ReadOnlySpan<byte> blob, bool allowRedundantMpints = false)
+    private static bool ReadKeyFields(string type, ref ReadOnlySpan<byte> blob, bool existing = false,
+        Stream? canonical = null)
     {
-
         var valid = type switch
         {
-            "ssh-rsa" => ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints),
-            "ssh-dss" => ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints) &&
-                ReadPositiveMpint(ref blob, allowRedundantMpints) && ReadPositiveMpint(ref blob, allowRedundantMpints),
-            "ssh-ed25519" or "sk-ssh-ed25519@openssh.com" =>
-                ReadString(ref blob, out var key) && key.Length == 32,
+            "ssh-rsa" => ReadPositiveMpint(ref blob, existing, canonical) && ReadPositiveMpint(ref blob, existing, canonical),
+            "ssh-dss" => ReadPositiveMpint(ref blob, existing, canonical) && ReadPositiveMpint(ref blob, existing, canonical) &&
+                ReadPositiveMpint(ref blob, existing, canonical) && ReadPositiveMpint(ref blob, existing, canonical),
+            "ssh-ed25519" or "sk-ssh-ed25519@openssh.com" => ReadEd25519Key(ref blob, canonical),
             "ecdsa-sha2-nistp256" or "sk-ecdsa-sha2-nistp256@openssh.com" =>
-                ReadEcPoint(ref blob, "nistp256"u8, 65),
-            "ecdsa-sha2-nistp384" => ReadEcPoint(ref blob, "nistp384"u8, 97),
-            "ecdsa-sha2-nistp521" => ReadEcPoint(ref blob, "nistp521"u8, 133),
+                ReadEcPoint(ref blob, "nistp256"u8, 65, existing, canonical),
+            "ecdsa-sha2-nistp384" => ReadEcPoint(ref blob, "nistp384"u8, 97, existing, canonical),
+            "ecdsa-sha2-nistp521" => ReadEcPoint(ref blob, "nistp521"u8, 133, existing, canonical),
             _ => false
         };
-        if (valid && type.StartsWith("sk-", StringComparison.Ordinal))
-            valid = ReadString(ref blob, out var application) && !application.IsEmpty &&
-                !application.Contains((byte)0);
-        return valid;
+        if (!valid || !type.StartsWith("sk-", StringComparison.Ordinal))
+            return valid;
+        if (!ReadString(ref blob, out var application) ||
+            (existing && !NormalizeExistingCString(ref application)) || application.IsEmpty || application.Contains((byte)0))
+            return false;
+        if (canonical is not null)
+            WriteWireString(canonical, application);
+        return true;
     }
 
     // Recognize certificate wire envelopes only when scanning existing entries. A certificate
@@ -518,7 +507,7 @@ public static class LinuxConfigurationExtensions
         var keyType = type[..^suffix.Length];
         if (keyType.StartsWith("sk-", StringComparison.Ordinal))
             keyType += "@openssh.com";
-        if (!ReadKeyFields(keyType, ref blob, allowRedundantMpints: true) || blob.Length < 12 ||
+        if (!ReadKeyFields(keyType, ref blob, existing: true) || blob.Length < 12 ||
             BinaryPrimitives.ReadUInt32BigEndian(blob[8..]) is not (1 or 2))
             return false;
         blob = blob[12..]; // serial and certificate type
@@ -538,7 +527,7 @@ public static class LinuxConfigurationExtensions
         var signingName = NormalizeExistingKeyType(signingType);
         // Signature formats vary by algorithm. Only the outer wire string matters for
         // recognizing the certificate's comment boundary, not signature verification.
-        return NormalizeExistingKeyBlob(signingName, signingKey) is not null &&
+        return signingName is not null && NormalizeExistingKeyBlob(signingName, signingKey) is not null &&
             !signature.IsEmpty;
     }
 
@@ -567,20 +556,43 @@ public static class LinuxConfigurationExtensions
         return true;
     }
 
-    private static bool ReadPositiveMpint(ref ReadOnlySpan<byte> blob, bool allowRedundantZeros)
+    private static bool ReadPositiveMpint(ref ReadOnlySpan<byte> blob, bool existing, Stream? canonical)
     {
         if (!ReadString(ref blob, out var value))
             return false;
-        return allowRedundantZeros ? NormalizePositiveMpint(ref value) : !value.IsEmpty &&
+        // Existing keys can contain redundant positive mpint sign bytes. Declarations cannot.
+        var valid = existing ? NormalizePositiveMpint(ref value) : !value.IsEmpty &&
             (value[0] & 0x80) == 0 &&
             (value[0] != 0 || (value.Length > 1 && (value[1] & 0x80) != 0));
+        if (valid && canonical is not null)
+            WriteWireString(canonical, value);
+        return valid;
+    }
+
+    private static bool ReadEd25519Key(ref ReadOnlySpan<byte> blob, Stream? canonical)
+    {
+        if (!ReadString(ref blob, out var key) || key.Length != 32)
+            return false;
+        if (canonical is not null)
+            WriteWireString(canonical, key);
+        return true;
     }
 
     // OpenSSH emits an uncompressed SEC1 point. Check the curve identifier and
     // encoded length, but leave point-on-curve checks to SSH implementations.
-    private static bool ReadEcPoint(ref ReadOnlySpan<byte> blob, ReadOnlySpan<byte> curve, int length) =>
-        ReadString(ref blob, out var wireCurve) && wireCurve.SequenceEqual(curve) &&
-        ReadString(ref blob, out var point) && point.Length == length && point[0] == 4;
+    private static bool ReadEcPoint(ref ReadOnlySpan<byte> blob, ReadOnlySpan<byte> curve, int length,
+        bool existing, Stream? canonical)
+    {
+        if (!ReadString(ref blob, out var wireCurve) || (existing && !NormalizeExistingCString(ref wireCurve)) ||
+            !wireCurve.SequenceEqual(curve) || !ReadString(ref blob, out var point) || point.Length != length || point[0] != 4)
+            return false;
+        if (canonical is not null)
+        {
+            WriteWireString(canonical, wireCurve);
+            WriteWireString(canonical, point);
+        }
+        return true;
+    }
 
     private static void ValidateSchedule(string? schedule)
     {

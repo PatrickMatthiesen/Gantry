@@ -190,6 +190,51 @@ public sealed class LinuxConfigurationTests
     }
 
     [Theory]
+    [InlineData("ecdsa-sha2-nistp256", "nistp256", 65, true, false)]
+    [InlineData("ecdsa-sha2-nistp384", "nistp384", 97, true, false)]
+    [InlineData("ecdsa-sha2-nistp521", "nistp521", 133, true, false)]
+    [InlineData("sk-ssh-ed25519@openssh.com", "", 32, false, true)]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "nistp256", 65, true, false)]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "nistp256", 65, false, true)]
+    [InlineData("sk-ecdsa-sha2-nistp256@openssh.com", "nistp256", 65, true, true)]
+    public async Task NonExclusiveAuthorizedKeysPreservesEquivalentExistingWireStrings(string type, string curve,
+        int length, bool terminalCurve, bool terminalApplication)
+    {
+        var fields = new List<byte[]>();
+        var equivalentFields = new List<byte[]>();
+        if (curve.Length > 0)
+        {
+            fields.Add(Encoding.ASCII.GetBytes(curve));
+            equivalentFields.Add(Encoding.ASCII.GetBytes(terminalCurve ? curve + "\0" : curve));
+        }
+        var point = curve.Length > 0 ? EcPoint(length) : new byte[length];
+        fields.Add(point);
+        equivalentFields.Add(point);
+        if (type.StartsWith("sk-", StringComparison.Ordinal))
+        {
+            fields.Add("ssh:application"u8.ToArray());
+            equivalentFields.Add(Encoding.ASCII.GetBytes(terminalApplication ? "ssh:application\0" : "ssh:application"));
+        }
+        var key = WireKey(type, type, fields.ToArray());
+        var equivalent = WireKey(type, type, equivalentFields.ToArray());
+        byte[] existing = [.. "# "u8, 0xff, .. "\r\n\trestrict,no-pty\t"u8, .. Encoding.ASCII.GetBytes(equivalent)];
+        var fixture = Fixture();
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Restricted wire strings", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [key], name: "Keys", exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing);
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", PlanDisposition.NoChange);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Keys", StepOutcome.Unchanged);
+        target.AssertFile(KeysPath, existing);
+
+        var builder = new PipelineBuilder("Invalid declared wire strings");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [equivalent]));
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [equivalent], exclusive: false));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    [Theory]
     [InlineData("ssh-rsa")]
     [InlineData("rsa-sha2-512")]
     [InlineData("ssh-dss")]
@@ -341,17 +386,8 @@ public sealed class LinuxConfigurationTests
     [InlineData("rsa-sha2-512-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com", "rsa-sha2-256")]
     public async Task NonExclusiveAuthorizedKeysDoesNotTreatCertificateAliasCommentsAsKeys(string type, string wireType, string signingType)
     {
-        var prefix = Convert.FromBase64String(WireKey(type, wireType, [1], [1, 0, 1], [0, 128]).Split(' ')[1]);
-        var signingKey = Convert.FromBase64String(WireKey(signingType, signingType, [1, 0, 1], [0, 128]).Split(' ')[1]);
-        var signingLength = new byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(signingLength, (uint)signingKey.Length);
-        byte[] blob = [.. prefix,
-            .. new byte[8], 0, 0, 0, 1, // serial and certificate type
-            .. new byte[8], // empty key ID and principals
-            .. new byte[16], // validity timestamps
-            .. new byte[12], // empty critical options, extensions and reserved field
-            .. signingLength, .. signingKey, 0, 0, 0, 1, 1]; // opaque signature
-        var certificate = type + " " + Convert.ToBase64String(blob);
+        var certificate = WireCertificate(type, wireType, WireKey(signingType, signingType, [1, 0, 1], [0, 128]),
+            [1, 0, 1], [0, 128]);
         var fixture = Fixture();
         var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
         var target = fixture.Target("linux").WithFile(KeysPath, existing);
@@ -363,6 +399,44 @@ public sealed class LinuxConfigurationTests
         var builder = new PipelineBuilder("Invalid certificate declaration");
         Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [certificate]));
         Assert.Empty(builder.Build().Body);
+    }
+
+    [Fact]
+    public async Task NonExclusiveAuthorizedKeysRecognizesExistingCertificateWireStringComments()
+    {
+        const string type = "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com";
+        var signingKey = WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256\0", "nistp256\0"u8.ToArray(), EcPoint(65));
+        var certificate = WireCertificate(type, type + "\0", signingKey,
+            "nistp256\0"u8.ToArray(), EcPoint(65), "ssh:application\0"u8.ToArray());
+        var fixture = Fixture();
+        var existing = $"{certificate} {Key}\nrestrict {certificate} {Key}\n";
+        var target = fixture.Target("linux").WithFile(KeysPath, existing);
+        var pipeline = PipelineBuilder.Build("Certificate wire string comments", builder =>
+            builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], exclusive: false));
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing + Key + "\n");
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded();
+        target.AssertFile(KeysPath, existing + Key + "\n");
+
+        var builder = new PipelineBuilder("Invalid certificate declaration");
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [certificate]));
+        Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [certificate], exclusive: false));
+        Assert.Empty(builder.Build().Body);
+    }
+
+    private static string WireCertificate(string type, string wireType, string signingPublicKey, params byte[][] fields)
+    {
+        var prefix = Convert.FromBase64String(WireKey(type, wireType, [[1], .. fields]).Split(' ')[1]);
+        var signingKey = Convert.FromBase64String(signingPublicKey.Split(' ')[1]);
+        var signingLength = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(signingLength, (uint)signingKey.Length);
+        byte[] blob = [.. prefix,
+            .. new byte[8], 0, 0, 0, 1, // serial and certificate type
+            .. new byte[8], // empty key ID and principals
+            .. new byte[16], // validity timestamps
+            .. new byte[12], // empty critical options, extensions and reserved field
+            .. signingLength, .. signingKey, 0, 0, 0, 1, 1]; // opaque signature
+        return type + " " + Convert.ToBase64String(blob);
     }
 
     [Theory]
@@ -672,15 +746,19 @@ public sealed class LinuxConfigurationTests
             WireKey("rsa-sha2-256", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 }),
             WireKey("rsa-sha2-512", "ssh-rsa", new byte[] { 1, 0, 1 }, new byte[] { 0, 128 }),
             WireKey("ssh-ed25519", "ssh-rsa", new byte[32]),
+            WireKey("ssh-ed25519", "ssh-ed25519\0\0", new byte[32]),
             WireKey("ssh-ed25519", "ssh-ed25519", new byte[31]),
             WireKey("ssh-ed25519", "ssh-ed25519", new byte[32], []),
             WireKey("ssh-rsa", "ssh-rsa", new byte[] { 128 }, new byte[] { 1 }),
             WireKey("ssh-rsa", "ssh-rsa", new byte[] { 0, 1 }, new byte[] { 1 }),
             WireKey("ssh-rsa", "ssh-rsa", new byte[] { 1 }),
             WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp384"u8.ToArray(), EcPoint(65)),
+            WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp256\0\0"u8.ToArray(), EcPoint(65)),
             WireKey("ecdsa-sha2-nistp256", "ecdsa-sha2-nistp256", "nistp256"u8.ToArray(), EcPoint(64)),
             WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32]),
             WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32], [0]),
+            WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32], "ssh:\0application"u8.ToArray()),
+            WireKey("sk-ssh-ed25519@openssh.com", "sk-ssh-ed25519@openssh.com", new byte[32], "ssh:\0\0"u8.ToArray()),
             WireKey("ssh-unknown", "ssh-unknown", new byte[32]),
             "ssh-ed25519 " + Convert.ToBase64String([255, 255, 255, 255])
         };
@@ -688,6 +766,7 @@ public sealed class LinuxConfigurationTests
         {
             var builder = new PipelineBuilder("Invalid key");
             Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, key]));
+            Assert.Throws<ArgumentException>(() => builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key, key], exclusive: false));
             Assert.Empty(builder.Build().Body);
         }
     }
