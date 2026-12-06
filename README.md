@@ -188,6 +188,28 @@ scope.EnsureAptRepository("example", "https://packages.example.invalid/debian",
 scope.EnsureAptPin("example-agent", ["example-agent"], "version 1.2.*", 900);
 ```
 
+### Docker Compose stacks
+
+Add `Gantry.Modules.Docker` to your host project. Targets need Docker with the Compose v2 plugin and permission to manage the project.
+
+```csharp
+using Gantry.Modules.Docker;
+
+// Inside a target scope:
+s.EnsureComposeStack(["/opt/app/compose.yaml", "/opt/app/compose.prod.yaml"],
+    projectName: "app", pull: ComposePullPolicy.Missing,
+    removeOrphans: true, wait: true, waitTimeout: TimeSpan.FromMinutes(2));
+
+// Alternatively, recreate the stack when a managed bind-mounted configuration file changes.
+var config = s.WriteFile(s.Platform.Linux("/opt/app/config.json"), "{}"u8.ToArray());
+s.EnsureComposeStack("/opt/app/compose.yaml", projectName: "app",
+    recreateOnChange: [config]);
+```
+
+`Running` creates or starts missing and stopped services, and reconciles unhealthy containers and changed service configuration. A dependency with `condition: service_completed_successfully` satisfies Running after a successful exit. Health recovery and changed recreation triggers can recreate the entire selected stack. `Stopped` stops the stack without removing its containers. `Absent` removes the stack with `docker compose down`, including declared project networks left after container removal. Pass `removeVolumes: true` only if you intend to delete its Compose-managed volumes. The optional `workingDirectory`, `envFile`, and `profiles` select the Compose configuration for both the probe and apply. Services in disabled profiles remain outside the desired state. Use `profiles: ["*"]` to select all profiles. One-off containers created with `docker compose run` do not determine whether reconciliation is needed. `pull` controls image pulling during a required `up`, not image polling on an otherwise current stack.
+
+Plan reads the current Compose configuration and container state without starting, stopping, pulling, or removing anything. Gantry defers the probe when earlier pending writes could affect its result or when it depends on an apply result. Apply probes again after those writes. The returned `ValueRef<ChangeResult>` reports whether apply made a change. Pass file change references in `recreateOnChange` to recreate containers when their external configuration changes.
+
 ### CyberArk Central Credential Provider (CCP)
 
 Add the `Gantry.Secrets.CyberArk` NuGet package to your host project. Register the provider in `Program.cs` before calling `RunAsync`:
