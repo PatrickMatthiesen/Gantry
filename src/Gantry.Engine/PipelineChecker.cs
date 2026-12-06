@@ -87,6 +87,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         private readonly EnvironmentSource? _source = EnvironmentSources.Find(environment);
         private readonly HashSet<string> _providers = environment.SecretProviders.Select(provider => provider.Id)
             .ToHashSet(StringComparer.Ordinal);
+        // Controller outputs are sequential pipeline values, independent of host selection and lexical host frames.
+        private readonly HashSet<ValueRef> _controllerValues = [];
+        private readonly HashSet<ValueRef> _hostValues = [];
 
         private bool _hasPipelineTargets;
 
@@ -132,7 +135,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     }
                 }
             }
-            Block(pipeline.Body, selection.Targets, [], pipeline.Name, selection);
+            Block(pipeline.Body, selection.Targets, [], pipeline.Name, selection, pipelineLevel: true);
             if (selection.Filtered && selection.Targets.Count > 0 && !_hasPipelineTargets)
             {
                 Error("TARGET_FILTER_NO_PIPELINE_MATCH",
@@ -240,13 +243,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
-            HashSet<ValueRef> defined, string scope, TargetSelection selection, bool inSession = false)
+            HashSet<ValueRef> defined, string scope, TargetSelection selection, bool inSession = false,
+            bool pipelineLevel = false)
         {
             foreach (var node in nodes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var path = $"{scope} / {node.Name}";
-                if (node is not (ScopeNode or WhenNode))
+                if (node is not (ScopeNode or WhenNode or LocalStepNode))
                     _hasPipelineTargets |= targets.Count > 0;
                 switch (node)
                 {
@@ -254,10 +258,29 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         IReadOnlyList<TargetHost> selected;
                         try
                         {
-                            selected = selection.Resolve(nested.Targets);
-                            if (selected.Count == 0 &&
-                                (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
-                                Error("SELECTOR_EMPTY", $"{path} selects no targets.");
+                            if (nested.Export is { } export)
+                            {
+                                // A filter must not change the declared cardinality or membership of a producing scope.
+                                var producers = nested.Targets.Resolve(environment.Targets);
+                                var selectedIds = selection.Targets.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
+                                selected = producers.Where(target => selectedIds.Contains(target.Id)).ToArray();
+                                if (export.IsSingle && producers.Count != 1)
+                                    Error("SCOPE_EXPORT_CARDINALITY", $"{path} exports a scalar value and must select exactly one target in the full inventory; found {producers.Count}.");
+                                else if (producers.Count == 0)
+                                    Error("SELECTOR_EMPTY", $"{path} selects no targets.");
+                                if (selected.Count != producers.Count)
+                                {
+                                    var missing = producers.Where(target => !selectedIds.Contains(target.Id)).Select(target => target.Id);
+                                    Error("SCOPE_EXPORT_TARGET_FILTER", $"{path} exports '{export.Output.Name}', but the target filter excludes producer target(s): {string.Join(", ", missing)}. Include all producer targets or remove the target filter.");
+                                }
+                            }
+                            else
+                            {
+                                selected = selection.Resolve(nested.Targets);
+                                if (selected.Count == 0 &&
+                                    (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
+                                    Error("SELECTOR_EMPTY", $"{path} selects no targets.");
+                            }
                         }
                         catch (InvalidOperationException)
                         {
@@ -269,8 +292,32 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
                         var inherited = selected.All(target => targets.Any(parent => parent.Id == target.Id))
                             ? defined : [];
-                        Block(nested.Body, selected, new HashSet<ValueRef>(inherited), path, selection, inSession);
+                        var scopeValues = new HashSet<ValueRef>(inherited);
+                        Block(nested.Body, selected, scopeValues, path, selection, inSession);
                         Rescue(nested.OnFailure, selected, inherited, path, selection, inSession);
+                        if (nested.Export is { } scopeExport)
+                        {
+                            if (!pipelineLevel)
+                                Error("SCOPE_EXPORT_NESTED", $"{path} cannot export a value from a nested scope. Move the producer to the pipeline's top level.");
+                            if (scopeExport.Source.IsTargetValue || inherited.Contains(scopeExport.Source) ||
+                                _controllerValues.Contains(scopeExport.Source) || !scopeValues.Contains(scopeExport.Source))
+                                Error("SCOPE_EXPORT_SOURCE", $"{path} must export a value defined directly in its own scope body; '{scopeExport.Source.Name}' is not such a value.");
+                            if (pipelineLevel)
+                                DefineController(scopeExport.Output);
+                        }
+                        break;
+                    case LocalStepNode local:
+                        if (!pipelineLevel)
+                            Error("LOCAL_STEP_NESTED", $"{path} cannot run a controller step inside a scope, session, condition or rescue. Move it to the pipeline's top level.");
+                        foreach (var reference in local.Dependencies)
+                        {
+                            if (reference.IsTargetValue || _hostValues.Contains(reference))
+                                Error("LOCAL_STEP_DEPENDENCY", $"{path} requires controller values, but '{reference.Name}' is a host value. Export it from a scope first.");
+                            else if (!_controllerValues.Contains(reference))
+                                Error("VALUE_UNDEFINED", $"{path} uses '{reference.Name}' before it is defined as a controller value.");
+                        }
+                        if (pipelineLevel)
+                            DefineController(local.Output);
                         break;
                     case SessionNode session:
                         if (session.Shell is { } shell)
@@ -430,7 +477,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
                 void Define(ValueRef reference)
                 {
-                    if (!defined.Add(reference))
+                    _hostValues.Add(reference);
+                    if (_controllerValues.Contains(reference) || !defined.Add(reference))
+                        Error("VALUE_DUPLICATE", $"{path} defines output '{reference.Name}' more than once.");
+                }
+
+                void DefineController(ValueRef reference)
+                {
+                    if (reference.IsTargetValue || _hostValues.Contains(reference) || !_controllerValues.Add(reference))
                         Error("VALUE_DUPLICATE", $"{path} defines output '{reference.Name}' more than once.");
                 }
 
@@ -471,7 +525,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             foreach (var target in targets)
                                 CheckTargetVariable(reference, variable, target, path);
                         }
-                        else if (!reference.IsTargetValue && !defined.Contains(reference))
+                        else if (!reference.IsTargetValue && !defined.Contains(reference) && !_controllerValues.Contains(reference))
                             Error("VALUE_UNDEFINED", $"{path} uses '{reference.Name}' before it is defined in this scope.");
                     }
                 }

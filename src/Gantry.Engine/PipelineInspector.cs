@@ -97,6 +97,9 @@ public static class PipelineInspector
                         Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells)
                     };
 
+                case LocalStepNode local:
+                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", local.Name);
+
                 case WaitUntilNode wait:
                     selected.UnionWith(hosts.Select(host => host.Id));
                     return new PipelineNode("waitUntil", wait.Name)

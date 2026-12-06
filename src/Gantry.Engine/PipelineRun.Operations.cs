@@ -86,7 +86,7 @@ internal sealed partial class PipelineRun
                     .ConfigureAwait(false);
                 var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
                     host.Plan.Files.Count > 0 || host.Plan.Services.Count > 0);
-                var summary = read.Redacted ? null : SummarizeReadExec(command, pending);
+                var summary = read.Redacted || _suppressSummaries ? null : SummarizeReadExec(command, pending);
                 if (pending)
                 {
                     host.Defer(read.Output);
@@ -185,7 +185,7 @@ internal sealed partial class PipelineRun
                 ReadExecNode read => probeHost.Read(read.Output),
                 _ => throw new InvalidOperationException("An unsupported wait probe reached execution.")
             };
-            lastSummary = node.Probe switch
+            lastSummary = _suppressSummaries ? null : node.Probe switch
             {
                 ReadFileNode => value is null ? "File missing." : "File exists.",
                 ReadServiceNode => $"Service state: {(ServiceState)value!}.",
@@ -222,8 +222,9 @@ internal sealed partial class PipelineRun
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        throw new StepException("WAIT_UNTIL_TIMEOUT",
-            $"Wait timed out after {AttemptSummary()}. Last completed result: {lastSummary ?? "No probe completed."}");
+        throw new StepException("WAIT_UNTIL_TIMEOUT", _suppressSummaries
+            ? $"Wait timed out after {AttemptSummary()}."
+            : $"Wait timed out after {AttemptSummary()}. Last completed result: {lastSummary ?? "No probe completed."}");
     }
 
     // .NET timers truncate fractional milliseconds. Round up to avoid a zero-delay polling loop.
@@ -378,6 +379,8 @@ internal sealed partial class PipelineRun
             host.Defer(output);
             if (!sameContent)
             {
+                if (_suppressSummaries)
+                    return OperationResult.Change;
                 var (summary, diff) = FilePlanDiff.Describe(path, current, desired, _redactor);
                 return new OperationResult(PlanDisposition.Change, summary, diff);
             }
@@ -1017,7 +1020,7 @@ internal sealed partial class PipelineRun
     {
         AppliedSteps.Enqueue(new AppliedStep(_redactor.Redact(target), RedactPath(path), outcome, duration)
         {
-            Summary = RedactText(summary)
+            Summary = ReportSummary(summary)
         });
         Report(ExecutionEventKind.StepCompleted, path, target, outcome, duration, summary: summary);
     }

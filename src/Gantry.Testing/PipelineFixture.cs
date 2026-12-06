@@ -19,6 +19,8 @@ public sealed class PipelineFixture
     private readonly List<SecretProviderConfig> _providerConfigs;
     private readonly Dictionary<string, Dictionary<(string Key, string Version), ReadOnlyMemory<byte>>> _secrets =
         new(StringComparer.OrdinalIgnoreCase);
+    private string? _targetFilter;
+    private IProgress<ExecutionEvent>? _events;
 
     public PipelineFixture(EnvironmentConfig? environment = null)
     {
@@ -42,6 +44,20 @@ public sealed class PipelineFixture
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _inputs[name] = value;
+        return this;
+    }
+
+    /// <summary>Restricts subsequent runs by target ID or address glob. Pass null to clear the filter.</summary>
+    public PipelineFixture WithTargetFilter(string? targetFilter)
+    {
+        _targetFilter = targetFilter;
+        return this;
+    }
+
+    /// <summary>Receives events from subsequent plan and apply runs, including apply preflight.</summary>
+    public PipelineFixture WithEvents(IProgress<ExecutionEvent>? events)
+    {
+        _events = events;
         return this;
     }
 
@@ -76,7 +92,7 @@ public sealed class PipelineFixture
     {
         var (engine, request) = CreateRun(factory, cancellationToken);
         var before = SnapshotUnhandledCommands();
-        var result = await engine.PlanAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var result = await engine.PlanAsync(request, _events, cancellationToken).ConfigureAwait(false);
         return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
     }
 
@@ -88,7 +104,7 @@ public sealed class PipelineFixture
     {
         var (engine, request) = CreateRun(factory, cancellationToken);
         var before = SnapshotUnhandledCommands();
-        var result = await engine.ApplyAsync(request, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var result = await engine.ApplyAsync(request, _events, cancellationToken).ConfigureAwait(false);
         return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
     }
 
@@ -143,6 +159,6 @@ public sealed class PipelineFixture
                 new Dictionary<(string Key, string Version), ReadOnlyMemory<byte>>(entry.Value))));
         var pipeline = factory(environment.Inputs);
         ArgumentNullException.ThrowIfNull(pipeline);
-        return (new GantryEngine(_transport, resolver), new EngineRequest(pipeline, environment));
+        return (new GantryEngine(_transport, resolver), new EngineRequest(pipeline, environment) { TargetFilter = _targetFilter });
     }
 }
