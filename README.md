@@ -133,6 +133,8 @@ Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a 
 
 Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
 
+For offline host tests, call `builder.DisableDefaultSshTransport()` alongside `AddTargetTransport`. If no selector matches a target when opening its session, Gantry reports an error instead of attempting an SSH connection.
+
 ### Windows WinRM transport
 
 Add `Gantry.Transport.WinRm` to your host project for Windows targets with a WinRM HTTPS listener on port 5986. The package uses WinRS and Windows PowerShell without installing Gantry on the target. Register it for the Windows targets that use WinRM:
@@ -317,9 +319,20 @@ dotnet test PipelineTests
 
 For factories that accept an input dictionary, set values with `WithInput` and pass the factory itself to `PlanAsync` or `ApplyAsync`. Seed an individual target with `WithFile`, `WithService`, and `WithCommandResponse`. Supply fake secret values with `WithSecret` and the matching `SecretRef`, including its version.
 
+Use a command predicate when the same script takes different environment variables or timeouts:
+
+```csharp
+var target = fixture.Target("example-01");
+target.WithCommandResponse(command => command.Script == "check-status" &&
+    command.Environment?.GetValueOrDefault("COMPONENT") == "api",
+    new CommandResult(0, "ready", ""));
+```
+
+The first matching predicate in registration order takes precedence over exact script responses and built-in simulation. If no predicate matches, exact script matching and built-in simulation work as before. `WithCommandResponses` accepts either a script or a predicate and returns responses in order, repeating the last response on subsequent matches. `AssertCommandInvoked` also accepts a predicate and an optional count. Both evaluate the recorded command snapshot. `Dictionary`, `ConcurrentDictionary`, `SortedDictionary`, `SortedList`, immutable and frozen dictionaries retain their key comparer. Other environment dictionaries use ordinal key matching in the snapshot.
+
 Plan runs read-only probes without changing fixture state. Assert intended changes with `plan.AssertChanged(targetId, stepName)`, then assert actual files and services with `fixture.Target(targetId).AssertFile(path, content)` and `AssertService(name, state)` after apply. `AssertIdempotentAsync(pipeline)` applies twice and fails if the second run reports changes, failures, or recoveries. If you pass a factory, the helper rebuilds the pipeline for each apply. Run a fixture sequentially. Targets retain their state and command history between runs. Apply includes a preflight plan, so read-only probes can execute twice per apply.
 
-Commands not handled by the fixture's built-in behavior or an explicit `WithCommandResponse` cause the run to fail, even if a pipeline rescue block recovers. Call `AssertSucceeded()` on each result so an unexpected command fails the test. The fixture does not execute arbitrary shell scripts.
+Commands not handled by the fixture's built-in behavior or an explicit `WithCommandResponse` cause the run to fail, even if a pipeline rescue block recovers. A response predicate that throws also fails the run. Call `AssertSucceeded()` on each result so an unexpected command fails the test. The fixture does not execute arbitrary shell scripts.
 
 ## Project interfaces
 

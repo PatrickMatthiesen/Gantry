@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -941,6 +942,80 @@ public sealed class EngineTests
         Assert.Equal(!recoverySucceeds, result.Diagnostics.Any(diagnostic => diagnostic.Code == "SERVICE_RECOVERY"));
         Assert.Equal(1, starts);
         Assert.Equal(recoverySucceeds ? ServiceState.Running : ServiceState.Stopped, host.Services[AdGuard.Name]);
+    }
+
+    [Fact]
+    public async Task MissingTransportDuringServiceRecoveryPreservesBothDiagnostics()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Services[AdGuard.Name] = ServiceState.Running;
+        var match = true;
+        var selections = 0;
+        host.CommandHandler = (_, command, _) =>
+        {
+            if (command.Script.StartsWith("systemctl stop", StringComparison.Ordinal))
+            {
+                host.Services[AdGuard.Name] = ServiceState.Stopped;
+                match = false;
+                return Respond(1);
+            }
+            return Pass();
+        };
+        var transport = new SelectingTargetTransport([_ =>
+        {
+            selections++;
+            return match ? fixture.Transport : null;
+        }], null);
+        var engine = new GantryEngine(transport, fixture.Resolver);
+        var pipeline = PipelineBuilder.Build("recover failed stop", graph =>
+            graph.ServiceAction(graph.Platform.Linux(AdGuard), ServiceAction.Stop));
+
+        var result = await engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_ACTION");
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "SERVICE_RECOVERY");
+        var missing = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "TARGET_TRANSPORT_UNAVAILABLE");
+        Assert.Contains("'a'", missing.Message);
+        Assert.Contains("AddTargetTransport", missing.Message);
+        Assert.Equal(3, selections);
+        Assert.Equal(2, host.Sessions.Count);
+        Assert.Equal(ServiceState.Stopped, host.Services[AdGuard.Name]);
+    }
+
+    [Fact]
+    public async Task MissingTransportDuringStageCleanupPreservesOriginalFailure()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        var match = true;
+        var selections = 0;
+        host.AfterFileStaging = async (_, _) =>
+        {
+            match = false;
+            await host.Sessions.Last().DisposeAsync();
+            throw new IOException("Stage operation failed.");
+        };
+        var transport = new SelectingTargetTransport([_ =>
+        {
+            selections++;
+            return match ? fixture.Transport : null;
+        }], null);
+        var engine = new GantryEngine(transport, fixture.Resolver);
+        var pipeline = PipelineBuilder.Build("write file", graph =>
+            graph.WriteFile(graph.Platform.Linux("/config"), Bytes("new content")));
+
+        var result = await engine.ApplyAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "STEP_FAILED");
+        var missing = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "TARGET_TRANSPORT_UNAVAILABLE");
+        Assert.Contains("'a'", missing.Message);
+        Assert.Contains("AddTargetTransport", missing.Message);
+        Assert.Equal(3, selections);
+        Assert.Equal(2, host.Sessions.Count);
+        Assert.False(host.Files.ContainsKey("/config"));
     }
 
     [Fact]

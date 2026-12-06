@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.Text;
 using Gantry.Core.Ir;
@@ -12,6 +14,8 @@ public sealed class TargetFixture
 {
     private readonly InMemoryTarget _host;
     private readonly ConcurrentQueue<ShellCommand> _commands = new();
+    private readonly ConcurrentQueue<(Func<ShellCommand, bool> Predicate, Queue<CommandResult> Responses)> _predicateResponses = new();
+    private int _failedPredicateCount;
 
     internal TargetFixture(InMemoryTarget host)
     {
@@ -19,18 +23,50 @@ public sealed class TargetFixture
         host.ThrowOnUnhandledCommand = true;
         host.CommandHandler = (_, command, _) =>
         {
-            _commands.Enqueue(command with
+            var recorded = command with
             {
-                Environment = command.Environment is { } environment
-                    ? new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(environment))
-                    : null
-            });
+                Environment = SnapshotEnvironment(command.Environment)
+            };
+            _commands.Enqueue(recorded);
+            foreach (var (predicate, responses) in _predicateResponses)
+            {
+                bool matches;
+                try
+                {
+                    matches = predicate(recorded);
+                }
+                catch
+                {
+                    Interlocked.Increment(ref _failedPredicateCount);
+                    throw;
+                }
+                if (!matches)
+                    continue;
+                lock (responses)
+                    return ValueTask.FromResult<CommandResult?>(responses.Count > 1 ? responses.Dequeue() : responses.Peek());
+            }
             return ValueTask.FromResult<CommandResult?>(null);
         };
     }
 
     public TargetHost Target => _host.Target;
     internal int UnhandledCommandCount => _host.UnhandledCommandCount;
+    internal int FailedPredicateCount => Volatile.Read(ref _failedPredicateCount);
+
+    private static IReadOnlyDictionary<string, string>? SnapshotEnvironment(IReadOnlyDictionary<string, string>? environment) =>
+        environment switch
+        {
+            null => null,
+            IImmutableDictionary<string, string> or FrozenDictionary<string, string> => environment,
+            SortedDictionary<string, string> sorted => new ReadOnlyDictionary<string, string>(new SortedDictionary<string, string>(sorted, sorted.Comparer)),
+            SortedList<string, string> sorted => new ReadOnlyDictionary<string, string>(new SortedList<string, string>(sorted, sorted.Comparer)),
+            _ => new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(environment, environment switch
+            {
+                Dictionary<string, string> dictionary => dictionary.Comparer,
+                ConcurrentDictionary<string, string> concurrent => concurrent.Comparer,
+                _ => StringComparer.Ordinal
+            }))
+        };
 
     /// <summary>A snapshot of all commands executed so far, including built-in simulation and plan probes.</summary>
     public IReadOnlyList<ShellCommand> Commands => Array.AsReadOnly(_commands.ToArray());
@@ -75,6 +111,25 @@ public sealed class TargetFixture
         return this;
     }
 
+    /// <summary>Registers a response for commands matching a predicate. The first matching predicate takes precedence over exact script matches.</summary>
+    public TargetFixture WithCommandResponse(Func<ShellCommand, bool> predicate, CommandResult result)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        ArgumentNullException.ThrowIfNull(result);
+        return WithCommandResponses(predicate, result);
+    }
+
+    /// <summary>Registers responses for commands matching a predicate. The first matching predicate takes precedence over exact script matches, and the final response repeats.</summary>
+    public TargetFixture WithCommandResponses(Func<ShellCommand, bool> predicate, params CommandResult[] responses)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
+        ArgumentNullException.ThrowIfNull(responses);
+        if (responses.Length == 0 || responses.Any(response => response is null))
+            throw new ArgumentException("At least one non-null response is required.", nameof(responses));
+        _predicateResponses.Enqueue((predicate, new Queue<CommandResult>(responses)));
+        return this;
+    }
+
     public void AssertFile(string path, string content)
     {
         ArgumentNullException.ThrowIfNull(content);
@@ -107,9 +162,16 @@ public sealed class TargetFixture
     public void AssertCommandInvoked(string script, int? count = null)
     {
         ArgumentNullException.ThrowIfNull(script);
+        AssertCommandInvoked(command => command.Script == script, count);
+    }
+
+    /// <summary>Requires at least one command matching the predicate, or exactly the supplied count.</summary>
+    public void AssertCommandInvoked(Func<ShellCommand, bool> predicate, int? count = null)
+    {
+        ArgumentNullException.ThrowIfNull(predicate);
         if (count is < 0)
             throw new ArgumentOutOfRangeException(nameof(count));
-        var actual = Commands.Count(command => command.Script == script);
+        var actual = Commands.Count(predicate);
         if (count is { } expected ? actual != expected : actual == 0)
         {
             var expectation = count?.ToString() ?? "at least one";

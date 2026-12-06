@@ -605,6 +605,11 @@ internal sealed partial class PipelineRun
                 await replacement.DeleteStagedFileAsync(stage, cleanup.Token).ConfigureAwait(false);
                 return true;
             }
+            catch (TargetTransportUnavailableException)
+            {
+                _unavailableCleanupTargets.Enqueue(session.Target.Id);
+                return false;
+            }
             catch (Exception)
             {
                 return false;
@@ -837,6 +842,11 @@ internal sealed partial class PipelineRun
                 }
             }
             return host.UncertainStops.Count == 0;
+        }
+        catch (TargetTransportUnavailableException)
+        {
+            _unavailableCleanupTargets.Enqueue(host.Id);
+            return false;
         }
         catch (Exception)
         {

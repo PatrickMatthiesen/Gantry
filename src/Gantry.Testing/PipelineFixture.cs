@@ -90,10 +90,10 @@ public sealed class PipelineFixture
     public async Task<PlanResult> PlanAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
         CancellationToken cancellationToken = default)
     {
-        var (engine, request) = CreateRun(factory, cancellationToken);
-        var before = SnapshotUnhandledCommands();
+        var (engine, request, secretValues) = CreateRun(factory, cancellationToken);
+        var before = SnapshotCommandFailures();
         var result = await engine.PlanAsync(request, _events, cancellationToken).ConfigureAwait(false);
-        return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
+        return result with { Diagnostics = IncludeCommandFailures(result.Diagnostics, before, secretValues) };
     }
 
     public Task<ApplyResult> ApplyAsync(Pipeline pipeline, CancellationToken cancellationToken = default) =>
@@ -102,10 +102,10 @@ public sealed class PipelineFixture
     public async Task<ApplyResult> ApplyAsync(Func<IReadOnlyDictionary<string, object?>, Pipeline> factory,
         CancellationToken cancellationToken = default)
     {
-        var (engine, request) = CreateRun(factory, cancellationToken);
-        var before = SnapshotUnhandledCommands();
+        var (engine, request, secretValues) = CreateRun(factory, cancellationToken);
+        var before = SnapshotCommandFailures();
         var result = await engine.ApplyAsync(request, _events, cancellationToken).ConfigureAwait(false);
-        return result with { Diagnostics = IncludeUnhandledCommands(result.Diagnostics, before) };
+        return result with { Diagnostics = IncludeCommandFailures(result.Diagnostics, before, secretValues) };
     }
 
     /// <summary>Applies twice to the same target state and requires no changes, failures, or recoveries on the second apply.</summary>
@@ -126,24 +126,53 @@ public sealed class PipelineFixture
         return second;
     }
 
-    private Dictionary<string, int> SnapshotUnhandledCommands() =>
-        _targets.ToDictionary(entry => entry.Key, entry => entry.Value.UnhandledCommandCount, StringComparer.Ordinal);
+    private Dictionary<string, (int Unhandled, int FailedPredicates)> SnapshotCommandFailures() =>
+        _targets.ToDictionary(entry => entry.Key,
+            entry => (entry.Value.UnhandledCommandCount, entry.Value.FailedPredicateCount), StringComparer.Ordinal);
 
-    private IReadOnlyList<Diagnostic> IncludeUnhandledCommands(IReadOnlyList<Diagnostic> diagnostics,
-        Dictionary<string, int> before)
+    private IReadOnlyList<Diagnostic> IncludeCommandFailures(IReadOnlyList<Diagnostic> diagnostics,
+        Dictionary<string, (int Unhandled, int FailedPredicates)> before, IReadOnlyList<ReadOnlyMemory<byte>> secretValues)
     {
-        List<Diagnostic> combined = [.. diagnostics];
-        foreach (var (id, count) in before)
+        List<Diagnostic> failures = [];
+        foreach (var (id, counts) in before)
         {
-            var missing = _targets[id].UnhandledCommandCount - count;
+            var missing = _targets[id].UnhandledCommandCount - counts.Unhandled;
             if (missing > 0)
-                combined.Add(new Diagnostic("UNHANDLED_COMMAND", DiagnosticSeverity.Error,
+                failures.Add(new Diagnostic("UNHANDLED_COMMAND", DiagnosticSeverity.Error,
                     $"Target '{id}' received {missing} unhandled command(s). Configure responses with WithCommandResponse."));
+            var failedPredicates = _targets[id].FailedPredicateCount - counts.FailedPredicates;
+            if (failedPredicates > 0)
+                failures.Add(new Diagnostic("COMMAND_PREDICATE_FAILED", DiagnosticSeverity.Error,
+                    $"Target '{id}' had {failedPredicates} command response predicate exception(s). Check predicates registered with WithCommandResponse or WithCommandResponses."));
         }
-        return combined;
+        if (failures.Count == 0)
+            return diagnostics;
+
+        // The engine's run redactor has already been disposed. Register copies of the
+        // run's secret snapshot while formatting the supplemental diagnostics.
+        var redactor = new SecretRedactor();
+        List<SecretLease> leases = [];
+        List<IDisposable> registrations = [];
+        try
+        {
+            foreach (var value in secretValues)
+            {
+                var lease = new SecretLease(value.ToArray());
+                leases.Add(lease);
+                registrations.Add(redactor.Register(lease));
+            }
+            return [.. diagnostics, .. failures.Select(failure => failure with { Message = redactor.Redact(failure.Message) })];
+        }
+        finally
+        {
+            foreach (var registration in registrations)
+                registration.Dispose();
+            foreach (var lease in leases)
+                lease.Dispose();
+        }
     }
 
-    private (GantryEngine Engine, EngineRequest Request) CreateRun(
+    private (GantryEngine Engine, EngineRequest Request, IReadOnlyList<ReadOnlyMemory<byte>> SecretValues) CreateRun(
         Func<IReadOnlyDictionary<string, object?>, Pipeline> factory, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(factory);
@@ -154,11 +183,13 @@ public sealed class PipelineFixture
             Inputs = new ReadOnlyDictionary<string, object?>(new Dictionary<string, object?>(_inputs, StringComparer.Ordinal)),
             SecretProviders = _providerConfigs.ToArray()
         };
-        var resolver = new CompositeSecretResolver(_secrets.Select(entry =>
-            new InMemorySecretProvider(entry.Key,
-                new Dictionary<(string Key, string Version), ReadOnlyMemory<byte>>(entry.Value))));
+        var secretSnapshot = _secrets.Select(entry => (entry.Key,
+            Values: new Dictionary<(string Key, string Version), ReadOnlyMemory<byte>>(entry.Value))).ToArray();
+        var resolver = new CompositeSecretResolver(secretSnapshot.Select(entry =>
+            new InMemorySecretProvider(entry.Key, entry.Values)));
+        var secretValues = secretSnapshot.SelectMany(entry => entry.Values.Values).ToArray();
         var pipeline = factory(environment.Inputs);
         ArgumentNullException.ThrowIfNull(pipeline);
-        return (new GantryEngine(_transport, resolver), new EngineRequest(pipeline, environment) { TargetFilter = _targetFilter });
+        return (new GantryEngine(_transport, resolver), new EngineRequest(pipeline, environment) { TargetFilter = _targetFilter }, secretValues);
     }
 }

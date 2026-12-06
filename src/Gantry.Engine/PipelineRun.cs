@@ -22,6 +22,7 @@ internal sealed partial class PipelineRun(
     private readonly SecretDriftDetector _drift = new();
     private readonly SecretRedactor _redactor = new();
     private readonly ConcurrentQueue<(SecretLease Lease, IDisposable Registration)> _activeSecrets = new();
+    private readonly ConcurrentQueue<string> _unavailableCleanupTargets = new();
     private readonly ControllerValues _controller = new();
     private readonly bool _suppressSummaries = HasRedactedControllerValue(request.Pipeline.Body);
     private bool Planning => phase == ExecutionPhase.Plan;
@@ -69,6 +70,8 @@ internal sealed partial class PipelineRun(
             if (!Planning)
                 await RecoverStops(_connected.Values, path).ConfigureAwait(false);
             await CloseSessions(_connected.Values, path).ConfigureAwait(false);
+            foreach (var target in _unavailableCleanupTargets.Distinct(StringComparer.Ordinal))
+                Record(UnavailableTransport(target, path), DiagnosticSeverity.Error);
             Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));
         }
     }
@@ -448,7 +451,9 @@ internal sealed partial class PipelineRun(
                         RecordApply(target, path, StepOutcome.Failed, timed.Duration, reconcileKind: reconcileKind);
                 }
                 var stepError = reason as StepException;
-                failures.Enqueue(new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message, reconcileKind));
+                failures.Enqueue(reason is TargetTransportUnavailableException
+                    ? UnavailableTransport(target, path, reconcileKind)
+                    : new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message, reconcileKind));
             }
             finally
             {
@@ -459,6 +464,10 @@ internal sealed partial class PipelineRun(
 
         return new BlockResult(failures);
     }
+
+    private static Failure UnavailableTransport(string target, string[] path, string? reconcileKind = null) =>
+        new(target, path, "TARGET_TRANSPORT_UNAVAILABLE",
+            "No matching target transport is registered. Register a matching selector with AddTargetTransport().", reconcileKind);
 
     private async Task CloseSessions(IEnumerable<HostContext> hosts, string[] path)
     {
