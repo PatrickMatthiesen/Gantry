@@ -7,7 +7,17 @@ namespace Gantry.Cli;
 internal static class ExecutionHistorySinks
 {
     private const byte Newline = (byte)'\n';
+    private const int AppendGateCount = 64;
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+    private const int WindowsLockViolation = unchecked((int)0x80070021);
+    private const int LinuxWouldBlock = 11;
+    private const int BsdWouldBlock = 35;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(5);
+    private static readonly StringComparer AppendPathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
+        ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+    // A fixed set of gates avoids retaining an entry for every path written by this process.
+    private static readonly SemaphoreSlim[] AppendGates = Enumerable.Range(0, AppendGateCount)
+        .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
     public static async Task AppendAsync(string path, object artifact)
     {
@@ -21,15 +31,24 @@ internal static class ExecutionHistorySinks
             JsonSerializer.Serialize(line, artifact, JsonSerializerOptions.Web);
             line.WriteByte(Newline);
 
-            using var file = await OpenAppendFileAsync(destination);
-            var offset = 1;
-            if (file.Length > 0)
+            var gate = AppendGates[(uint)AppendPathComparer.GetHashCode(destination) % AppendGateCount];
+            await gate.WaitAsync();
+            try
             {
-                file.Seek(-1, SeekOrigin.End);
-                if (file.ReadByte() != Newline)
-                    offset = 0;
+                using var file = await OpenAppendFileAsync(destination);
+                var offset = 1;
+                if (file.Length > 0)
+                {
+                    file.Seek(-1, SeekOrigin.End);
+                    if (file.ReadByte() != Newline)
+                        offset = 0;
+                }
+                file.Write(line.GetBuffer().AsSpan(offset, (int)line.Length - offset));
             }
-            file.Write(line.GetBuffer().AsSpan(offset, (int)line.Length - offset));
+            finally
+            {
+                gate.Release();
+            }
         }
         catch (Exception exception) when (IsWriteFailure(exception))
         {
@@ -107,17 +126,22 @@ internal static class ExecutionHistorySinks
 
     private static async Task<FileStream> OpenAppendFileAsync(string destination)
     {
+        const int maxRetries = 8;
         // Only retry opening the file. A write failure may have appended bytes already.
-        for (var attempt = 0; ; attempt++)
+        for (var retry = 0; ; retry++)
         {
             try
             {
                 return new FileStream(destination, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, bufferSize: 1);
             }
-            catch (IOException) when (attempt < 5)
+            catch (IOException exception) when (retry < maxRetries && IsAppendContention(exception))
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(20));
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(20 << retry, 200)));
             }
         }
     }
+
+    private static bool IsAppendContention(IOException exception) => OperatingSystem.IsWindows()
+        ? exception.HResult is WindowsSharingViolation or WindowsLockViolation
+        : exception.HResult == (OperatingSystem.IsLinux() ? LinuxWouldBlock : BsdWouldBlock);
 }

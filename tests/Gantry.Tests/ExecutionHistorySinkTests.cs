@@ -50,6 +50,95 @@ public sealed class ExecutionHistorySinkTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ConcurrentJsonlAppendsThroughEquivalentPathsKeepEveryRecord()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-history-jsonl-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "runs.jsonl");
+            var alias = Path.Combine(directory.FullName, ".", OperatingSystem.IsWindows() ? "RUNS.JSONL" : "runs.jsonl");
+            var indexes = Enumerable.Range(0, 128).ToArray();
+            var details = new string('a', 65_536);
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var appends = indexes.Select(async index =>
+            {
+                await start.Task;
+                await ExecutionHistorySinks.AppendAsync(index % 2 == 0 ? path : alias, new { Index = index, Details = details });
+            }).ToArray();
+
+            start.SetResult();
+            await Task.WhenAll(appends);
+
+            var logged = File.ReadLines(path).Select(line =>
+            {
+                using var record = JsonDocument.Parse(line);
+                Assert.Equal(details, record.RootElement.GetProperty("details").GetString());
+                return record.RootElement.GetProperty("index").GetInt32();
+            });
+            Assert.Equal(indexes, logged.Order());
+            Assert.Empty(_error.ToString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task JsonlAppendRetriesUntilAnIndependentHandleReleasesTheFile()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-history-jsonl-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "runs.jsonl");
+            const string existingRecord = """{"index":0}""";
+            File.WriteAllText(path, existingRecord);
+
+            Task append;
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                append = ExecutionHistorySinks.AppendAsync(path, new { Index = 1 });
+                Assert.False(append.IsCompleted);
+                // Hold the lock past the original five 20 ms retries.
+                await Task.Delay(TimeSpan.FromMilliseconds(250));
+            }
+            await append;
+
+            Assert.Equal([existingRecord, """{"index":1}"""], File.ReadAllLines(path));
+            Assert.Empty(_error.ToString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task JsonlAppendWarnsOnceIfAnIndependentHandleKeepsTheFileLocked()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-history-jsonl-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "runs.jsonl");
+            using (var lockedFile = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                await ExecutionHistorySinks.AppendAsync(path, new { Index = 0 }).WaitAsync(TimeSpan.FromSeconds(10));
+                Assert.Equal(0, lockedFile.Length);
+            }
+
+            await ExecutionHistorySinks.AppendAsync(path, new { Index = 1 }).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal("""{"index":1}""", Assert.Single(File.ReadAllLines(path)));
+            Assert.Equal("Gantry could not append execution history to JSONL. The exit code reflects the plan or apply result.",
+                _error.ToString().TrimEnd());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false, null, null)]
     [InlineData(false, "Bearer", "bearer-token")]
