@@ -123,6 +123,7 @@ public sealed class SshConnectionDiagnosticsTests
     [InlineData(SshConnectionFailure.AuthenticationFailed, "SSH_AUTHENTICATION_FAILED", "configured login")]
     [InlineData(SshConnectionFailure.Unreachable, "SSH_UNREACHABLE", "SSH listener")]
     [InlineData(SshConnectionFailure.ElevationFailed, "SSH_ELEVATION_FAILED", "sudo")]
+    [InlineData(SshConnectionFailure.RunAsFailed, "SSH_RUN_AS_FAILED", "sudo")]
     [InlineData(null, "TARGET_CONNECTION", "Could not connect")]
     public async Task EngineReportsOnlySafeConnectionDiagnostics(SshConnectionFailure? failure, string code, string action)
     {
@@ -210,6 +211,21 @@ public sealed class SshConnectionDiagnosticsTests
         {
             directory.Delete(recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData(0, "1001\nappuser\n", "appuser", true)]
+    [InlineData(0, "1001\nother\n", "appuser", false)]
+    [InlineData(0, "0\nroot\n", "appuser", false)]
+    [InlineData(0, "0\nappuser\n", "appuser", false)]
+    [InlineData(0, "0\nroot\n", "root", true)]
+    [InlineData(0, "1001\nroot\n", "root", false)]
+    [InlineData(0, "bad uid\nappuser\n", "appuser", false)]
+    [InlineData(1, "1001\nappuser\n", "appuser", false)]
+    public void NamedAccountCheckRequiresTheEffectiveNameAndTheExpectedRootStatus(
+        int exitCode, string output, string user, bool verified)
+    {
+        Assert.Equal(verified, SshTargetSession.MatchesRunAsAccount(new CommandResult(exitCode, output, ""), user));
     }
 
     private static SshProxyConfig Proxy(SshProxyKind kind) => new("private-proxy-id", kind, "private-proxy.test")

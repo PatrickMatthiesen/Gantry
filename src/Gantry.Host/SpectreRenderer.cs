@@ -151,6 +151,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                 var label = node.ReconcileKind is { } reconcileKind
                     ? $"{node.Kind}: {reconcileKind} {node.Name}"
                     : $"{node.Kind}: {node.Name}";
+                if (node.RunAsUser is { } user)
+                    label += $" as {user}";
                 if (node.Dispatch is { } dispatch)
                 {
                     if (node.BatchSize is { } size)

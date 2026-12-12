@@ -594,13 +594,14 @@ internal sealed partial class PipelineRun
         }
         finally
         {
-            if (!await CleanFileStage(session, stage).ConfigureAwait(false) && published)
+            if (!await CleanFileStage(host, stage).ConfigureAwait(false) && published)
                 throw new StepException("STAGE_CLEANUP", "Could not remove the staging directory after publication.");
         }
     }
 
-    private async Task<bool> CleanFileStage(ITargetSession session, string stage)
+    private async Task<bool> CleanFileStage(HostContext host, string stage)
     {
+        var session = host.ControlSession;
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
@@ -612,8 +613,12 @@ internal sealed partial class PipelineRun
             try
             {
                 var target = session.Target;
-                await using var replacement = await transport.OpenSessionAsync(target, cleanup.Token).ConfigureAwait(false);
-                if (target.Elevate && !await replacement.CheckElevationAsync(cleanup.Token).ConfigureAwait(false))
+                await using var replacement = host.RootSession.RunAsUser is { } user
+                    ? await OpenRunAsSession(host.Target, user, cleanup.Token).ConfigureAwait(false)
+                    : await transport.OpenSessionAsync(target, cleanup.Token).ConfigureAwait(false);
+                await VerifyScopedIdentity(replacement, host.RootSession, cleanup.Token).ConfigureAwait(false);
+                if (!host.RootSession.HasScopedIdentity && target.Elevate &&
+                    !await replacement.CheckElevationAsync(cleanup.Token).ConfigureAwait(false))
                     return false;
                 await replacement.DeleteStagedFileAsync(stage, cleanup.Token).ConfigureAwait(false);
                 return true;

@@ -38,8 +38,19 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
     public async ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default) =>
         (await OpenSessionCoreAsync(target, cancellationToken).ConfigureAwait(false)).Session;
 
+    public async ValueTask<ITargetSession> OpenRunAsSessionAsync(TargetHost target, string user,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        RunAsAccount.Validate(user);
+        if (target.Os != TargetOs.Linux)
+            throw new NotSupportedException("Named SSH sessions require Linux.");
+        return (await OpenSessionCoreAsync(target with { Elevate = false }, cancellationToken, runAsUser: user)
+            .ConfigureAwait(false)).Session;
+    }
+
     private async ValueTask<PreflightTargetSession> OpenSessionCoreAsync(TargetHost target, CancellationToken cancellationToken,
-        bool retainConnection = false, SshPreflightConnection? previous = null)
+        bool retainConnection = false, SshPreflightConnection? previous = null, string? runAsUser = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         cancellationToken.ThrowIfCancellationRequested();
@@ -128,7 +139,7 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
                 var shellClient = ssh;
                 var shell = target.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh;
                 ValueTask<PersistentShellChannel> OpenShell(ShellKind kind, CancellationToken token) =>
-                    StartShellAsync(shellClient, target, targetHop, kind, token);
+                    StartShellAsync(shellClient, target, targetHop, kind, token, runAsUser);
 
                 var channel = await OpenShell(shell, cancellationToken).ConfigureAwait(false);
                 var handoff = retainConnection
@@ -136,8 +147,11 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
                     : null;
                 var session = new SshTargetSession(target, channel, OpenShell, sftp,
                     ownedSsh: handoff is null ? ssh : null, bastion: handoff is null ? bastion : null,
-                    forward: handoff is null ? forward : null, reopenSession: token => OpenSessionAsync(target, token),
-                    finishPreflight: handoff is null ? null : handoff.FinishPreflight);
+                    forward: handoff is null ? forward : null,
+                    reopenSession: token => runAsUser is null
+                        ? OpenSessionAsync(target, token)
+                        : OpenRunAsSessionAsync(target, runAsUser, token),
+                    finishPreflight: handoff is null ? null : handoff.FinishPreflight, runAsUser: runAsUser);
                 return new(session, handoff);
             }
             catch
@@ -233,7 +247,8 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
     }
 
     private async ValueTask<PersistentShellChannel> StartShellAsync(
-        SshClient ssh, TargetHost target, SshConnectionHop hop, ShellKind kind, CancellationToken cancellationToken)
+        SshClient ssh, TargetHost target, SshConnectionHop hop, ShellKind kind, CancellationToken cancellationToken,
+        string? runAsUser)
     {
         if (kind is not (ShellKind.Sh or ShellKind.Pwsh))
             throw new ArgumentOutOfRangeException(nameof(kind));
@@ -252,20 +267,24 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
             {
                 try
                 {
-                    await StartInterpreterAsync(target, hop, kind, channel, token).ConfigureAwait(false);
+                    await StartInterpreterAsync(target, hop, kind, channel, token, runAsUser).ConfigureAwait(false);
+                    var check = runAsUser is not null ? SshTargetSession.RunAsProbe :
+                        target.Os == TargetOs.Linux ? "id -u" : "'ready'";
+                    if (kind == ShellKind.Pwsh)
+                        check = ShellProtocol.WindowsInitialization + check;
+                    var probe = await channel.ExecuteAsync(new ShellCommand(check), cancellationToken: token).ConfigureAwait(false);
+                    if (runAsUser is not null && !SshTargetSession.MatchesRunAsAccount(probe, runAsUser))
+                        throw new SshTargetConnectionException(SshConnectionFailure.RunAsFailed, hop);
+                    if (probe.ExitCode != 0)
+                        throw new InvalidOperationException("The SSH shell could not be initialized.");
+                    if (target.Os == TargetOs.Linux && target.Elevate && probe.StandardOutput.Trim() != "0")
+                        throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
                 }
                 catch (Exception) when (token.IsCancellationRequested && !cancellationToken.IsCancellationRequested &&
-                    target.Os == TargetOs.Linux && target.Elevate)
+                    target.Os == TargetOs.Linux && (target.Elevate || runAsUser is not null))
                 {
-                    throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
+                    throw new SshTargetConnectionException(PrivilegeStartupFailure(runAsUser), hop);
                 }
-                var check = kind == ShellKind.Sh ? "id -u" : ShellProtocol.WindowsInitialization +
-                    (target.Os == TargetOs.Linux ? "id -u" : "'ready'");
-                var probe = await channel.ExecuteAsync(new ShellCommand(check), cancellationToken: token).ConfigureAwait(false);
-                if (probe.ExitCode != 0)
-                    throw new InvalidOperationException("The SSH shell could not be initialized.");
-                if (target.Os == TargetOs.Linux && target.Elevate && probe.StandardOutput.Trim() != "0")
-                    throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
             }
 
             return channel;
@@ -284,7 +303,7 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
 
     internal async ValueTask StartInterpreterAsync(
         TargetHost target, SshConnectionHop hop, ShellKind kind, PersistentShellChannel channel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? runAsUser = null)
     {
         // Wait until the default shell has consumed the launch command before sending more stdin.
         var ready = Guid.NewGuid().ToString("N");
@@ -300,23 +319,25 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
         else
         {
             var interpreter = kind == ShellKind.Sh ? "sh" : "pwsh -NoLogo -NoProfile -NonInteractive -Command -";
-            var readyMarker = target.Elevate ? ready + ":ready" : ready;
+            var useSudo = target.Elevate || runAsUser is not null;
+            var failure = PrivilegeStartupFailure(runAsUser);
+            var readyMarker = useSudo ? ready + ":ready" : ready;
             var command = $"sh -c {ShellProtocol.QuoteSh($"{StartupMarker(readyMarker)}; exec {interpreter}")}";
-            var password = target.Elevate ? _sudoPassword?.Invoke(target) : null;
-            if (!target.Elevate)
+            var password = useSudo ? _sudoPassword?.Invoke(target) : null;
+            if (!useSudo)
             {
                 await channel.WriteAsync($"exec {command}\n", cancellationToken).ConfigureAwait(false);
             }
             else if (password is null)
             {
-                var launch = $"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo -n -- {command}";
+                var launch = SudoCommand(command, "-n", runAsUser);
                 await channel.WriteAsync(ElevationLaunch(launch, ready), cancellationToken).ConfigureAwait(false);
             }
             else
             {
                 var input = Guid.NewGuid().ToString("N");
                 var marker = "gantry-" + Guid.NewGuid().ToString("N");
-                await channel.WriteAsync($"{StartupMarker(input)}; {ElevationLaunch(PasswordSudoCommand(command, marker), ready)}",
+                await channel.WriteAsync($"{StartupMarker(input)}; {ElevationLaunch(PasswordSudoCommand(command, marker, runAsUser), ready)}",
                     cancellationToken).ConfigureAwait(false);
                 await channel.WaitForStartupAsync(input, cancellationToken).ConfigureAwait(false);
                 try
@@ -326,21 +347,21 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
                 }
                 catch (ArgumentException error) when (error.ParamName == nameof(password))
                 {
-                    throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
+                    throw new SshTargetConnectionException(failure, hop);
                 }
                 catch (ObjectDisposedException) when (!cancellationToken.IsCancellationRequested)
                 {
                     // Sudo can exit before it reads stdin. The failure frame can still be buffered.
                     if (!await channel.WaitForElevationStartupAsync(ready, cancellationToken).ConfigureAwait(false))
-                        throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
+                        throw new SshTargetConnectionException(failure, hop);
                     throw;
                 }
             }
 
-            if (target.Elevate)
+            if (useSudo)
             {
                 if (!await channel.WaitForElevationStartupAsync(ready, cancellationToken).ConfigureAwait(false))
-                    throw new SshTargetConnectionException(SshConnectionFailure.ElevationFailed, hop);
+                    throw new SshTargetConnectionException(failure, hop);
                 return;
             }
         }
@@ -354,13 +375,20 @@ public sealed partial class SshTargetTransport : IPreflightTargetTransport
     private static string ElevationLaunch(string command, string marker) =>
         $"( {command.TrimEnd('\n')} ) || :; {StartupMarker(marker + ":failed")}; exit\n";
 
-    internal static string PasswordSudoCommand(string interpreter, string marker)
+    private static SshConnectionFailure PrivilegeStartupFailure(string? runAsUser) =>
+        runAsUser is null ? SshConnectionFailure.ElevationFailed : SshConnectionFailure.RunAsFailed;
+
+    private static string SudoCommand(string command, string options, string? runAsUser) => runAsUser is null
+        ? $"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo {options} -- {command}"
+        : $"exec sudo {options} -u {ShellProtocol.QuoteSh(runAsUser)} -- {command}";
+
+    internal static string PasswordSudoCommand(string interpreter, string marker, string? runAsUser = null)
     {
         // If sudo skips the password read, the elevated wrapper consumes the unused line.
         var wrapper = "while IFS= read -r line; do " +
             "[ \"$line\" = \"$1\" ] && { unset line; shift; exec \"$@\"; }; done; exit 1";
         var command = $"sh -c {ShellProtocol.QuoteSh(wrapper)} sh {ShellProtocol.QuoteSh(marker)} {interpreter}";
-        return $"if [ \"$(id -u)\" = 0 ]; then exec {command}; fi; exec sudo -S -p '' -- {command}\n";
+        return SudoCommand(command, "-S -p ''", runAsUser) + "\n";
     }
 
     private static ConnectionInfo CreateConnection(SshEndpoint endpoint, PrivateKeyFile identity)

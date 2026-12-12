@@ -256,7 +256,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
             HashSet<ValueRef> defined, string scope, TargetSelection selection, bool inSession = false,
-            bool pipelineLevel = false, bool inElevatedSession = false)
+            bool pipelineLevel = false, bool inScopedIdentitySession = false)
         {
             foreach (var node in nodes)
             {
@@ -303,13 +303,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         if (nested.MaxInFlight is <= 0)
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
                         var staysInScope = selected.All(target => targets.Any(parent => parent.Id == target.Id));
-                        if (inElevatedSession && !staysInScope)
-                            Error("ELEVATED_SESSION_SCOPE", $"{path} selects a target outside the enclosing elevated session.");
+                        if (inScopedIdentitySession && !staysInScope)
+                            Error("ELEVATED_SESSION_SCOPE", $"{path} selects a target outside the enclosing elevated or run-as session.");
                         var inherited = staysInScope ? defined : [];
                         var scopeValues = new HashSet<ValueRef>(inherited);
                         Block(nested.Body, selected, scopeValues, path, selection, inSession,
-                            inElevatedSession: inElevatedSession);
-                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession, inElevatedSession);
+                            inScopedIdentitySession: inScopedIdentitySession);
+                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession, inScopedIdentitySession);
                         if (nested.Export is { } scopeExport)
                         {
                             if (!pipelineLevel)
@@ -335,9 +335,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             DefineController(local.Output);
                         break;
                     case SessionNode session:
-                        if (session.Elevate)
+                        if (session.RunAsUser is { } user && (!RunAsAccount.IsValid(user) || session.Elevate))
+                            Error("RUN_AS_ACCOUNT", $"{path} must specify a valid Linux account name and cannot also request root elevation.");
+                        if (session.HasScopedIdentity)
                             foreach (var target in targets.Where(target => target.Os != TargetOs.Linux))
-                                Error("ELEVATED_SESSION_PLATFORM", $"{path} requires Linux, but target '{target.Id}' is {target.Os}.");
+                                Error(session.RunAsUser is null ? "ELEVATED_SESSION_PLATFORM" : "RUN_AS_PLATFORM",
+                                    $"{path} requires Linux, but target '{target.Id}' is {target.Os}.");
                         if (session.Shell is { } shell)
                         {
                             foreach (var target in targets)
@@ -347,20 +350,20 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             }
                         }
                         var sessionValues = new HashSet<ValueRef>(defined);
-                        var elevated = inElevatedSession || session.Elevate;
+                        var scopedIdentity = inScopedIdentitySession || session.HasScopedIdentity;
                         Block(session.Init, targets, sessionValues, $"{path} / Init", selection,
-                            inSession: true, inElevatedSession: elevated);
+                            inSession: true, inScopedIdentitySession: scopedIdentity);
                         Block(session.Body, targets, sessionValues, path, selection,
-                            inSession: true, inElevatedSession: elevated);
+                            inSession: true, inScopedIdentitySession: scopedIdentity);
                         Rescue(session.OnFailure, targets, defined, path, selection,
-                            inSession: true, inElevatedSession: elevated);
+                            inSession: true, inScopedIdentitySession: scopedIdentity);
                         break;
                     case WhenNode conditional:
                         Operand(conditional.Condition);
                         Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection,
-                            inSession, inElevatedSession: inElevatedSession);
+                            inSession, inScopedIdentitySession: inScopedIdentitySession);
                         Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection,
-                            inSession, inElevatedSession: inElevatedSession);
+                            inSession, inScopedIdentitySession: inScopedIdentitySession);
                         break;
                     case AssertNode assertion:
                         Operand(assertion.Condition);
@@ -483,10 +486,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         break;
                     case ServiceEnsureNode ensure:
                         Profile(ensure.Service);
-                        if (inElevatedSession && (ensure.DesiredState == ServiceState.Stopped ||
+                        if (inScopedIdentitySession && (ensure.DesiredState == ServiceState.Stopped ||
                             ensure.Service is { } service && service.TrySelect(TargetOs.Linux, out var linux) &&
                             linux is SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null }))
-                            Error("ELEVATED_SESSION_SERVICE", $"{path} can stop a service that requires recovery beyond the elevated session.");
+                            Error("ELEVATED_SESSION_SERVICE", $"{path} can stop a service that requires recovery beyond the elevated or run-as session.");
                         Dependencies(ensure.RestartOnChange);
                         Dependencies(ensure.ReloadOnChange);
                         if (ensure.ReloadOnChange.Count > 0)
@@ -497,8 +500,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         break;
                     case ServiceActionNode action:
                         Profile(action.Service);
-                        if (inElevatedSession && action.Action is ServiceAction.Stop or ServiceAction.RestoreIfStoppedByRun)
-                            Error("ELEVATED_SESSION_SERVICE", $"{path} requires stop tracking beyond the elevated session.");
+                        if (inScopedIdentitySession && action.Action is ServiceAction.Stop or ServiceAction.RestoreIfStoppedByRun)
+                            Error("ELEVATED_SESSION_SERVICE", $"{path} requires stop tracking beyond the elevated or run-as session.");
                         if (action.Action == ServiceAction.Reload)
                             ServiceReload(action.Service);
                         Define(action.Output);
@@ -680,11 +683,11 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Rescue(FailurePolicy failure, IReadOnlyList<TargetHost> targets, HashSet<ValueRef> defined,
-            string scope, TargetSelection selection, bool inSession, bool inElevatedSession)
+            string scope, TargetSelection selection, bool inSession, bool inScopedIdentitySession)
         {
             if (failure is FailurePolicy.Rescue rescue)
                 Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection,
-                    inSession, inElevatedSession: inElevatedSession);
+                    inSession, inScopedIdentitySession: inScopedIdentitySession);
         }
 
         private void CheckSecret(SecretRef? reference, string context, ConfigOrigin? origin)

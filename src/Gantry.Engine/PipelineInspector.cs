@@ -17,6 +17,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public int? MaxInFlight { get; init; }
     public IReadOnlyList<string>? TargetIds { get; init; }
     public string? Shell { get; init; }
+    public string? RunAsUser { get; init; }
     public IReadOnlyDictionary<string, ShellKind>? ShellByTarget { get; init; }
     public IReadOnlyList<PipelineNode>? Init { get; init; }
     public IReadOnlyList<PipelineNode>? Body { get; init; }
@@ -86,9 +87,11 @@ public static class PipelineInspector
                     var shells = hosts.ToDictionary(host => host.Id, host => session.Shell ??
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
-                    return new PipelineNode(session.Elevate ? "elevatedSession" : "session", name)
+                    var sessionKind = session.RunAsUser is not null ? "runAsSession" : session.Elevate ? "elevatedSession" : "session";
+                    return new PipelineNode(sessionKind, name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
+                        RunAsUser = session.RunAsUser is { } user ? redaction.RedactText(user) : null,
                         ShellByTarget = shells,
                         Init = Block(session.Init, hosts, shells),
                         Body = Block(session.Body, hosts, shells),

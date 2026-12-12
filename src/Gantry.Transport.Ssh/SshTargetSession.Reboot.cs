@@ -18,6 +18,8 @@ public sealed partial class SshTargetSession
     public async ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        if (_runAsUser is not null)
+            throw new NotSupportedException("Named SSH sessions cannot reboot the target.");
         if (_preserveShellState || _reopenSession is null)
             throw new InvalidOperationException("Reboot requires a reconnectable root SSH session.");
         if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))

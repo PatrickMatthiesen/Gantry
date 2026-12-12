@@ -9,7 +9,8 @@ public enum SshConnectionFailure
     HostKeyRejected,
     AuthenticationFailed,
     Unreachable,
-    ElevationFailed
+    ElevationFailed,
+    RunAsFailed
 }
 
 public enum SshConnectionHop
@@ -63,6 +64,9 @@ public sealed class SshTargetConnectionException(SshConnectionFailure failure, S
             SshConnectionFailure.ElevationFailed =>
                 "Could not start an elevated Linux SSH shell. Check that the login can run the session shell with sudo without a TTY, " +
                 "and check the sudo credential if the transport supplies one. Set elevate: false for targets that run without elevation.",
+            SshConnectionFailure.RunAsFailed =>
+                "Could not verify the requested Linux account for the SSH shell. Check that the account exists and that sudo allows the SSH login " +
+                "to start the session shell as that account without a TTY. Check the sudo credential if the transport supplies one.",
             _ => "Could not connect to the SSH target."
         };
     }

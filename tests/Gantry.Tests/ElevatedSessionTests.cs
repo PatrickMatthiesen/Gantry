@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -289,7 +290,144 @@ public sealed class ElevatedSessionTests
         Assert.Empty(fixture.ConnectionRequests);
     }
 
-    private sealed record Call(InMemoryTargetSession Session, string Method, string? Argument);
+    [Fact]
+    public async Task RunAsVerifiesEachShellAndKeepsControlAndCleanupOnTheNamedAccount()
+    {
+        var fixture = new Fixture { FailFirstStageCleanup = true };
+        fixture.Host.Services["demo"] = ServiceState.Running;
+        var request = fixture.Request(graph => graph.Session("parent", _ => { }, parent =>
+        {
+            parent.ReadExec(new ShellCommand("parent before"));
+            parent.RunAsSession("app scope", "appuser", app =>
+            {
+                app.Session("nested", _ => { }, nested => nested.ReadExec(new ShellCommand("nested command")));
+                app.ReadService(app.Platform.Linux(new SystemdServiceSpec("demo")));
+                app.WriteFile(app.Platform.Linux("/var/app/config"), "app data"u8.ToArray());
+            }, init: app => app.ReadExec(new ShellCommand("app init")));
+            parent.ReadExec(new ShellCommand("parent after"));
+        }, shell: ShellKind.Pwsh));
+
+        var engine = new GantryEngine(new SelectingTargetTransport([_ => fixture], null), new CompositeSecretResolver([]));
+        var result = await engine.ApplyAsync(request);
+
+        Assert.True(result.Succeeded, string.Join("\n", result.Diagnostics));
+        var scope = Assert.Single(Assert.Single(PipelineInspector.Inspect(request).Tree).Body!,
+            node => node.Kind == "runAsSession");
+        Assert.Equal("appuser", scope.RunAsUser);
+        Assert.Equal(3, fixture.RunAsRequests.Count);
+        Assert.All(fixture.RunAsRequests, request => Assert.Equal("appuser", request.User));
+        Assert.All(fixture.ConnectionRequests, target => Assert.False(target.Elevate));
+        Assert.Equal(2, fixture.ConnectionRequests.Count);
+        Assert.Equal("app data"u8.ToArray(), fixture.Host.Files["/var/app/config"]);
+        Assert.All(fixture.Calls.Where(call => call.Argument is "app init" or "nested command"), call =>
+        {
+            Assert.Equal("appuser", call.User);
+            Assert.Equal(ShellKind.Pwsh, call.Session.Shell);
+        });
+        Assert.All(fixture.Calls.Where(call => call.Argument == "/var/app/config" ||
+            call.Argument?.Contains("systemctl show", StringComparison.Ordinal) == true ||
+            call.Method is nameof(ITargetSession.StageFileAsync) or nameof(ITargetSession.PublishStagedFileAsync) or
+                nameof(ITargetSession.DeleteStagedFileAsync)), call =>
+        {
+            Assert.Equal("appuser", call.User);
+            Assert.Null(call.Session.Name);
+        });
+        Assert.All(fixture.Calls.Where(call => call.Argument == "parent before"), before =>
+        {
+            var after = Assert.Single(fixture.Calls, call => call.Session == before.Session && call.Argument == "parent after");
+            Assert.Null(after.User);
+        });
+        foreach (var group in fixture.Calls.Where(call => call.User == "appuser").GroupBy(call => call.Session))
+            Assert.Equal(nameof(ITargetSession.CheckRunAsAsync), group.First().Method);
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("app scope")]
+    [InlineData("nested")]
+    public async Task RunAsStopsBeforeOperationsIfAnyShellReturnsTheWrongIdentity(string? failedShell)
+    {
+        var fixture = new Fixture { VerifyRunAs = session => session.Name != failedShell };
+        var request = fixture.Request(graph => graph.RunAsSession("app scope", "appuser", app =>
+            app.Session("nested", _ => { }, nested =>
+            {
+                nested.ReadExec(new ShellCommand("read command"));
+                nested.ReadFile(nested.Platform.Linux("/var/app/config"));
+                nested.ReadService(nested.Platform.Linux(new SystemdServiceSpec("demo")));
+            })));
+
+        var result = await fixture.Engine.PlanAsync(request);
+
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "RUN_AS_REQUIRED");
+        Assert.Empty(result.Steps);
+        Assert.DoesNotContain(fixture.Calls, call => call.Method is nameof(ITargetSession.ExecuteAsync) or nameof(ITargetSession.ReadFileAsync));
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Fact]
+    public async Task RunAsRejectsTransportsWithoutExplicitSupport()
+    {
+        var fixture = new Fixture();
+        var transport = new InMemoryTargetTransport();
+        var host = transport.AddHost(fixture.Host.Target);
+        var engine = new GantryEngine(new SelectingTargetTransport([_ => transport], fixture), new CompositeSecretResolver([]));
+        var request = fixture.Request(graph => graph.RunAsSession("app scope", "appuser", app => app.Assert(true)));
+
+        var result = await engine.PlanAsync(request);
+
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "RUN_AS_UNSUPPORTED");
+        Assert.Empty(result.Steps);
+        Assert.Empty(fixture.RunAsRequests);
+        Assert.True(Assert.Single(host.Sessions).IsDisposed);
+    }
+
+    [Fact]
+    public async Task RunAsCheckRejectsWindowsAndRestrictionsApplyToNamedAccounts()
+    {
+        var windows = new Fixture(TargetOs.Windows);
+        var request = windows.Request(graph => graph.RunAsSession("app scope", "appuser", _ => { }));
+
+        var check = await windows.Engine.CheckAsync(request);
+
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "RUN_AS_PLATFORM");
+        Assert.Empty(windows.ConnectionRequests);
+
+        var linux = new Fixture();
+        var linuxRequest = linux.Request(graph => graph.Scope(new HostSelector(linux.Host.Target.Id), scope =>
+            scope.RunAsSession("app scope", "appuser", app =>
+            {
+                app.Scope(new AllTargets(), _ => { });
+                app.Reboot();
+                app.ServiceAction(app.Platform.Linux(new SystemdServiceSpec("demo")), ServiceAction.Stop);
+            })));
+        var environment = linuxRequest.Environment with
+        {
+            Targets = [linux.Host.Target, new TargetHost("outside", "outside", TargetOs.Linux)]
+        };
+        check = await linux.Engine.CheckAsync(linuxRequest with { Environment = environment });
+
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "ELEVATED_SESSION_SCOPE");
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "REBOOT_IN_SESSION");
+        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "ELEVATED_SESSION_SERVICE");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("app user")]
+    [InlineData("#0")]
+    [InlineData("-root")]
+    [InlineData("app; id")]
+    [InlineData("app\n")]
+    public void RunAsValidatesTheAccountBeforeBuildingTheBody(string user)
+    {
+        var error = Assert.Throws<ArgumentException>(() => PipelineBuilder.Build("app", graph =>
+            graph.RunAsSession("app scope", user, _ => throw new InvalidOperationException("The body ran."))));
+
+        Assert.Equal("user", error.ParamName);
+    }
+
+    private sealed record Call(InMemoryTargetSession Session, string Method, string? Argument, string? User);
 
     private sealed class DelayedOpens(int expectedPeak)
     {
@@ -350,8 +488,10 @@ public sealed class ElevatedSessionTests
         public GantryEngine Engine { get; }
         public ConcurrentQueue<Call> Calls { get; } = new();
         public ConcurrentQueue<TargetHost> ConnectionRequests { get; } = new();
+        public ConcurrentQueue<(TargetHost Target, string User)> RunAsRequests { get; } = new();
         public Func<TargetHost, string?, CancellationToken, Task> BeforeOpen { get; init; } = (_, _, _) => Task.CompletedTask;
         public Func<InMemoryTargetSession, bool> VerifyElevation { get; init; } = session => session.Target.Elevate;
+        public Func<InMemoryTargetSession, bool> VerifyRunAs { get; init; } = _ => true;
         public bool FailFirstStageCleanup { get; init; }
 
         public EngineRequest Request(Action<PipelineBuilder> body) =>
@@ -367,7 +507,14 @@ public sealed class ElevatedSessionTests
             return Wrap(await _transport.OpenSessionAsync(target, cancellationToken));
         }
 
-        private ITargetSession Wrap(ITargetSession inner)
+        public async ValueTask<ITargetSession> OpenRunAsSessionAsync(TargetHost target, string user,
+            CancellationToken cancellationToken)
+        {
+            RunAsRequests.Enqueue((target, user));
+            return Wrap(await _transport.OpenSessionAsync(target with { Elevate = false }, cancellationToken), user);
+        }
+
+        private ITargetSession Wrap(ITargetSession inner, string? user = null)
         {
             var session = (InMemoryTargetSession)inner;
             var proxy = DispatchProxy.Create<ITargetSession, SessionProxy>();
@@ -375,11 +522,13 @@ public sealed class ElevatedSessionTests
             {
                 var argument = args?.FirstOrDefault();
                 if (!method.IsSpecialName)
-                    Calls.Enqueue(new Call(session, method.Name, argument is ShellCommand command ? command.Script : argument as string));
+                    Calls.Enqueue(new Call(session, method.Name, argument is ShellCommand command ? command.Script : argument as string, user));
                 if (method.Name == nameof(ITargetSession.CheckElevationAsync))
                     return ValueTask.FromResult(VerifyElevation(session));
+                if (method.Name == nameof(ITargetSession.CheckRunAsAsync))
+                    return ValueTask.FromResult(user is not null && user == argument as string && VerifyRunAs(session));
                 if (method.Name == nameof(ITargetSession.OpenChildSessionAsync))
-                    return WrapChild(inner, (string)args![0]!, (ShellKind?)args[1], (CancellationToken)args[2]!);
+                    return WrapChild(inner, (string)args![0]!, (ShellKind?)args[1], (CancellationToken)args[2]!, user);
                 if (method.Name == nameof(ITargetSession.DeleteStagedFileAsync) && FailFirstStageCleanup && !_failedCleanup)
                 {
                     _failedCleanup = true;
@@ -393,10 +542,10 @@ public sealed class ElevatedSessionTests
         }
 
         private async ValueTask<ITargetSession> WrapChild(ITargetSession parent, string name, ShellKind? shell,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, string? user)
         {
             await BeforeOpen(parent.Target, name, cancellationToken);
-            return Wrap(await parent.OpenChildSessionAsync(name, shell, cancellationToken));
+            return Wrap(await parent.OpenChildSessionAsync(name, shell, cancellationToken), user);
         }
     }
 

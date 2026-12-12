@@ -241,7 +241,7 @@ internal sealed partial class PipelineRun(
         HostExclusions? excluded)
     {
         var available = parents.ToDictionary(host => host.Id, StringComparer.Ordinal);
-        var canExpand = !parents.Any(host => host.RootSession.IsScopedElevation);
+        var canExpand = !parents.Any(host => host.RootSession.HasScopedIdentity);
         var hosts = new List<HostContext>();
         foreach (var target in selected)
         {
@@ -273,7 +273,7 @@ internal sealed partial class PipelineRun(
     {
         var candidates = HostIds(parents);
         var opened = new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal);
-        var elevatedRoots = session.Elevate ? new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal) : null;
+        var scopedRoots = session.HasScopedIdentity ? new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal) : null;
         var started = Stopwatch.GetTimestamp();
         Report(ExecutionEventKind.ScopeStarted, path);
         try
@@ -283,23 +283,24 @@ internal sealed partial class PipelineRun(
                 var control = parent.RootSession;
                 var shellParent = parent.Session;
                 var kind = session.Shell ?? parent.ActiveSession.Kind;
-                if (elevatedRoots is not null)
+                if (scopedRoots is not null)
                 {
-                    shellParent = await transport.OpenSessionAsync(parent.Target with { Elevate = true }, cancellationToken)
-                        .ConfigureAwait(false);
-                    control = new SessionHolder(shellParent, isScopedElevation: true);
-                    elevatedRoots[parent.Id] = parent.Fork(control, control);
-                    await VerifyScopedElevation(shellParent).ConfigureAwait(false);
+                    shellParent = session.RunAsUser is { } user
+                        ? await OpenRunAsSession(parent.Target, user, cancellationToken).ConfigureAwait(false)
+                        : await transport.OpenSessionAsync(parent.Target with { Elevate = true }, cancellationToken)
+                            .ConfigureAwait(false);
+                    control = new SessionHolder(shellParent, isScopedElevation: session.Elevate, runAsUser: session.RunAsUser);
+                    scopedRoots[parent.Id] = parent.Fork(control, control);
+                    await VerifyScopedIdentity(shellParent, control, cancellationToken).ConfigureAwait(false);
                 }
 
                 var shell = await shellParent.OpenChildSessionAsync(session.Name,
-                        session.Elevate ? kind : session.Shell, cancellationToken)
+                        session.HasScopedIdentity ? kind : session.Shell, cancellationToken)
                     .ConfigureAwait(false);
                 opened[parent.Id] = parent.Fork(new SessionHolder(shell, kind), control);
-                if (control.IsScopedElevation)
-                    await VerifyScopedElevation(shell).ConfigureAwait(false);
+                await VerifyScopedIdentity(shell, control, cancellationToken).ConfigureAwait(false);
             }, "SESSION_OPEN", "Could not open the child session.",
-                maxConcurrency: session.Elevate ? _connectionLimit : null).ConfigureAwait(false);
+                maxConcurrency: session.HasScopedIdentity ? _connectionLimit : null).ConfigureAwait(false);
             var children = parents.Where(parent => opened.ContainsKey(parent.Id) && !opening.FailedHosts.Contains(parent.Id))
                 .Select(parent => opened[parent.Id]).ToArray();
             var sessionExcluded = ExcludeOtherHosts(excluded, candidates, children);
@@ -344,15 +345,29 @@ internal sealed partial class PipelineRun(
         finally
         {
             await CloseSessions(opened.Values, path).ConfigureAwait(false);
-            if (elevatedRoots is not null)
-                await CloseSessions(elevatedRoots.Values, path).ConfigureAwait(false);
+            if (scopedRoots is not null)
+                await CloseSessions(scopedRoots.Values, path).ConfigureAwait(false);
             Report(ExecutionEventKind.ScopeCompleted, path, duration: Stopwatch.GetElapsedTime(started));
         }
     }
 
-    private async Task VerifyScopedElevation(ITargetSession session)
+    private async ValueTask<ITargetSession> OpenRunAsSession(TargetHost target, string user, CancellationToken token)
     {
-        if (!session.Target.Elevate || !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
+        try
+        {
+            return await transport.OpenRunAsSessionAsync(target, user, token).ConfigureAwait(false);
+        }
+        catch (NotSupportedException)
+        {
+            throw new StepException("RUN_AS_UNSUPPORTED", "The selected transport does not support named Linux sessions.");
+        }
+    }
+
+    private static async ValueTask VerifyScopedIdentity(ITargetSession session, SessionHolder control, CancellationToken token)
+    {
+        if (control.RunAsUser is { } user && !await session.CheckRunAsAsync(user, token).ConfigureAwait(false))
+            throw new StepException("RUN_AS_REQUIRED", "The session could not verify the requested Linux account.");
+        if (control.IsScopedElevation && (!session.Target.Elevate || !await session.CheckElevationAsync(token).ConfigureAwait(false)))
             throw new StepException("ELEVATION_REQUIRED", "The elevated session could not verify elevation.");
     }
 
@@ -560,6 +575,7 @@ internal sealed partial class PipelineRun(
         SshConnectionFailure.AuthenticationFailed => "SSH_AUTHENTICATION_FAILED",
         SshConnectionFailure.Unreachable => "SSH_UNREACHABLE",
         SshConnectionFailure.ElevationFailed => "SSH_ELEVATION_FAILED",
+        SshConnectionFailure.RunAsFailed => "SSH_RUN_AS_FAILED",
         _ => null
     };
 
@@ -720,11 +736,14 @@ internal sealed partial class PipelineRun(
         public int DeferredChecks { get; set; }
     }
 
-    private sealed class SessionHolder(ITargetSession session, ShellKind? kind = null, bool isScopedElevation = false)
+    private sealed class SessionHolder(ITargetSession session, ShellKind? kind = null, bool isScopedElevation = false,
+        string? runAsUser = null)
     {
         public ITargetSession Session { get; set; } = session;
         public ShellKind Kind { get; } = kind ?? (session.Target.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh);
         public bool IsScopedElevation { get; } = isScopedElevation;
+        public string? RunAsUser { get; } = runAsUser;
+        public bool HasScopedIdentity => IsScopedElevation || RunAsUser is not null;
         public ShellState State { get; } = new();
         public Dictionary<HostFactKind, object?>? Facts { get; set; }
     }

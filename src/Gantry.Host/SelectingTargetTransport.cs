@@ -10,6 +10,10 @@ internal sealed class SelectingTargetTransport(
     public ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default) =>
         Select(target, cancellationToken, out _).OpenSessionAsync(target, cancellationToken);
 
+    public ValueTask<ITargetSession> OpenRunAsSessionAsync(TargetHost target, string user,
+        CancellationToken cancellationToken = default) =>
+        Select(target, cancellationToken, out _).OpenRunAsSessionAsync(target, user, cancellationToken);
+
     public async ValueTask<PreflightTargetSession> OpenPreflightSessionAsync(TargetHost target, CancellationToken cancellationToken)
     {
         var selected = Select(target, cancellationToken, out var useFallback);

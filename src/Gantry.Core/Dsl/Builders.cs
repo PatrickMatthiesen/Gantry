@@ -115,6 +115,21 @@ public abstract partial class StepBuilder
             BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()) { Elevate = true });
     }
 
+    /// <summary>Runs a scoped Linux session as the named account.</summary>
+    public void RunAsSession(
+        string name,
+        string user,
+        Action<SessionBuilder> body,
+        ShellKind? shell = null,
+        FailurePolicy? onFailure = null,
+        Action<SessionBuilder>? init = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        RunAsAccount.Validate(user);
+        _steps.Add(new SessionNode(name, shell, init is null ? [] : BuildBlock(new SessionBuilder(), init),
+            BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()) { RunAsUser = user });
+    }
+
     public static FailurePolicy.Rescue Rescue(Action<ScopeBuilder> body, RescueReport report = RescueReport.FailRun) =>
         new(BuildBlock(new ScopeBuilder(), body), report);
 

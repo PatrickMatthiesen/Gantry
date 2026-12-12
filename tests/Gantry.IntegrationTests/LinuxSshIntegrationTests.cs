@@ -72,6 +72,70 @@ public sealed class LinuxSshIntegrationTests(SshFixture fixture)
         }
     }
 
+    [Theory]
+    [InlineData("gantry", false)]
+    [InlineData("gantrypw", true)]
+    public async Task RunAsUsesTheNamedAccountForShellsAndManagedFiles(string login, bool requiresPassword)
+    {
+        var server = fixture.Server;
+        var directory = await server.ExecAsync("path=$(mktemp -d); chown gantryapp:gantryapp \"$path\"; printf '%s' \"$path\"");
+        try
+        {
+            var path = directory + "/managed";
+            var transport = fixture.Transport(requiresPassword ? _ => fixture.SudoPassword : null);
+            var target = server.Target(login, elevate: requiresPassword);
+            var parentUser = requiresPassword ? "root" : login;
+            var request = SshFixture.Request(target, "Named SSH account", graph =>
+            {
+                var before = graph.ReadExec(new ShellCommand("id -un"));
+                graph.Assert(graph.Compute(before, result => result.StandardOutput.Trim() == parentUser));
+                graph.RunAsSession("app scope", "gantryapp", app =>
+                {
+                    app.Session("child shell", _ => { }, child =>
+                    {
+                        var identity = child.ReadExec(new ShellCommand("id -un"));
+                        child.Assert(child.Compute(identity, result => result.StandardOutput.Trim() == "gantryapp"));
+                    });
+                    app.ReadService(app.Platform.Linux(new SystemdServiceSpec("gantry-fixture.service")));
+                    app.WriteFile(app.Platform.Linux(path), "managed by app"u8.ToArray());
+                });
+                var after = graph.ReadExec(new ShellCommand("id -un"));
+                graph.Assert(graph.Compute(after, result => result.StandardOutput.Trim() == parentUser));
+            });
+
+            var engine = SshFixture.Engine(transport);
+            var first = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(first);
+            Assert.Equal("gantryapp", await server.ExecAsync($"stat -c %U {path}"));
+            Assert.Equal("managed by app", await server.ExecAsync($"cat {path}"));
+
+            var second = await engine.ApplyAsync(request);
+            SshFixture.AssertSuccess(second);
+            Assert.DoesNotContain(second.Steps, step => step.Outcome == StepOutcome.Changed);
+        }
+        finally
+        {
+            await server.ExecAsync($"rm -r {directory}");
+        }
+    }
+
+    [Theory]
+    [InlineData("gantry", "gantry-missing-account", false)]
+    [InlineData("gantrypw", "gantryapp", false)]
+    [InlineData("gantrypw", "gantryapp", true)]
+    public async Task RunAsRejectsMissingAccountsAndUnavailableSudoCredentials(string login, string user, bool badPassword)
+    {
+        var transport = fixture.Transport(badPassword ? _ => "invalid-password" : null);
+        var request = SshFixture.Request(fixture.Server.Target(login), "Reject named SSH account", graph =>
+            graph.RunAsSession("app scope", user, app => app.ReadExec(new ShellCommand("id -un"))));
+
+        var plan = await SshFixture.Engine(transport).PlanAsync(request);
+
+        Assert.False(plan.Succeeded);
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "SSH_RUN_AS_FAILED");
+        Assert.Empty(plan.Steps);
+    }
+
     [Fact]
     public async Task ElevatedApplyStripsPrivilegeBitsAndReconcilesFilesAndServiceIdempotently()
     {
