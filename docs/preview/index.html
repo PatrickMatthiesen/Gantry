@@ -759,12 +759,22 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>Use your actual connection details. If OpenSSH reports a timeout or refusal, check the route, port and SSH listener. For <code>Permission denied (publickey)</code>, verify that the account authorizes the public key for the specified identity. If Gantry still fails, confirm that it can load the private key without a passphrase and that <code>sshHostKeySha256</code> matches the fingerprint from a trusted console.</p>
       <p><code>ELEVATION_REQUIRED</code> means the session could not verify elevation. Linux SSH can also report <code>TARGET_CONNECTION</code> when sudo fails during shell startup. For the starter probe, set <code>elevate: false</code>. If your pipeline requires elevation, test <code>sudo -n -- sh -c 'id -u'</code> as the deployment account in a session without a TTY. It must return <code>0</code> with no password prompt.</p>
       ${guideLinks('ssh','inventory','testing')}`,
-    quickstart: () => `<h2>Install Gantry</h2>
-      <p>Install the .NET 11 SDK on the controller. Use the .NET global tool to run Gantry in your terminal.</p>
-      ${shell('dotnet tool install -g Gantry.Cli\ngantry --version')}
-      <p>These guides follow the main branch. Version 0.4.0 includes the starter commands, but its generated pipeline selects every target. Keep the starter inventory isolated and use an explicit target filter for the first plan.</p><h2>Create a solution</h2><p>Gantry creates a C# host, an example project, a reusable module and two environments. The first pipeline command builds the host and restores NuGet packages.</p>
+    quickstart: () => `<h2>Install the standalone CLI</h2>
+      <p>The Gantry binary includes its own runtime. Install it on your controller. The installers verify the release archive's SHA-256 checksum before installing it.</p>
+      <h3>Linux x64 and macOS arm64</h3>
+      <p>Review <a href="https://github.com/PatrickMatthiesen/Gantry/blob/main/install.sh">install.sh</a>, then run it with Bash.</p>
+      ${code('curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | bash', 'Bash')}
+      <h3>Windows x64</h3>
+      <p>Review <a href="https://github.com/PatrickMatthiesen/Gantry/blob/main/install.ps1">install.ps1</a>, then run it in PowerShell.</p>
+      ${code('irm https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.ps1 | iex', 'PowerShell')}
+      <p>Run <code>gantry --version</code> to verify the installation. Use <code>gantry update</code> for later releases.</p>
+      <h2>Create a solution</h2>
+      ${shell('gantry init my-automation\ncd my-automation')}
+      <p>Gantry creates a C# host, an example project, a reusable module and two environments. Version 0.4.0 selects all targets in the starter pipeline. Keep its inventory isolated and select a single target for the first plan.</p>
+      <h2>Build and inspect the pipeline</h2>
+      <p>Install the <a href="https://dotnet.microsoft.com/download/dotnet/11.0">.NET 11 SDK</a> on the controller for this step. The first pipeline command builds the C# host and restores NuGet packages. Managed hosts need no Gantry installation.</p>
       <p>Use <code>list</code>, <code>show</code> and <code>check</code> for local inspection. Run them only in solutions you trust because Gantry can build and execute the solution's C# host on your controller.</p>
-      ${shell('gantry init my-automation\ncd my-automation\ngantry list\ngantry show example\ngantry check example --explain')}
+      ${shell('gantry list\ngantry show example\ngantry check example --explain')}
       <p>Look for the hostname probe in the execution tree. The check explains which configuration files supplied the values.</p>
       <h2>Choose your next step</h2><p>For your first SSH plan, use an unprivileged login and pin the server's verified SHA-256 host key fingerprint. To keep working offline, use an in-memory target.</p>${guideLinks('ssh','testing','concepts')}`,
     concepts: () => `<h2>Describe a pipeline</h2><p>The controller builds a C# pipeline. A scope selects targets and declares the steps each target runs. A session gives those steps a shared shell. Gantry runs on the controller, so you do not install it on targets.</p>
