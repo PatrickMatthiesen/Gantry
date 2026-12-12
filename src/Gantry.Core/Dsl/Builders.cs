@@ -21,7 +21,7 @@ public sealed partial class PipelineBuilder(string name, InputSchema? inputs = n
     }
 }
 
-public sealed class ScopeBuilder : StepBuilder
+public sealed partial class ScopeBuilder : StepBuilder
 {
     /// <summary>Returns the current host's effective inventory entry.</summary>
     public ValueRef<TargetHost> Target() => ValueRef.ForTarget();
@@ -100,6 +100,34 @@ public abstract partial class StepBuilder
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         _steps.Add(new SessionNode(name, shell, BuildBlock(new SessionBuilder(), init),
             BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()));
+    }
+
+    /// <summary>Runs a named session on an isolated elevated Linux connection.</summary>
+    public void ElevatedSession(
+        string name,
+        Action<SessionBuilder> body,
+        ShellKind? shell = null,
+        FailurePolicy? onFailure = null,
+        Action<SessionBuilder>? init = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        _steps.Add(new SessionNode(name, shell, init is null ? [] : BuildBlock(new SessionBuilder(), init),
+            BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()) { Elevate = true });
+    }
+
+    /// <summary>Runs a scoped Linux session as the named account.</summary>
+    public void RunAsSession(
+        string name,
+        string user,
+        Action<SessionBuilder> body,
+        ShellKind? shell = null,
+        FailurePolicy? onFailure = null,
+        Action<SessionBuilder>? init = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name);
+        RunAsAccount.Validate(user);
+        _steps.Add(new SessionNode(name, shell, init is null ? [] : BuildBlock(new SessionBuilder(), init),
+            BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()) { RunAsUser = user });
     }
 
     public static FailurePolicy.Rescue Rescue(Action<ScopeBuilder> body, RescueReport report = RescueReport.FailRun) =>

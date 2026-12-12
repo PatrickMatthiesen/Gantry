@@ -1,0 +1,8 @@
+- name: Write nginx configuration
+  ansible.builtin.template:
+    src: gantry-example.conf.j2
+    dest: /etc/nginx/conf.d/gantry-example.conf
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Reload nginx

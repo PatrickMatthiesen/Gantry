@@ -15,6 +15,15 @@ public sealed class HostTransportTests
     public void RegistrationRejectsNullSelectors() =>
         Assert.Throws<ArgumentNullException>(() => GantryHost.CreateBuilder([]).AddTargetTransport(null!));
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ssh")]
+    [InlineData("1ssh")]
+    [InlineData("ss/h")]
+    [InlineData("şsh")]
+    public void NamedRegistrationRequiresAProtocolIdentifier(string protocol) =>
+        Assert.Throws<ArgumentException>(() => GantryHost.CreateBuilder([]).AddTargetTransport(protocol, _ => null));
+
     [Fact]
     public void DisablingDefaultSshTransportIsFluent()
     {

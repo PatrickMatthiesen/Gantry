@@ -7,6 +7,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -36,7 +37,12 @@ internal class PipelineOptions : SolutionOptions
     public string? Target { get; init; }
 }
 
-internal sealed class ShowOptions : PipelineOptions;
+internal sealed class ShowOptions : PipelineOptions
+{
+    [CommandOption("--redact")]
+    [System.ComponentModel.Description("Mask all input and target variable values in the output.")]
+    public bool Redact { get; init; }
+}
 
 internal sealed class CheckOptions : PipelineOptions
 {
@@ -45,17 +51,29 @@ internal sealed class CheckOptions : PipelineOptions
 
     [CommandOption("--explain")]
     public bool Explain { get; init; }
+
+    [CommandOption("--redact")]
+    [System.ComponentModel.Description("Mask all input and target variable values in --explain output.")]
+    public bool Redact { get; init; }
 }
 
-internal sealed class PlanOptions : PipelineOptions
+internal class ExecutionOptions : PipelineOptions
+{
+    [CommandOption("--history <PATH>")]
+    [System.ComponentModel.Description("Append a sanitized JSON record of the run to this file.")]
+    public string? HistoryPath { get; init; }
+}
+
+internal sealed class PlanOptions : ExecutionOptions
 {
     [CommandOption("--skip-secrets")]
     public bool SkipSecrets { get; init; }
 }
 
-internal sealed class ApplyOptions : PipelineOptions
+internal sealed class ApplyOptions : ExecutionOptions
 {
     [CommandOption("--yes")]
+    [System.ComponentModel.Description("Skip confirmation after preflight. Required with --json or without an interactive terminal.")]
     public bool Yes { get; init; }
 }
 
@@ -89,6 +107,24 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
         Task.FromResult(((CommandRuntime)context.Data!).List(settings));
 }
 
+internal sealed record ListedProject(string Name, IReadOnlyList<string> Pipelines);
+
+internal sealed record SolutionListing(SolutionManifest Solution, IReadOnlyList<string> Pipelines,
+    IReadOnlyList<ListedProject> Projects, IReadOnlyList<string> UnassignedPipelines)
+{
+    public static SolutionListing Create(SolutionManifest solution, IEnumerable<(string Name, string? Project)> registrations)
+    {
+        var entries = registrations.ToArray();
+        var pipelinesByProject = entries.ToLookup(entry => entry.Project, entry => entry.Name, StringComparer.Ordinal);
+        var registeredProjects = pipelinesByProject.Select(group => group.Key).OfType<string>();
+        var configuredProjects = solution.Environments.SelectMany(environment => environment.ProjectConfigs.Keys);
+        var projects = solution.PipelineProjects.Union(registeredProjects.Concat(configuredProjects), StringComparer.Ordinal);
+        return new SolutionListing(solution, entries.Select(entry => entry.Name).ToArray(),
+            projects.Select(name => new ListedProject(name, pipelinesByProject[name].ToArray())).ToArray(),
+            pipelinesByProject[null].ToArray());
+    }
+}
+
 internal sealed record PipelineRegistration(
     string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
 
@@ -96,7 +132,8 @@ internal sealed record CheckAllEntry(string Pipeline, string Environment, CheckR
 
 internal sealed class CommandRuntime(
     IGantryServiceFactory factory, GantryServiceFactory offlineFactory, IAnsiConsole console, TextWriter output,
-    IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null)
+    IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null,
+    IReadOnlyList<Func<ExecutionHistoryRecord, Task>>? historyLoggers = null)
 {
     private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
         new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal)
@@ -122,10 +159,11 @@ internal sealed class CommandRuntime(
         {
             var solution = _loader.Load(CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory()));
             var registry = PipelineFactories(solution);
+            var listing = SolutionListing.Create(solution, registry.Select(entry => (entry.Key, entry.Value.Project)));
             if (settings.Json)
-                json.Render(solution, registry.Keys.ToArray());
+                json.Render(listing);
             else
-                terminal.Render(solution, registry.Keys.ToArray());
+                terminal.Render(listing);
             return 0;
         }
         catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
@@ -142,9 +180,18 @@ internal sealed class CommandRuntime(
     public async Task<int> RunAsync(ExecutionPhase phase, PipelineOptions settings, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
+        ExecutionHistory? history = null;
+        if (settings is ExecutionOptions execution)
+        {
+            IReadOnlyList<Func<ExecutionHistoryRecord, Task>> loggers = historyLoggers ?? [];
+            if (execution.HistoryPath is { } path)
+                loggers = [.. loggers, ExecutionHistorySinks.Jsonl(path)];
+            if (loggers.Count > 0)
+                history = new ExecutionHistory(phase, loggers);
+        }
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
-        var progress = new ExecutionProgress(settings.Json ? json : terminal);
+        var progress = new ExecutionProgress(settings.Json ? json : terminal, history);
         var show = settings is ShowOptions;
         string? solutionDirectory = null;
 
@@ -153,11 +200,15 @@ internal sealed class CommandRuntime(
             if (settings is CheckOptions { All: true } all)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (all.PipelineArgument is not null || all.Pipeline is not null || all.Target is not null || all.Explain)
+                if (all.PipelineArgument is not null || all.Pipeline is not null || all.Target is not null || all.Explain || all.Redact)
                     return RenderFailure(new Diagnostic("CHECK_ALL_CONFLICT", DiagnosticSeverity.Error,
-                        "--all cannot be combined with a pipeline argument, --pipeline, --target, or --explain.",
+                        "--all cannot be combined with a pipeline argument, --pipeline, --target, --explain, or --redact.",
                         Suggestion: "Remove those arguments to check all pipelines, or omit --all to check one pipeline."));
             }
+
+            if (settings is CheckOptions { Redact: true, Explain: false })
+                return RenderFailure(new Diagnostic("CHECK_REDACT_REQUIRES_EXPLAIN", DiagnosticSeverity.Error,
+                    "--redact requires --explain when checking a pipeline."));
 
             var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
             solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
@@ -175,12 +226,18 @@ internal sealed class CommandRuntime(
             var resolution = CliContextResolver.ResolveEnvironment(solution, solutionPath, settings.Environment,
                 Environment.GetEnvironmentVariable("GANTRY_ENV"), settings.Target);
             var environment = resolution.Environment;
+            if (history is not null)
+                history.EnvironmentName = environment.Name;
             if (settings.Json)
                 json.EnvironmentResolution = resolution;
             else
                 terminal.RenderEnvironment(resolution);
 
             CliContextResolver.RequireExplicitApplyEnvironment(phase, resolution, settings.Environment is not null);
+            if (settings is ApplyOptions { Yes: false } && (settings.Json || !console.Profile.Capabilities.Interactive))
+                return RenderFailure(new Diagnostic("APPLY_CONFIRMATION_REQUIRED", DiagnosticSeverity.Error,
+                    "Apply requires --yes with --json or without an interactive terminal."));
+
             var pipelineName = show && settings.PipelineArgument is null && settings.Pipeline is null
                 ? null
                 : ResolvePipeline();
@@ -192,10 +249,14 @@ internal sealed class CommandRuntime(
 
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
+            if (history is not null)
+                history.PipelineName = pipelineName;
 
             var request = PrepareRequest(registration, environment, settings.Target, out var diagnostics);
             if (request is null)
                 return RenderDiagnostics(diagnostics);
+            if (settings is ShowOptions { Redact: true } or CheckOptions { Redact: true })
+                request = request with { RedactConfigurationValues = true };
             if (show)
             {
                 var check = offlineFactory.Check(request, cancellationToken);
@@ -219,6 +280,28 @@ internal sealed class CommandRuntime(
                     return Render(await engine.CheckAsync(request, cancellationToken));
                 case ExecutionPhase.Plan:
                     return RenderPlan(await engine.PlanAsync(request, progress, cancellationToken));
+                case ExecutionPhase.Apply when settings is ApplyOptions { Yes: false }:
+                    if (!engine.SupportsApplyApproval)
+                        return RenderFailure(new Diagnostic("APPLY_CONFIRMATION_UNSUPPORTED", DiagnosticSeverity.Error,
+                            "This engine requires --yes because it does not support interactive apply approval."));
+
+                    var approved = false;
+                    var result = await engine.ApplyAsync(request with
+                    {
+                        ApproveApplyAsync = async (plan, token) =>
+                        {
+                            if (!plan.Succeeded)
+                                return false;
+                            terminal.RenderApplyPreflight(plan, stopwatch.Elapsed);
+                            approved = await console.ConfirmAsync("Apply this plan?", defaultValue: false, token);
+                            return approved;
+                        }
+                    }, progress, cancellationToken);
+
+                    return result.Succeeded && !approved
+                        ? RenderFailure(new Diagnostic("APPLY_CONFIRMATION_MISSING", DiagnosticSeverity.Error,
+                            "The engine reported a successful apply without approval."))
+                        : RenderApply(result);
                 default:
                     return RenderApply(await engine.ApplyAsync(request, progress, cancellationToken));
             }
@@ -230,12 +313,18 @@ internal sealed class CommandRuntime(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             RenderFailure(new Diagnostic("RUN_CANCELLED", DiagnosticSeverity.Error, "Gantry cancelled the operation."));
+            history?.MarkCancelled();
             return 130;
         }
         catch (Exception)
         {
             return RenderFailure(new Diagnostic("RUN_FAILED", DiagnosticSeverity.Error,
                 "Gantry could not complete the operation."));
+        }
+        finally
+        {
+            if (history is not null)
+                await history.WriteAsync(stopwatch.Elapsed);
         }
 
         int RenderFailure(Diagnostic diagnostic) => RenderDiagnostics([diagnostic]);
@@ -263,6 +352,7 @@ internal sealed class CommandRuntime(
 
         int RenderPlan(PlanResult result)
         {
+            history?.Complete(result);
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -272,6 +362,7 @@ internal sealed class CommandRuntime(
 
         int RenderApply(ApplyResult result)
         {
+            history?.Complete(result);
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -397,7 +488,7 @@ internal sealed class CommandRuntime(
         }
     }
 
-    private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer) : IProgress<ExecutionEvent>
+    private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer, ExecutionHistory? history) : IProgress<ExecutionEvent>
     {
         private int _renderedStep;
 
@@ -405,6 +496,7 @@ internal sealed class CommandRuntime(
 
         public void Report(ExecutionEvent value)
         {
+            history?.Observe(value);
             if (value.Kind == ExecutionEventKind.StepCompleted)
                 Interlocked.Exchange(ref _renderedStep, 1);
             renderer.Report(value);

@@ -52,6 +52,108 @@ public sealed class HostTests : IDisposable
             result.Summary.GetProperty("pipelines").EnumerateArray().Select(item => item.GetString()));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ListCombinesDeclaredRegisteredAndConfiguredProjectsWithoutBuildingPipelines(bool useJson)
+    {
+        File.WriteAllText(_manifest, """
+            name: external
+            projects: [empty, nested/extra.csproj, external]
+            environments: [stage.yaml, home]
+            """);
+        File.WriteAllText(Path.Combine(_directory.FullName, "stage.yaml"), "{}");
+        var configured = _directory.CreateSubdirectory(Path.Combine("projects", "configured"));
+        File.WriteAllText(Path.Combine(configured.FullName, "config.yaml"), "inputs: {label: configured}");
+        var homeOnly = _directory.CreateSubdirectory(Path.Combine("home", "a-home-only"));
+        File.WriteAllText(Path.Combine(homeOnly.FullName, "config.yaml"), "inputs: {label: home-only}");
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
+            Out = new AnsiConsoleOutput(terminal)
+        });
+        console.Profile.Capabilities.Unicode = true;
+        string[] args = ["list", "--solution", _manifest];
+        if (useJson)
+            args = [.. args, "--json"];
+
+        var exit = await GantryHost.CreateBuilder(args)
+            .AddPipeline("runtime-pipeline", FailIfBuilt, project: "runtime-[project]")
+            .AddPipeline("deploy-[example]", FailIfBuilt, project: "external")
+            .AddPipeline("case-sensitive", FailIfBuilt, project: "Configured")
+            .AddPipeline("empty", FailIfBuilt)
+            .AddPipeline("smoke", FailIfBuilt, project: "external")
+            .AddPipeline("loose", FailIfBuilt)
+            .RunAsync(console, output);
+
+        Assert.Equal(0, exit);
+        if (useJson)
+        {
+            Assert.Empty(terminal.ToString());
+            using var document = JsonDocument.Parse(output.ToString());
+            var summary = document.RootElement;
+            Assert.Equal(1, summary.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal("list", summary.GetProperty("phase").GetString());
+            Assert.Equal("external", summary.GetProperty("solution").GetString());
+            Assert.Equal(["stage", "home"], Names(summary, "environments"));
+            Assert.Equal(["runtime-pipeline", "deploy-[example]", "case-sensitive", "empty", "smoke", "loose"],
+                Names(summary, "pipelines"));
+            Assert.Equal(["empty", "loose"], Names(summary, "unassignedPipelines"));
+            Assert.Collection(summary.GetProperty("projects").EnumerateArray(),
+                project => AssertProject(project, "empty"),
+                project => AssertProject(project, "nested/extra.csproj"),
+                project => AssertProject(project, "external", "deploy-[example]", "smoke"),
+                project => AssertProject(project, "runtime-[project]", "runtime-pipeline"),
+                project => AssertProject(project, "Configured", "case-sensitive"),
+                project => AssertProject(project, "configured"),
+                project => AssertProject(project, "a-home-only"));
+        }
+        else
+        {
+            Assert.Empty(output.ToString());
+            Assert.Equal("""
+                external
+                ├── Environments
+                │   ├── stage
+                │   └── home
+                ├── Projects
+                │   ├── empty
+                │   │   └── no pipelines
+                │   ├── nested/extra.csproj
+                │   │   └── no pipelines
+                │   ├── external
+                │   │   ├── deploy-[example]
+                │   │   └── smoke
+                │   ├── runtime-[project]
+                │   │   └── runtime-pipeline
+                │   ├── Configured
+                │   │   └── case-sensitive
+                │   ├── configured
+                │   │   └── no pipelines
+                │   └── a-home-only
+                │       └── no pipelines
+                └── Unassigned pipelines
+                    ├── empty
+                    └── loose
+                """, terminal.ToString().TrimEnd(), ignoreLineEndingDifferences: true);
+        }
+
+        static Pipeline FailIfBuilt() => throw new InvalidOperationException("List must not build pipelines.");
+
+        static IEnumerable<string?> Names(JsonElement element, string property) =>
+            element.GetProperty(property).EnumerateArray().Select(item => item.GetString());
+
+        static void AssertProject(JsonElement project, string name, params string[] pipelines)
+        {
+            Assert.Equal(name, project.GetProperty("name").GetString());
+            Assert.Equal(pipelines, Names(project, "pipelines"));
+        }
+    }
+
     [Fact]
     public async Task CheckExplainsProjectInputsAndAcceptsTheCustomProviderKind()
     {
@@ -179,7 +281,7 @@ public sealed class HostTests : IDisposable
 
         Assert.Equal(1, result.ExitCode);
         var diagnostic = Assert.Single(result.Summary.GetProperty("diagnostics").EnumerateArray());
-        Assert.Equal("TARGET_CONNECTION", diagnostic.GetProperty("code").GetString());
+        Assert.Equal("SSH_HOST_KEY_PIN_MISSING", diagnostic.GetProperty("code").GetString());
         Assert.Equal(registerNonmatchingSelector ? ["second"] : Array.Empty<string>(), result.SelectedTargets);
         Assert.Empty(result.OpenedTargets);
     }
@@ -203,7 +305,7 @@ public sealed class HostTests : IDisposable
         Assert.Empty(blocked.SelectedTargets);
         Assert.Empty(blocked.OpenedTargets);
 
-        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home");
+        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home", "--yes");
         Assert.Equal(0, applied.ExitCode);
         var step = Assert.Single(applied.Summary.GetProperty("steps").EnumerateArray());
         Assert.Equal("second", step.GetProperty("targetId").GetString());
@@ -296,7 +398,7 @@ public sealed class HostTests : IDisposable
 
     private void ConfigureUnusableSshIdentity()
     {
-        // If the default SSH transport is reached, loading the missing proxy key fails before any connection.
+        // The missing proxy pin stops SSH before it loads an identity or connects.
         var missingKey = JsonSerializer.Serialize(Path.Combine(_directory.FullName, "missing-ssh-identity"));
         File.AppendAllText(Path.Combine(_directory.FullName, "home", "env.yaml"), "\n" + $$"""
             defaultProxy: test-jump

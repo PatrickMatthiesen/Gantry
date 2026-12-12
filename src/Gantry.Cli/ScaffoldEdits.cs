@@ -14,13 +14,29 @@ internal static partial class ScaffoldEdits
         .WithLanguageVersion(LanguageVersion.Preview)
         .WithFeatures([new("FileBasedProgram", "true")]);
 
-    public static string AddProject(string manifest, string name)
+    public static string AddProject(string manifest, string name, bool createList = false)
     {
         var yaml = new YamlStream();
         yaml.Load(new StringReader(manifest));
         var root = (YamlMappingNode)yaml.Documents[0].RootNode;
-        if (!root.Children.TryGetValue(new YamlScalarNode("projects"), out var node))
-            return manifest;
+        if (!root.Children.TryGetValue(new YamlScalarNode("projects"), out var node) &&
+            (!createList || !root.Children.TryGetValue(new YamlScalarNode("pipelineProjects"), out node)))
+        {
+            if (!createList)
+                return manifest;
+            if (root.Style == MappingStyle.Flow)
+                throw new InvalidOperationException("Add a 'projects' list to the manifest before applying templates.");
+
+            var parser = new Parser(new StringReader(manifest));
+            while (parser.MoveNext() && parser.Current is not DocumentEnd) { }
+            if (parser.Current is not DocumentEnd documentEnd)
+                throw new InvalidOperationException("Could not locate the end of the solution manifest.");
+
+            var position = checked((int)documentEnd.Start.Index);
+            var lineBreak = NewLine(manifest);
+            var prefix = position > 0 && manifest[position - 1] != '\n' ? lineBreak : "";
+            return manifest.Insert(position, $"{prefix}projects: [{name}]{lineBreak}");
+        }
 
         var projects = (YamlSequenceNode)node;
         if (projects.Children.OfType<YamlScalarNode>().Any(entry => entry.Value == name))
@@ -68,17 +84,19 @@ internal static partial class ScaffoldEdits
     }
 
     public static string? RegisterPipeline(string host, string name, string builder, string registration,
-        string hostDisplayName = "gantry.cs")
+        string hostDisplayName = "gantry.cs", bool allowExisting = true)
     {
         var root = CSharpSyntaxTree.ParseText(host, HostParseOptions).GetCompilationUnitRoot();
         var matching = root.DescendantNodes().OfType<InvocationExpressionSyntax>()
             .Where(call =>
                 call.Expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "AddPipeline" } &&
                 TryGetStringArgument(call.ArgumentList, "name", 0, out var existingName) &&
-                string.Equals(existingName, name, StringComparison.Ordinal))
+                string.Equals(existingName, name, allowExisting ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
             .ToArray();
         if (matching.Length > 0)
         {
+            if (!allowExisting)
+                throw new InvalidOperationException($"Pipeline '{name}' is already registered in '{hostDisplayName}'.");
             if (matching.Length == 1 && IsMatchingRegistration(matching[0].ArgumentList, name, builder))
                 return host;
 
@@ -176,27 +194,10 @@ internal static partial class ScaffoldEdits
 
     public static string SetPackage(string host, string package, string version)
     {
-        var root = CSharpSyntaxTree.ParseText(host, HostParseOptions).GetCompilationUnitRoot();
-        var insertAt = host.StartsWith("#!", StringComparison.Ordinal) ? LineEnd(host, 0) : 0;
-        var existing = new List<Match>();
-        foreach (var trivia in root.GetLeadingTrivia())
-        {
-            if (!trivia.HasStructure || !trivia.ToString().StartsWith("#:", StringComparison.Ordinal))
-                continue;
-
-            var lineStart = LineStart(host, trivia.SpanStart);
-            insertAt = LineEnd(host, trivia.SpanStart);
-            var match = PackageDirective().Match(host, lineStart, insertAt - lineStart);
-            if (match.Success && match.Groups["id"].Value.Equals(package, StringComparison.OrdinalIgnoreCase))
-                existing.Add(match);
-        }
+        var existing = PackageDirectives(host, package);
 
         if (existing.Count == 0)
-        {
-            var newline = NewLine(host);
-            var prefix = insertAt > 0 && host[insertAt - 1] != '\n' ? newline : "";
-            return host.Insert(insertAt, $"{prefix}#:package {package}@{version}{newline}");
-        }
+            return InsertDirective(host, $"#:package {package}@{version}");
 
         // Keep the spelling and position of the first directive for this ID.
         foreach (var duplicate in existing.Skip(1).Reverse())
@@ -208,6 +209,73 @@ internal static partial class ScaffoldEdits
             ? host.Remove(oldVersion.Index, oldVersion.Length).Insert(oldVersion.Index, version)
             : host.Insert(target.Groups["id"].Index + target.Groups["id"].Length, $"@{version}");
     }
+
+    public static string? ReadPackageVersion(string host, string package)
+    {
+        var existing = PackageDirectives(host, package);
+        if (existing.Count == 0)
+            return null;
+
+        var version = existing[0].Groups["version"];
+        if (existing.Count != 1 || !version.Success)
+            throw new InvalidOperationException($"Resolve the package directives for '{package}' before applying templates.");
+        return version.Value;
+    }
+
+    public static string IncludeTemplateSource(string host, string relativePath)
+    {
+        relativePath = relativePath.Replace('\\', '/');
+        var included = false;
+        foreach (var directive in HostDirectives(host))
+        {
+            var match = SourceDirective().Match(directive.ToString());
+            if (!match.Success)
+                continue;
+
+            var path = match.Groups["path"].Value.Trim().Trim('"').Replace('\\', '/');
+            if (path.StartsWith("./", StringComparison.Ordinal))
+                path = path[2..];
+            var pattern = Regex.Escape(path).Replace(@"\*\*/", "(?:.*/)?", StringComparison.Ordinal)
+                .Replace(@"\*", "[^/]*", StringComparison.Ordinal).Replace(@"\?", "[^/]", StringComparison.Ordinal);
+            if (!Regex.IsMatch(relativePath, $@"\A{pattern}\z",
+                OperatingSystem.IsWindows() ? RegexOptions.IgnoreCase | RegexOptions.CultureInvariant : RegexOptions.None))
+                continue;
+
+            if (match.Groups["kind"].Value == "exclude")
+                throw new InvalidOperationException($"The host excludes template source '{relativePath}'.");
+            included = true;
+        }
+
+        return included ? host : InsertDirective(host, $"#:include {relativePath}");
+    }
+
+    private static List<Match> PackageDirectives(string host, string package)
+    {
+        var existing = new List<Match>();
+        foreach (var trivia in HostDirectives(host))
+        {
+            var start = LineStart(host, trivia.SpanStart);
+            var match = PackageDirective().Match(host, start, LineEnd(host, start) - start);
+            if (match.Success && match.Groups["id"].Value.Equals(package, StringComparison.OrdinalIgnoreCase))
+                existing.Add(match);
+        }
+        return existing;
+    }
+
+    private static string InsertDirective(string host, string directive)
+    {
+        var insertAt = host.StartsWith("#!", StringComparison.Ordinal) ? LineEnd(host, 0) : 0;
+        foreach (var trivia in HostDirectives(host))
+            insertAt = LineEnd(host, trivia.SpanStart);
+
+        var newline = NewLine(host);
+        var prefix = insertAt > 0 && host[insertAt - 1] != '\n' ? newline : "";
+        return host.Insert(insertAt, $"{prefix}{directive}{newline}");
+    }
+
+    private static IEnumerable<SyntaxTrivia> HostDirectives(string host) =>
+        CSharpSyntaxTree.ParseText(host, HostParseOptions).GetCompilationUnitRoot().GetLeadingTrivia()
+            .Where(trivia => trivia.HasStructure && trivia.ToString().StartsWith("#:", StringComparison.Ordinal));
 
     public static string NewLine(string text) => text.IndexOf('\n') switch
     {
@@ -227,4 +295,7 @@ internal static partial class ScaffoldEdits
 
     [GeneratedRegex(@"\G[ \t]*#:package[ \t]+(?<id>[A-Za-z0-9_.-]+)(?:@(?<version>[^\s]+))?(?=\s|\z)")]
     private static partial Regex PackageDirective();
+
+    [GeneratedRegex(@"^#:(?<kind>include|exclude)[ \t]+(?<path>.+)")]
+    private static partial Regex SourceDirective();
 }

@@ -9,6 +9,12 @@ public interface ITargetTransport
 {
     /// <summary>Connects to a target without installing or uploading Gantry binaries.</summary>
     ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default);
+
+    /// <summary>Opens a separate Linux session using the target's login credentials and the requested effective account.</summary>
+    /// <remarks>The returned session and its children must verify the account before performing operations.</remarks>
+    ValueTask<ITargetSession> OpenRunAsSessionAsync(TargetHost target, string user,
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromException<ITargetSession>(new NotSupportedException("The selected transport does not support named Linux sessions."));
 }
 
 /// <summary>No configured transport matches the target.</summary>
@@ -86,6 +92,10 @@ public interface ITargetSession : IAsyncDisposable
         ValueTask.FromException<ITargetSession>(new NotSupportedException("The target session does not support reboot."));
 
     ValueTask<bool> CheckElevationAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>Verifies that commands and operations in this session use the requested effective account.</summary>
+    ValueTask<bool> CheckRunAsAsync(string user, CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(false);
 }
 
 public enum RemoteFileKind

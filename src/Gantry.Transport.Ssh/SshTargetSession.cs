@@ -10,6 +10,8 @@ namespace Gantry.Transport.Ssh;
 
 public sealed partial class SshTargetSession : ITargetSession
 {
+    internal const string RunAsProbe = "id -u && id -un";
+
     private readonly PersistentShellChannel _shell;
     private readonly PersistentShellChannel _fileShell;
     private readonly Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> _openShell;
@@ -19,6 +21,8 @@ public sealed partial class SshTargetSession : ITargetSession
     private readonly bool _preserveShellState;
     private readonly SshClient? _bastion;
     private readonly ForwardedPortLocal? _forward;
+    private readonly Action<bool>? _finishPreflight;
+    private readonly string? _runAsUser;
     private readonly SemaphoreSlim _lifetime = new(1);
     private readonly Dictionary<string, SshTargetSession> _children = new(StringComparer.Ordinal);
     private int _disposed;
@@ -27,7 +31,8 @@ public sealed partial class SshTargetSession : ITargetSession
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
         SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null,
         SshClient? bastion = null, ForwardedPortLocal? forward = null,
-        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null, bool preserveShellState = false)
+        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null, bool preserveShellState = false,
+        Action<bool>? finishPreflight = null, string? runAsUser = null)
     {
         Target = target;
         _shell = shell;
@@ -39,6 +44,8 @@ public sealed partial class SshTargetSession : ITargetSession
         _ownedSsh = ownedSsh;
         _bastion = bastion;
         _forward = forward;
+        _finishPreflight = finishPreflight;
+        _runAsUser = runAsUser;
     }
 
     public TargetHost Target { get; }
@@ -54,15 +61,12 @@ public sealed partial class SshTargetSession : ITargetSession
         ThrowIfDisposed();
         if (Target.Os == TargetOs.Linux)
         {
-            var command = new ShellCommand($$"""
-                (
-                    file={{LinuxPath(path)}}
+            var command = LinuxFileProbe(path, """
                     if [ -L "$file" ]; then exit 45; fi
                     if [ ! -e "$file" ]; then exit 44; fi
                     test -f "$file" || exit 45
                     exec bash -o pipefail -c 'dd if="$1" iflag=nofollow status=none | base64 -w0' sh "$file"
-                )
-                """);
+                    """);
             return await _fileShell.ReadFileAsync(command, cancellationToken).ConfigureAwait(false);
         }
 
@@ -281,6 +285,23 @@ public sealed partial class SshTargetSession : ITargetSession
             result.StandardOutput.Trim().Equals("True", StringComparison.OrdinalIgnoreCase));
     }
 
+    public async ValueTask<bool> CheckRunAsAsync(string user, CancellationToken cancellationToken = default)
+    {
+        if (_runAsUser is null || !string.Equals(_runAsUser, user, StringComparison.Ordinal))
+            return false;
+        var result = await ExecuteAsync(new ShellCommand(RunAsProbe), cancellationToken).ConfigureAwait(false);
+        return MatchesRunAsAccount(result, user);
+    }
+
+    internal static bool MatchesRunAsAccount(CommandResult result, string user)
+    {
+        if (result.ExitCode != 0)
+            return false;
+        var lines = result.StandardOutput.TrimEnd('\r', '\n').Split('\n', 2);
+        return lines.Length == 2 && uint.TryParse(lines[0], out var uid) &&
+            (uid == 0) == (user == "root") && string.Equals(lines[1], user, StringComparison.Ordinal);
+    }
+
     public async ValueTask<ITargetSession> OpenChildSessionAsync(
         string name, ShellKind? shell = null, CancellationToken cancellationToken = default)
     {
@@ -294,7 +315,7 @@ public sealed partial class SshTargetSession : ITargetSession
 
             var channel = await _openShell(shell ?? _shell.Shell, cancellationToken).ConfigureAwait(false);
             var child = new SshTargetSession(Target, channel, _openShell, _sftp, fileShell: _fileShell,
-                reopenSession: _reopenSession, preserveShellState: true);
+                reopenSession: _reopenSession, preserveShellState: true, runAsUser: _runAsUser);
             _children[name] = child;
             return child;
         }
@@ -309,20 +330,36 @@ public sealed partial class SshTargetSession : ITargetSession
 
     // Claim disposal before waiting on the lifetime lock so a second disposal
     // cannot block behind a reboot's abandoned cleanup.
-    private async ValueTask DisposeClaimedSessionAsync()
+    private async ValueTask DisposeClaimedSessionAsync(bool allowConnectionReuse = true)
     {
         await _lifetime.WaitAsync().ConfigureAwait(false);
         try
         {
+            var canReuse = allowConnectionReuse && !_shell.IsClosed && !_fileShell.IsClosed;
+            var channelsClosed = false;
             try
             {
                 await Task.WhenAll(_children.Values.Select(child => child.DisposeAsync().AsTask())
                     .Append(_shell.DisposeAsync().AsTask())).ConfigureAwait(false);
+                channelsClosed = true;
             }
             finally
             {
                 _children.Clear();
-                if (_ownedSsh is not null)
+                if (_finishPreflight is not null)
+                {
+                    var filesClosed = false;
+                    try
+                    {
+                        _sftp?.Dispose();
+                        filesClosed = true;
+                    }
+                    finally
+                    {
+                        _finishPreflight(canReuse && channelsClosed && filesClosed);
+                    }
+                }
+                else if (_ownedSsh is not null)
                     DisposeConnections(_sftp, _ownedSsh, _bastion, _forward);
             }
         }

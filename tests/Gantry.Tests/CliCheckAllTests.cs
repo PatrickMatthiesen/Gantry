@@ -176,6 +176,7 @@ public sealed class CliCheckAllTests
     [InlineData("--pipeline", "alpha")]
     [InlineData("--target", "*")]
     [InlineData("--explain", null)]
+    [InlineData("--redact", null)]
     public async Task CheckAllRejectsConflictingOptions(string option, string? value)
     {
         using var solution = new SampleSolution();

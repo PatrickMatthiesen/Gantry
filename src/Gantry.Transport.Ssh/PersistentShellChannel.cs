@@ -48,6 +48,10 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         ExecuteCoreAsync(command, workingDirectory, null, null, cancellationToken);
 
+    // The transport coordinates cancellation and teardown with the SSH connection during startup.
+    internal ValueTask<CommandResult> ExecuteStartupProbeAsync(ShellCommand command, CancellationToken cancellationToken) =>
+        ExecuteCoreAsync(command, null, null, null, cancellationToken, startingUp: true);
+
     internal ValueTask<CommandResult> WriteFileAsync(ShellCommand command, ReadOnlyMemory<byte> input,
         CancellationToken cancellationToken) => ExecuteCoreAsync(command, null, input, null, cancellationToken);
 
@@ -64,7 +68,7 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     }
 
     private async ValueTask<CommandResult> ExecuteCoreAsync(ShellCommand command, string? workingDirectory,
-        ReadOnlyMemory<byte>? input, EncodedFile? output, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte>? input, EncodedFile? output, CancellationToken cancellationToken, bool startingUp = false)
     {
         ArgumentNullException.ThrowIfNull(command);
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
@@ -79,15 +83,20 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             token.ThrowIfCancellationRequested();
 
             // ShellStream's synchronous read can block until the SSH channel closes.
-            using var interrupt = token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
+            using var interrupt = startingUp ? default :
+                token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
             try
             {
                 if (Shell == ShellKind.Sh && input is { } shPayload)
                 {
-                    var delimiter = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal) + 1;
-                    await WriteAsync(script[..delimiter], token).ConfigureAwait(false);
+                    var delimiterLine = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal);
+                    if (delimiterLine < 0)
+                        throw new InvalidDataException("The generated SSH shell script is missing its payload delimiter.");
+
+                    var payloadOffset = delimiterLine + 1;
+                    await WriteAsync(script[..payloadOffset], token).ConfigureAwait(false);
                     await WriteEncodedAsync(shPayload, chunkSize: 57, lineBreaks: true, token).ConfigureAwait(false);
-                    await WriteAsync(script[delimiter..], token).ConfigureAwait(false);
+                    await WriteAsync(script[payloadOffset..], token).ConfigureAwait(false);
                 }
                 else
                     await WriteAsync(script, token).ConfigureAwait(false);
@@ -122,7 +131,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             }
             catch
             {
-                Close();
+                if (!startingUp)
+                    Close();
                 token.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _transportError) is { } error)
                     ExceptionDispatchInfo.Throw(error);
@@ -142,6 +152,24 @@ public sealed class PersistentShellChannel : IAsyncDisposable
 
     internal async ValueTask WaitForStartupAsync(string marker, CancellationToken cancellationToken) =>
         await ReadUntilAsync($"\u001e{marker}\u001f", capture: false, cancellationToken).ConfigureAwait(false);
+
+    internal async ValueTask<string> ReadPrivilegeStartupStatusAsync(string marker, CancellationToken cancellationToken)
+    {
+        await ReadUntilAsync($"\u001e{marker}:", capture: false, cancellationToken).ConfigureAwait(false);
+        return await ReadUntilAsync("\u001f", capture: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask WaitForStartupExitAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await _stream.ReadAsync(_wire, cancellationToken).ConfigureAwait(false) != 0) { }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(_wire);
+        }
+    }
 
     internal async ValueTask WriteAsync(string input, CancellationToken cancellationToken)
     {
@@ -171,17 +199,27 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     private async ValueTask WriteEncodedAsync(ReadOnlyMemory<byte> bytes, int chunkSize, bool lineBreaks,
         CancellationToken token)
     {
-        var encoded = new byte[Base64.GetMaxEncodedToUtf8Length(chunkSize) + (lineBreaks ? 1 : 0)];
+        var encodedChunkSize = Base64.GetMaxEncodedToUtf8Length(chunkSize) + (lineBreaks ? 1 : 0);
+        var chunkCount = bytes.IsEmpty ? 0 : (bytes.Length - 1) / chunkSize + 1;
+        var chunksPerWrite = Math.Min(lineBreaks ? 128 : 1, chunkCount);
+        var encoded = new byte[encodedChunkSize * chunksPerWrite];
         try
         {
             for (var offset = 0; offset < bytes.Length;)
             {
-                var count = Math.Min(chunkSize, bytes.Length - offset);
-                Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded, out _, out var written);
-                if (lineBreaks)
-                    encoded[written++] = (byte)'\n';
+                token.ThrowIfCancellationRequested();
+                var end = offset + Math.Min(chunkSize * chunksPerWrite, bytes.Length - offset);
+                var written = 0;
+                while (offset < end)
+                {
+                    var count = Math.Min(chunkSize, end - offset);
+                    Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded.AsSpan(written), out _, out var length);
+                    written += length;
+                    if (lineBreaks)
+                        encoded[written++] = (byte)'\n';
+                    offset += count;
+                }
                 await _stream.WriteAsync(encoded.AsMemory(0, written), token).ConfigureAwait(false);
-                offset += count;
             }
 
             await _stream.FlushAsync(token).ConfigureAwait(false);

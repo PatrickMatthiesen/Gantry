@@ -32,7 +32,11 @@ public sealed record InputField(
     bool Required = false,
     bool NonEmpty = false,
     InputFormat Format = InputFormat.None,
-    string? Pattern = null);
+    string? Pattern = null)
+{
+    /// <summary>Masks the field's value in configuration inspection and provenance.</summary>
+    public bool Sensitive { get; init; }
+}
 
 public sealed record InputValidationResult(IReadOnlyList<Diagnostic> Diagnostics)
 {

@@ -26,14 +26,15 @@ internal sealed partial class WinRmTargetSession : ITargetSession
     private bool _disposed;
 
     internal WinRmTargetSession(TargetHost target, Uri uri, Func<HttpClient> createClient,
-        Func<CancellationToken, ValueTask<ITargetSession>> reopen, bool isChild = false)
+        Func<CancellationToken, ValueTask<ITargetSession>> reopen, bool isChild = false,
+        HttpClient? rootClient = null, Func<HttpClient, bool>? retainRootClient = null)
     {
         Target = target;
         _uri = uri;
         _createClient = createClient;
         _reopen = reopen;
         _isChild = isChild;
-        _shell = new Channel(uri, createClient());
+        _shell = new Channel(uri, rootClient ?? createClient(), retainRootClient);
     }
 
     public TargetHost Target { get; }
@@ -151,15 +152,15 @@ internal sealed partial class WinRmTargetSession : ITargetSession
         {
             if (_disposed)
                 return;
-            try { await CloseChannelsAsync().ConfigureAwait(false); }
+            try { await CloseChannelsAsync(retainConnection: true).ConfigureAwait(false); }
             finally { Volatile.Write(ref _disposed, true); }
         }
         finally { _lifetime.Release(); }
     }
 
-    private Task CloseChannelsAsync() =>
+    private Task CloseChannelsAsync(bool retainConnection = false) =>
         Task.WhenAll(_children.Values.Select(child => child.DisposeAsync().AsTask())
-            .Append(_shell.CloseAsync())
+            .Append(_shell.CloseAsync(retainConnection))
             .Append(_fileShell?.CloseAsync() ?? Task.CompletedTask));
 
     private sealed class Channel
@@ -171,20 +172,24 @@ internal sealed partial class WinRmTargetSession : ITargetSession
         private const string ShellUri = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd";
         private readonly Uri _uri;
         private readonly HttpClient _http;
+        private readonly Func<HttpClient, bool>? _retainClient;
         private readonly WinRSClient _shell;
         private Guid? _command;
         private bool _created;
+        private bool _initialized;
         internal bool IsClosed { get; private set; }
 
-        internal Channel(Uri uri, HttpClient http)
+        internal Channel(Uri uri, HttpClient http, Func<HttpClient, bool>? retainClient = null)
         {
             _uri = uri;
             _http = http;
+            _retainClient = retainClient;
             _shell = new WinRSClient(new WSManClient(uri, EnvelopeSize, TimeSpan.FromSeconds(20), "en-US"), ShellUri);
         }
 
         internal async Task InitializeAsync(CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             var token = timeout.Token;
@@ -202,6 +207,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
                     Timeout: TimeSpan.FromSeconds(30)), token).ConfigureAwait(false);
                 if (ready.ExitCode != 0 || ready.StandardOutput.Trim() != "ready")
                     throw new IOException("The WinRM shell did not initialize.");
+                _initialized = true;
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
@@ -461,28 +467,33 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             finally { CryptographicOperations.ZeroMemory(encoded); }
         }
 
-        internal async Task CloseAsync()
+        internal async Task CloseAsync(bool retainConnection = false)
         {
             if (IsClosed) return;
             IsClosed = true;
+            bool cleaned = _initialized;
             try
             {
                 if (_command is Guid command)
                 {
                     using var signal = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                     try { await ExchangeAsync<WSManSignalResponse>(_shell.Signal(SignalCode.Terminate, command), signal.Token).ConfigureAwait(false); }
-                    catch (Exception) { /* Best effort. Try Delete even if Signal failed. */ }
+                    catch (Exception) { cleaned = false; /* Try Delete even if Signal failed. */ }
                 }
                 if (_created)
                 {
                     using var delete = new CancellationTokenSource(TimeSpan.FromSeconds(3));
                     try { await ExchangeAsync<WSManDeleteResponse>(_shell.Delete(), delete.Token).ConfigureAwait(false); }
-                    catch (Exception) { /* A disconnected shell is already unusable. */ }
+                    catch (Exception) { cleaned = false; }
                 }
             }
             finally
             {
-                try { _http.Dispose(); }
+                try
+                {
+                    if (!retainConnection || !cleaned || _retainClient?.Invoke(_http) != true)
+                        _http.Dispose();
+                }
                 catch (Exception) { /* Preserve the operation error during best-effort cleanup. */ }
             }
         }

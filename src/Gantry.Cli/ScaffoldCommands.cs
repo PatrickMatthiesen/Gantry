@@ -14,18 +14,32 @@ internal static class ScaffoldCommands
     {
         var runtime = new ScaffoldRuntime(console, output, http);
         config.AddCommand<InitCommand>("init").WithDescription("Create a Gantry solution.").WithData(runtime);
-        config.AddBranch("new", branch =>
+        config.AddBranch("add", branch =>
         {
-            branch.SetDescription("Create a project or module.");
-            branch.AddCommand<NewProjectCommand>("project").WithDescription("Create and register a project.").WithData(runtime);
-            branch.AddCommand<NewModuleCommand>("module").WithDescription("Create a reusable module.").WithData(runtime);
+            branch.SetDescription("Add a project, module, package, template or bundled skills.");
+            branch.AddAsyncDelegate<AddProjectOptions>("project", (_, settings, token) =>
+                runtime.Run("add project", settings.Json, () => Task.FromResult(runtime.AddProject(settings, token)), token))
+                .WithDescription("Create and register a project.");
+            branch.AddAsyncDelegate<AddModuleOptions>("module", (_, settings, token) =>
+                runtime.Run("add module", settings.Json, () => Task.FromResult(runtime.AddModule(settings, token)), token))
+                .WithDescription("Create a reusable module.");
+            branch.AddAsyncDelegate<AddPackageOptions>("package", (_, settings, token) =>
+                runtime.Run("add package", settings.Json, () => runtime.AddPackageAsync(settings, token), token))
+                .WithDescription("Add or update a NuGet package reference in the solution host.");
+            branch.AddAsyncDelegate<AddTemplateOptions>("template", (_, settings, token) =>
+                runtime.Run("add template", settings.Json, () => Task.FromResult(runtime.AddTemplates(settings, token)), token))
+                .WithDescription("Add one or more bundled project templates.");
+            branch.AddAsyncDelegate<AddSkillsOptions>("skills", (_, settings, token) =>
+                runtime.Run("add skills", settings.Json, () => Task.FromResult(runtime.AddSkills(settings, token)), token))
+                .WithDescription("Install the bundled agent skills in .agents/skills.");
         });
-        config.AddCommand<AddPackageCommand>("add").WithDescription("Add or update a NuGet package in the solution host.")
+        config.AddCommand<TemplatesCommand>("templates").WithDescription("List available project templates.")
             .WithData(runtime);
 
-        if (args is ["init" or "new" or "add", ..] && args.Contains("--json", StringComparer.Ordinal))
+        if (args is ["init" or "add" or "templates", ..] && CliArguments.RequestsJson(args))
         {
-            var command = args is ["new", "project" or "module", ..] ? $"new {args[1]}" : args[0];
+            var command = args is ["add", "project" or "module" or "package" or "template" or "skills", ..]
+                ? $"add {args[1]}" : args[0];
             config.SetExceptionHandler((_, _) => runtime.Fail(command, true,
                 $"Invalid command arguments. Run 'gantry {command} --help' for its accepted options."));
         }
@@ -41,13 +55,22 @@ internal sealed class InitOptions : CommandSettings
     public string? Name { get; init; }
 
     [CommandOption("--force")]
+    [System.ComponentModel.Description("Reset starter scaffold files if no additional project entries or directories exist.")]
     public bool Force { get; init; }
+
+    [CommandOption("--template <TEMPLATES>")]
+    [System.ComponentModel.Description("Project template names, separated by commas or supplied with repeated options.")]
+    public string[] Templates { get; init; } = [];
+
+    [CommandOption("--skills")]
+    [System.ComponentModel.Description("Install the bundled agent skills in .agents/skills.")]
+    public bool Skills { get; init; }
 
     [CommandOption("--json")]
     public bool Json { get; init; }
 }
 
-internal class NewProjectOptions : SolutionOptions
+internal class AddProjectOptions : SolutionOptions
 {
     [CommandArgument(0, "<NAME>")]
     public string Name { get; init; } = "";
@@ -56,7 +79,7 @@ internal class NewProjectOptions : SolutionOptions
     public bool Force { get; init; }
 }
 
-internal sealed class NewModuleOptions : NewProjectOptions
+internal sealed class AddModuleOptions : AddProjectOptions
 {
     [CommandOption("--folder")]
     public bool Folder { get; init; }
@@ -64,11 +87,28 @@ internal sealed class NewModuleOptions : NewProjectOptions
 
 internal sealed class AddPackageOptions : SolutionOptions
 {
-    [CommandArgument(0, "<PACKAGE>")]
-    public string Package { get; init; } = "";
+    [CommandArgument(0, "<NAME>")]
+    [System.ComponentModel.Description("NuGet package ID.")]
+    public string Name { get; init; } = "";
 
     [CommandOption("--version <VERSION>")]
+    [System.ComponentModel.Description("NuGet package version. Without this option, prefer the latest stable version.")]
     public string? Version { get; init; }
+}
+
+internal sealed class AddTemplateOptions : SolutionOptions
+{
+    [CommandArgument(0, "<TEMPLATES>")]
+    [System.ComponentModel.Description("Project template names separated by commas. Run 'gantry templates' to see available names.")]
+    public string Templates { get; init; } = "";
+}
+
+internal sealed class AddSkillsOptions : SolutionOptions;
+
+internal sealed class TemplatesOptions : CommandSettings
+{
+    [CommandOption("--json")]
+    public bool Json { get; init; }
 }
 
 internal sealed class InitCommand : AsyncCommand<InitOptions>
@@ -80,30 +120,12 @@ internal sealed class InitCommand : AsyncCommand<InitOptions>
     }
 }
 
-internal sealed class NewProjectCommand : AsyncCommand<NewProjectOptions>
+internal sealed class TemplatesCommand : AsyncCommand<TemplatesOptions>
 {
-    public override Task<int> ExecuteAsync(CommandContext context, NewProjectOptions settings, CancellationToken cancellationToken)
+    public override Task<int> ExecuteAsync(CommandContext context, TemplatesOptions settings, CancellationToken cancellationToken)
     {
         var runtime = (ScaffoldRuntime)context.Data!;
-        return runtime.Run("new project", settings.Json, () => Task.FromResult(runtime.NewProject(settings, cancellationToken)), cancellationToken);
-    }
-}
-
-internal sealed class NewModuleCommand : AsyncCommand<NewModuleOptions>
-{
-    public override Task<int> ExecuteAsync(CommandContext context, NewModuleOptions settings, CancellationToken cancellationToken)
-    {
-        var runtime = (ScaffoldRuntime)context.Data!;
-        return runtime.Run("new module", settings.Json, () => Task.FromResult(runtime.NewModule(settings, cancellationToken)), cancellationToken);
-    }
-}
-
-internal sealed class AddPackageCommand : AsyncCommand<AddPackageOptions>
-{
-    public override Task<int> ExecuteAsync(CommandContext context, AddPackageOptions settings, CancellationToken cancellationToken)
-    {
-        var runtime = (ScaffoldRuntime)context.Data!;
-        return runtime.Run("add", settings.Json, () => runtime.AddPackageAsync(settings, cancellationToken), cancellationToken);
+        return runtime.Run("templates", settings.Json, () => Task.FromResult(ScaffoldRuntime.ListTemplates()), cancellationToken);
     }
 }
 
@@ -127,6 +149,8 @@ internal sealed partial class ScaffoldRuntime(IAnsiConsole console, TextWriter o
                 console.MarkupLine($"[green]{Markup.Escape(result.Message)}[/]");
                 foreach (var file in result.Files)
                     console.WriteLine($"  {file}");
+                foreach (var template in result.Templates ?? [])
+                    console.WriteLine($"  {template.Name} ({template.Language})  {template.Description}");
                 foreach (var step in result.NextSteps ?? [])
                     console.WriteLine($"  {step}");
             }
@@ -154,5 +178,5 @@ internal sealed partial class ScaffoldRuntime(IAnsiConsole console, TextWriter o
     }
 }
 
-internal sealed record ScaffoldResult(string Message, string Directory, string[] Files, string[]? NextSteps = null,
-    string? Package = null, string? Version = null);
+internal sealed record ScaffoldResult(string Message, string? Directory, string[] Files, string[]? NextSteps = null,
+    string? Package = null, string? Version = null, ProjectTemplateInfo[]? Templates = null);

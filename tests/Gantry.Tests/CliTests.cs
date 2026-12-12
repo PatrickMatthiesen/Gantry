@@ -424,6 +424,8 @@ public sealed class CliTests
             using var terminal = new StringWriter();
             using var output = new StringWriter();
             string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+            if (phase == "apply")
+                args = [.. args, "--yes"];
 
             var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
                 .AddPipeline("verify", () => PipelineBuilder.Build("verify", pipeline =>
@@ -498,6 +500,8 @@ public sealed class CliTests
             using var terminal = new StringWriter();
             using var output = new StringWriter();
             string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+            if (phase == "apply")
+                args = [.. args, "--yes"];
 
             var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)
                 .AddPipeline("verify", () => PipelineBuilder.Build("verify", graph =>
@@ -553,6 +557,8 @@ public sealed class CliTests
             using var terminal = new StringWriter();
             using var output = new StringWriter();
             string[] args = [phase, "verify", "--solution", manifest, "--env", "home"];
+            if (phase == "apply")
+                args = [.. args, "--yes"];
             var console = ConsoleFor(terminal);
             console.Profile.Width = 96;
             var exit = await GantryHost.CreateBuilder(json ? [.. args, "--json"] : args)

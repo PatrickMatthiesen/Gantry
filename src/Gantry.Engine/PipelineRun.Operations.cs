@@ -64,6 +64,8 @@ internal sealed partial class PipelineRun
                 RequireValues(host, compute.Dependencies);
                 host.Set(compute.Output, compute.Evaluate(host));
                 return OperationResult.NoChange;
+            case ReadHostFactsNode facts:
+                return await ReadHostFacts(facts, host).ConfigureAwait(false);
             case ReadFileNode read:
                 if (Planning && host.Plan.PendingReboot)
                     throw new DeferredValueException();
@@ -104,11 +106,11 @@ internal sealed partial class PipelineRun
             case WriteFileNode write:
                 var desired = write.Content.Resolve(host);
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
-                    _ => desired, transform: false, write.ValidateCommand, write.Backup).ConfigureAwait(false);
+                    transform: null, write.ValidateCommand, write.Backup, desired).ConfigureAwait(false);
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
                 return await FileOperation(host, transform.Output, transform.Path.Resolve(host.Os, host), transform.Access?.Resolve(host.Os, host),
-                    current => transform.Transform(current, host), transform: true, transform.ValidateCommand, transform.Backup).ConfigureAwait(false);
+                    current => transform.Transform(current, host), transform.ValidateCommand, transform.Backup).ConfigureAwait(false);
             case EnsureDirectoryNode directory:
                 return await EnsureDirectory(host, directory).ConfigureAwait(false);
             case EnsureSymlinkNode symlink:
@@ -391,6 +393,7 @@ internal sealed partial class PipelineRun
         if (node.IfChanged is not null && !node.IfChanged.Any(trigger => host.Read(trigger).Changed))
             return SetChange(host, node.Output, false);
 
+        host.RootSession.Facts = null;
         ITargetSession replacement;
         try
         {
@@ -415,8 +418,8 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<OperationResult> FileOperation(HostContext host, ValueRef<ChangeResult> output, string path,
-        FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> getDesired, bool transform,
-        string? validateCommand, bool backup)
+        FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>>? transform,
+        string? validateCommand, bool backup, ReadOnlyMemory<byte> writeContent = default)
     {
         if (Planning && IsProvisional(host, path))
         {
@@ -424,14 +427,20 @@ internal sealed partial class PipelineRun
             return new OperationResult(PlanDisposition.Deferred, "Provisional file comparison. A prior operation can change the file.");
         }
 
-        var current = await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false);
-        var desired = getDesired(current);
-        var sameContent = SameFile(current, desired);
-        var sameAccess = access is null || await AccessMatches(host, path, access, current.HasValue).ConfigureAwait(false);
+        var comparison = transform is null
+            ? await TryCompareWriteFile(host.ControlSession, path, writeContent).ConfigureAwait(false)
+            : null;
+        var current = comparison is null
+            ? await host.ControlSession.ReadFileAsync(path, cancellationToken).ConfigureAwait(false)
+            : null;
+        var desired = transform?.Invoke(current) ?? writeContent;
+        var sameContent = comparison?.SameContent ?? SameFile(current, desired);
+        var exists = comparison?.Exists ?? current.HasValue;
+        var sameAccess = access is null || await AccessMatches(host, path, access, exists).ConfigureAwait(false);
         var changed = !sameContent || !sameAccess;
         if (Planning)
         {
-            if (changed && current.HasValue && backup)
+            if (changed && exists && backup)
             {
                 var backupPath = path + ".bak";
                 if (IsProvisional(host, backupPath))
@@ -454,7 +463,7 @@ internal sealed partial class PipelineRun
         }
 
         if (changed)
-            await ReplaceFile(host, path, desired, access, verifyCurrent: transform, current, validateCommand, backup)
+            await ReplaceFile(host, path, desired, access, verifyCurrent: transform is not null, current, validateCommand, backup)
                 .ConfigureAwait(false);
         return SetChange(host, output, changed);
     }
@@ -585,13 +594,14 @@ internal sealed partial class PipelineRun
         }
         finally
         {
-            if (!await CleanFileStage(session, stage).ConfigureAwait(false) && published)
+            if (!await CleanFileStage(host, stage).ConfigureAwait(false) && published)
                 throw new StepException("STAGE_CLEANUP", "Could not remove the staging directory after publication.");
         }
     }
 
-    private async Task<bool> CleanFileStage(ITargetSession session, string stage)
+    private async Task<bool> CleanFileStage(HostContext host, string stage)
     {
+        var session = host.ControlSession;
         using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         try
         {
@@ -602,8 +612,13 @@ internal sealed partial class PipelineRun
         {
             try
             {
-                await using var replacement = await transport.OpenSessionAsync(session.Target, cleanup.Token).ConfigureAwait(false);
-                if (replacement.Target.Elevate && !await replacement.CheckElevationAsync(cleanup.Token).ConfigureAwait(false))
+                var target = session.Target;
+                await using var replacement = host.RootSession.RunAsUser is { } user
+                    ? await OpenRunAsSession(host.Target, user, cleanup.Token).ConfigureAwait(false)
+                    : await transport.OpenSessionAsync(target, cleanup.Token).ConfigureAwait(false);
+                await VerifyScopedIdentity(replacement, host.RootSession, cleanup.Token).ConfigureAwait(false);
+                if (!host.RootSession.HasScopedIdentity && target.Elevate &&
+                    !await replacement.CheckElevationAsync(cleanup.Token).ConfigureAwait(false))
                     return false;
                 await replacement.DeleteStagedFileAsync(stage, cleanup.Token).ConfigureAwait(false);
                 return true;

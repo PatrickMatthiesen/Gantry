@@ -19,6 +19,7 @@ permissions:
 jobs:
   unit-tests:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -27,4 +28,17 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
+      - name: Enable Jinja template parity tests
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gantry-jinja"
+          "$RUNNER_TEMP/gantry-jinja/bin/python" -m pip install 'Jinja2>=3.1.6,<4'
+          echo "GANTRY_TEST_JINJA_PYTHON=$RUNNER_TEMP/gantry-jinja/bin/python" >> "$GITHUB_ENV"
       - run: dotnet test tests/Gantry.Tests
+      - name: Check standalone CLI packaging
+        if: runner.os == 'Linux'
+        run: |
+          dotnet publish src/Gantry.Cli -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:GantryStandaloneRelease=true -o "$RUNNER_TEMP/gantry-cli"
+          PATH="" "$RUNNER_TEMP/gantry-cli/gantry" --version

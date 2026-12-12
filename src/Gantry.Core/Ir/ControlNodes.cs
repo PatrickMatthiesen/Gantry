@@ -25,7 +25,16 @@ public sealed record SessionNode(
     ShellKind? Shell,
     IReadOnlyList<IrNode> Init,
     IReadOnlyList<IrNode> Body,
-    FailurePolicy OnFailure) : IrNode(Name);
+    FailurePolicy OnFailure) : IrNode(Name)
+{
+    /// <summary>Use an isolated elevated target connection for this Linux session.</summary>
+    public bool Elevate { get; init; }
+
+    /// <summary>Use an isolated Linux target connection with this effective account.</summary>
+    public string? RunAsUser { get; init; }
+
+    internal bool HasScopedIdentity => Elevate || RunAsUser is not null;
+}
 
 public enum AssertionGate
 {

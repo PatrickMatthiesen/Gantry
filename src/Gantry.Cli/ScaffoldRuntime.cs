@@ -11,6 +11,7 @@ namespace Gantry.Cli;
 internal sealed partial class ScaffoldRuntime
 {
     private const string HostFileName = "gantry.cs";
+    private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
 
     public ScaffoldResult Init(InitOptions settings, CancellationToken cancellationToken)
     {
@@ -21,19 +22,31 @@ internal sealed partial class ScaffoldRuntime
         if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
             throw new ArgumentException("Specify a non-empty solution name on one line.");
 
-        var installed = UpdateCommand.InstalledVersion;
-        var version = installed != "1.0.0" && NuGetVersion.TryParse(installed, out _)
-            ? installed!
-            : "0.3.0";
+        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
+        var version = ScaffoldVersion();
+        string[] nextSteps = ["gantry list", "gantry show example", "gantry check example --explain"];
+        if (!settings.Json && !directory.Equals(Directory.GetCurrentDirectory(), PathComparison))
+            nextSteps = ["Use cd to enter the solution directory shown above.", .. nextSteps];
+        if (settings.Skills)
+            CheckSkillDirectory(new DirectoryInfo(directory));
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
-            var files = ProjectFiles(directory, "example", "Example", [("dev", "01"), ("prod", "prod-01")],
+            if (settings.Force)
+                CheckInitReset(directory);
+
+            (string Inventory, string TargetSuffix)[] overlays = [("dev", "01"), ("prod", "prod-01")];
+            var files = ProjectFiles(directory, "example", "Example", overlays,
                 settings.Force, useBaseline: true);
+            var manifest = ScaffoldTemplates.Manifest(name);
+            var host = ScaffoldTemplates.Host(version);
+            foreach (var template in templates)
+                AddTemplateFiles(directory, template, overlays, template.SampleAddress, HostFileName,
+                    ref manifest, ref host, files);
             files.InsertRange(0,
             [
-                NewFile(directory, HostFileName, ScaffoldTemplates.Host(version), settings.Force),
-                NewFile(directory, SolutionLoader.DefaultFileName, ScaffoldTemplates.Manifest(name), settings.Force),
+                NewFile(directory, HostFileName, host.TrimEnd('\r', '\n'), settings.Force),
+                NewFile(directory, SolutionLoader.DefaultFileName, manifest.TrimEnd('\r', '\n'), settings.Force),
                 NewFile(directory, "environments/dev.yaml", ScaffoldTemplates.Dev, settings.Force),
                 NewFile(directory, "environments/prod.yaml", ScaffoldTemplates.Prod, settings.Force),
                 NewFile(directory, "modules/Baseline.cs", ScaffoldTemplates.Module("Baseline"), settings.Force)
@@ -49,13 +62,39 @@ internal sealed partial class ScaffoldRuntime
                 files.Insert(2, new FileEdit(ignore, existing + separator + string.Join(newline, missing) + newline, true));
             }
 
+            if (settings.Skills)
+                AddSkillFiles(directory, files);
+
             WriteFiles(directory, files);
-            return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files),
-                ["gantry list", "gantry show example", "gantry check example --explain"]);
+            return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files), nextSteps);
         });
     }
 
-    public ScaffoldResult NewProject(NewProjectOptions settings, CancellationToken cancellationToken)
+    private static void CheckInitReset(string directory)
+    {
+        const string guidance = "Run 'gantry init' in a new directory to create a fresh solution.";
+        var manifest = new FileInfo(ManifestInDirectory(directory));
+        if (manifest.LinkTarget is not null)
+            throw new IOException($"Expected a regular file at '{manifest.FullName}'.");
+        if (manifest.Exists)
+        {
+            var starterEntry = Path.Combine(directory, "example");
+            var extra = new SolutionLoader().LoadProjectEntries(manifest.FullName).FirstOrDefault(project =>
+                !Path.TrimEndingDirectorySeparator(project.FullPath).Equals(starterEntry, PathComparison));
+            if (extra is not null)
+                throw new InvalidOperationException($"Cannot run 'gantry init --force' because the manifest registers project '{extra.Declared}'. {guidance}");
+        }
+
+        var projects = new DirectoryInfo(Path.Combine(directory, "projects"));
+        if (projects.Exists && projects.LinkTarget is null)
+        {
+            var extra = projects.EnumerateDirectories().FirstOrDefault(project => !project.Name.Equals("example", PathComparison));
+            if (extra is not null)
+                throw new InvalidOperationException($"Cannot run 'gantry init --force' because project directory 'projects/{extra.Name}' exists. {guidance}");
+        }
+    }
+
+    public ScaffoldResult AddProject(AddProjectOptions settings, CancellationToken cancellationToken)
     {
         var (name, type) = ParseName(settings.Name);
         var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
@@ -150,7 +189,7 @@ internal sealed partial class ScaffoldRuntime
         });
     }
 
-    public ScaffoldResult NewModule(NewModuleOptions settings, CancellationToken cancellationToken)
+    public ScaffoldResult AddModule(AddModuleOptions settings, CancellationToken cancellationToken)
     {
         var (name, type) = ParseName(settings.Name);
         var manifest = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
@@ -176,7 +215,7 @@ internal sealed partial class ScaffoldRuntime
 
     public async Task<ScaffoldResult> AddPackageAsync(AddPackageOptions settings, CancellationToken cancellationToken)
     {
-        var package = settings.Package;
+        var package = settings.Name;
         if (package.Length > 100 || !PackageIdPattern().IsMatch(package))
             throw new ArgumentException("Specify a NuGet package ID containing letters, digits, dots, hyphens or underscores.");
 
@@ -253,9 +292,20 @@ internal sealed partial class ScaffoldRuntime
         var path = CliContextResolver.FindSolution(option, Directory.GetCurrentDirectory());
         if (path is null || !Directory.Exists(path))
             return path;
-        var yaml = Path.Combine(path, SolutionLoader.DefaultFileName);
+        return ManifestInDirectory(path);
+    }
+
+    private static string ManifestInDirectory(string directory)
+    {
+        var yaml = Path.Combine(directory, SolutionLoader.DefaultFileName);
         var yml = Path.ChangeExtension(yaml, ".yml");
         return File.Exists(yaml) || !File.Exists(yml) ? yaml : yml;
+    }
+
+    private static string ScaffoldVersion()
+    {
+        var installed = UpdateCommand.InstalledVersion;
+        return installed != "1.0.0" && NuGetVersion.TryParse(installed, out _) ? installed! : "0.3.0";
     }
 
     private static (string Name, string Type) ParseName(string input)
@@ -298,11 +348,15 @@ internal sealed partial class ScaffoldRuntime
 
     private static List<FileEdit> ProjectFiles(string directory, string name, string type,
         IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, bool useBaseline = false)
+        => ProjectFiles(directory, name, ScaffoldTemplates.Pipeline(name, type, useBaseline), overlays, force, "192.0.2.10");
+
+    private static List<FileEdit> ProjectFiles(string directory, string name, string pipeline,
+        IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, string sampleAddress)
     {
         var project = Path.Combine("projects", name);
         List<FileEdit> files =
         [
-            NewFile(directory, Path.Combine(project, "pipeline.cs"), ScaffoldTemplates.Pipeline(name, type, useBaseline), force),
+            NewFile(directory, Path.Combine(project, "pipeline.cs"), pipeline, force),
             NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force)
         ];
         foreach (var (inventory, targetSuffix) in overlays)
@@ -312,7 +366,7 @@ internal sealed partial class ScaffoldRuntime
                 throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
 
             files.Add(NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"),
-                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix), force));
+                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix, sampleAddress), force));
         }
         return files;
     }
@@ -381,7 +435,7 @@ internal sealed partial class ScaffoldRuntime
                 var temporary = Path.Combine(parent, $".gantry-scaffold-{Guid.NewGuid():N}.tmp");
                 var backup = file.Overwrite && File.Exists(file.Path) ? temporary + ".bak" : null;
                 staged.Add((file, temporary, backup));
-                File.WriteAllText(temporary, file.Content);
+                File.WriteAllBytes(temporary, file.Content);
                 if (!OperatingSystem.IsWindows() && backup is not null)
                     File.SetUnixFileMode(temporary, File.GetUnixFileMode(file.Path));
             }
@@ -459,5 +513,14 @@ internal sealed partial class ScaffoldRuntime
         Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
 
     private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHostPath);
-    private sealed record FileEdit(string Path, string Content, bool Overwrite);
+    private sealed record FileEdit(string Path, byte[] Content, bool Overwrite)
+    {
+        public FileEdit(string path, string content, bool overwrite, Encoding? encoding = null)
+            : this(path, Encode(content, encoding ?? Utf8WithoutBom), overwrite)
+        {
+        }
+
+        private static byte[] Encode(string content, Encoding encoding) =>
+            [.. encoding.GetPreamble(), .. encoding.GetBytes(content)];
+    }
 }

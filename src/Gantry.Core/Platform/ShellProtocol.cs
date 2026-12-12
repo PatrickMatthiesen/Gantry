@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using Gantry.Core.Ir;
 
@@ -75,7 +76,7 @@ internal static class ShellProtocol
         // Read and write descriptors keep the stderr file accessible after unlinking it.
         // The command cannot consume the shell's input, including later frame commands.
         // An unguarded subshell honors errexit. Guard in-place commands to keep the interpreter alive.
-        return $$"""
+        FormattableString frame = $$"""
             {
             printf '\036%s:out\037' '{{nonce}}'
             if __gantry_err=$(command mktemp /tmp/gantry.XXXXXXXXXX); then
@@ -98,6 +99,8 @@ internal static class ShellProtocol
             }
 
             """;
+        // Normalize the template before formatting so caller-supplied line endings survive.
+        return string.Format(CultureInfo.InvariantCulture, frame.Format.ReplaceLineEndings("\n"), frame.GetArguments());
     }
 
     private static string BuildPowerShell(string script, KeyValuePair<string, string>[] environment, string? directory,

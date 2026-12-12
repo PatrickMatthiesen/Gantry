@@ -18,6 +18,8 @@ public sealed partial class SshTargetSession
     public async ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        if (_runAsUser is not null)
+            throw new NotSupportedException("Named SSH sessions cannot reboot the target.");
         if (_preserveShellState || _reopenSession is null)
             throw new InvalidOperationException("Reboot requires a reconnectable root SSH session.");
         if (timeout <= TimeSpan.Zero || timeout > TimeSpan.FromMilliseconds(uint.MaxValue - 1))
@@ -153,7 +155,7 @@ public sealed partial class SshTargetSession
         // SSH.NET channel and connection disposal can block synchronously.
         return Task.Run(async () =>
         {
-            try { await DisposeClaimedSessionAsync().ConfigureAwait(false); }
+            try { await DisposeClaimedSessionAsync(allowConnectionReuse: false).ConfigureAwait(false); }
             catch (Exception error) when (IsExpectedCleanupFailure(error)) { }
         });
     }
@@ -322,6 +324,7 @@ public sealed partial class SshTargetSession
 
     private static bool IsTransientReconnectFailure(Exception error) =>
         IsDisconnected(error) ||
+        error is SshTargetConnectionException { Failure: SshConnectionFailure.Unreachable } ||
         error is SshOperationTimeoutException or OperationCanceledException or TimeoutException or BootIdentityException or ObjectDisposedException ||
         error is SshConnectionException
         {

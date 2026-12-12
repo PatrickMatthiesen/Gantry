@@ -700,20 +700,22 @@ public sealed class WinRmTests
     public async Task RebootRequiresChangedBootIdentityAndRejectsChildSessions()
     {
         var handlers = new List<LocalWinRs>();
-        var endpointResolutions = 0;
-        var transport = new WinRmTargetTransport(_ =>
+        var credentials = new NetworkCredential("fixture-user", "fixture-password");
+        IPreflightTargetTransport transport = new WinRmTargetTransport(_ => Endpoint, _ => credentials,
+            WinRmAuthentication.Basic, null, configured =>
         {
-            endpointResolutions++;
-            return Endpoint;
-        }, _ =>
-        {
+            configured.Dispose();
             var handler = new LocalWinRs { BootTicks = handlers.Count < 3 ? 100 : 200 };
             handlers.Add(handler);
             return handler;
         });
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = deadline.Token;
-        await using var root = await transport.OpenSessionAsync(Target, token);
+        var preflight = await transport.OpenPreflightSessionAsync(Target, token);
+        await using var handoff = Assert.IsAssignableFrom<IAsyncDisposable>(preflight.Connection);
+        await preflight.Session.DisposeAsync();
+        await using var root = await transport.OpenApplySessionAsync(Target, handoff, token);
+        Assert.Equal(2, Assert.Single(handlers).ShellIds.Count);
         await using (var child = await root.OpenChildSessionAsync("child", cancellationToken: token))
         {
             await Assert.ThrowsAsync<InvalidOperationException>(() => child.RebootAsync(TimeSpan.FromSeconds(10), token).AsTask());
@@ -725,7 +727,6 @@ public sealed class WinRmTests
         // boot identity; handler 3 reports the new identity.
         await using var replacement = await root.RebootAsync(TimeSpan.FromSeconds(15), token);
         Assert.Equal(4, handlers.Count);
-        Assert.Equal(1, endpointResolutions);
         Assert.Equal(1, handlers[0].RebootRequests);
         Assert.Equal(0, handlers[2].RebootRequests);
         Assert.True(handlers[0].Disposed);
@@ -837,8 +838,12 @@ public sealed class WinRmTests
     public async Task HostBuilderRoutesSessionNodeToPersistentInterpreter()
     {
         var handlers = new List<LocalWinRs>();
-        var transport = new WinRmTargetTransport(_ => Endpoint, _ =>
+        var pinResolutions = 0;
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => new NetworkCredential("fixture-user", "fixture-password"),
+            WinRmAuthentication.Basic, _ => ++pinResolutions == 1 ? new string('A', 64) : string.Join(":", Enumerable.Repeat("aa", 32)),
+            configured =>
         {
+            configured.Dispose();
             var server = new LocalWinRs();
             handlers.Add(server);
             return server;
@@ -870,19 +875,145 @@ public sealed class WinRmTests
                             shell: ShellKind.Pwsh))))
                 .RunAsync(deadline.Token);
             Assert.Equal(0, result);
-            Assert.True(handlers.Count >= 2);
-            Assert.All(handlers, h => Assert.Contains(WSManAction.Delete, h.Actions));
+            Assert.Equal(2, pinResolutions);
+            Assert.Equal([2, 1, 1], handlers.Select(handler => handler.ShellIds.Count));
+            Assert.Equal(4, handlers.SelectMany(handler => handler.ShellIds).Distinct().Count());
+            Assert.All(handlers, handler =>
+            {
+                Assert.Equal(handler.ShellIds.Count, handler.Actions.Count(action => action == WSManAction.Delete));
+                Assert.True(handler.Disposed);
+            });
         }
         finally { directory.Delete(recursive: true); }
     }
 
+    [WinRmPowerShellFact]
+    public async Task ChangedEndpointCredentialOrPinDiscardsThePreflightClient()
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        foreach (var change in new Action<NetworkCredential>[]
+        {
+            credential => credential.UserName = "changed-user",
+            credential => credential.Password = "changed-password",
+            credential => credential.Domain = "changed-domain"
+        })
+        {
+            var credential = new NetworkCredential("fixture-user", "fixture-password", "fixture-domain");
+            await CheckBindingChange(() => Endpoint, credential, () => null, () => change(credential));
+        }
+
+        var selectedEndpoint = Endpoint;
+        string? pin = new string('A', 64);
+        var login = new NetworkCredential("fixture-user", "fixture-password");
+        await CheckBindingChange(() => selectedEndpoint, login, () => null,
+            () => selectedEndpoint = new Uri("https://localhost:5986/other"));
+        await CheckBindingChange(() => Endpoint, login, () => pin, () => pin = null);
+
+        async Task CheckBindingChange(Func<Uri> endpoint, NetworkCredential credential, Func<string?> certificatePin, Action change)
+        {
+            var handlers = new List<LocalWinRs>();
+            IPreflightTargetTransport transport = new WinRmTargetTransport(_ => endpoint(), _ => credential,
+                WinRmAuthentication.Basic, _ => certificatePin(), configured =>
+                {
+                    configured.Dispose();
+                    var handler = new LocalWinRs { RequestUri = endpoint() };
+                    handlers.Add(handler);
+                    return handler;
+                });
+            var preflight = await transport.OpenPreflightSessionAsync(Target, token);
+            await using var handoff = Assert.IsAssignableFrom<IAsyncDisposable>(preflight.Connection);
+            await preflight.Session.DisposeAsync();
+            Assert.False(Assert.Single(handlers).Disposed);
+
+            change();
+            await using var apply = await transport.OpenApplySessionAsync(Target, handoff, token);
+            Assert.Equal(2, handlers.Count);
+            Assert.True(handlers[0].Disposed);
+            Assert.All(handlers, handler => Assert.Single(handler.ShellIds));
+        }
+    }
+
+    [WinRmPowerShellFact]
+    public async Task ReusedClientOpensFreshShellAndDoesNotReplayFailedSend()
+    {
+        var handlers = new List<LocalWinRs>();
+        var transport = CreateReusableTransport(handlers);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var preflight = await transport.OpenPreflightSessionAsync(Target, token);
+        await using var handoff = Assert.IsAssignableFrom<IAsyncDisposable>(preflight.Connection);
+        await using (var session = preflight.Session)
+            Assert.Equal(0, (await session.ExecuteAsync(new ShellCommand("$phaseValue = 'preflight'"), token)).ExitCode);
+
+        await using var apply = await transport.OpenApplySessionAsync(Target, handoff, token);
+        await handoff.DisposeAsync();
+        var handler = Assert.Single(handlers);
+        Assert.Equal("True", (await apply.ExecuteAsync(new ShellCommand("$null -eq $phaseValue"), token)).StandardOutput.Trim());
+
+        var start = handler.Actions.Count;
+        handler.OverrideResponse = (action, _) => action == WSManAction.Send
+            ? throw new HttpRequestException(HttpRequestError.ResponseEnded, "simulated lost response")
+            : null;
+        await Assert.ThrowsAsync<HttpRequestException>(() => apply.ExecuteAsync(new ShellCommand("$phaseValue = 'apply'"), token).AsTask());
+        Assert.Equal([WSManAction.Send, WSManAction.Signal, WSManAction.Delete], handler.Actions.Skip(start));
+        Assert.Same(handler, Assert.Single(handlers));
+        Assert.True(handler.Disposed);
+    }
+
+    [WinRmPowerShellFact]
+    public async Task DisposesPreflightClientOnCancellationOrFailedShellCleanup()
+    {
+        var handlers = new List<LocalWinRs>();
+        var transport = CreateReusableTransport(handlers);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var token = deadline.Token;
+        var preflight = await transport.OpenPreflightSessionAsync(Target, token);
+        await using var unused = Assert.IsAssignableFrom<IAsyncDisposable>(preflight.Connection);
+        await preflight.Session.DisposeAsync();
+        Assert.False(Assert.Single(handlers).Disposed);
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            transport.OpenApplySessionAsync(Target, unused, cancellation.Token).AsTask());
+        await unused.DisposeAsync();
+        Assert.True(Assert.Single(handlers).Disposed);
+
+        preflight = await transport.OpenPreflightSessionAsync(Target, token);
+        await using var discarded = Assert.IsAssignableFrom<IAsyncDisposable>(preflight.Connection);
+        var failedCleanup = handlers[1];
+        failedCleanup.OverrideResponse = (action, _) => action == WSManAction.Delete
+            ? throw new IOException("simulated shell cleanup failure")
+            : null;
+        await preflight.Session.DisposeAsync();
+        Assert.True(failedCleanup.Disposed);
+        Assert.Equal(1, failedCleanup.Actions.Count(action => action == WSManAction.Delete));
+
+        await using var apply = await transport.OpenApplySessionAsync(Target, discarded, token);
+        Assert.Equal(3, handlers.Count);
+        Assert.False(handlers[2].Disposed);
+    }
+
+    private static IPreflightTargetTransport CreateReusableTransport(List<LocalWinRs> handlers) => new WinRmTargetTransport(
+        _ => Endpoint, _ => new NetworkCredential("fixture-user", "fixture-password"), WinRmAuthentication.Basic,
+        null, configured =>
+        {
+            configured.Dispose();
+            var server = new LocalWinRs();
+            handlers.Add(server);
+            return server;
+        });
+
     private sealed class LocalWinRs : HttpMessageHandler
     {
         private const string ShellUri = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell/cmd";
-        private readonly Guid _shellId = Guid.NewGuid();
-        private readonly Guid _commandId = Guid.NewGuid();
+        private Guid _shellId;
+        private Guid _commandId;
         private Process? _process;
         public List<string> Actions { get; } = [];
+        public List<Guid> ShellIds { get; } = [];
+        public Uri RequestUri { get; init; } = Endpoint;
         public Func<string, string>? TransformCreateResponse { get; init; }
         public Func<string, string, HttpResponseMessage?>? OverrideResponse { get; set; }
         public bool StallReceive { get; set; }
@@ -896,7 +1027,8 @@ public sealed class WinRmTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            Assert.Equal(Endpoint, request.RequestUri);
+            Assert.False(Disposed);
+            Assert.Equal(RequestUri, request.RequestUri);
             Assert.Equal("application/soap+xml", request.Content!.Headers.ContentType!.MediaType);
             var envelope = XElement.Parse(await request.Content.ReadAsStringAsync(token));
             var header = envelope.Element(s + "Header")!;
@@ -916,10 +1048,14 @@ public sealed class WinRmTests
             switch (action)
             {
                 case WSManAction.Create:
+                    Assert.Null(_process);
+                    _shellId = Guid.NewGuid();
+                    _commandId = Guid.NewGuid();
+                    ShellIds.Add(_shellId);
                     responseAction = WSManAction.CreateResponse;
                     response = new XElement("data",
                         new XElement(wst + "ResourceCreated",
-                            new XElement(wsa + "Address", Endpoint),
+                            new XElement(wsa + "Address", RequestUri),
                             new XElement(wsa + "ReferenceParameters",
                                 new XElement(wsman + "ResourceURI", ShellUri),
                                 new XElement(wsman + "SelectorSet",
@@ -1000,6 +1136,7 @@ public sealed class WinRmTests
                     response = new XElement("data", new XElement(rsp + "SignalResponse"));
                     break;
                 case WSManAction.Delete:
+                    CloseProcess();
                     responseAction = WSManAction.DeleteResponse;
                     response = null;
                     break;
@@ -1021,14 +1158,21 @@ public sealed class WinRmTests
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing) Disposed = true;
-            if (disposing && _process is not null)
+            if (disposing)
             {
-                if (!_process.HasExited) _process.Kill(entireProcessTree: true);
-                _process.WaitForExit();
-                _process.Dispose();
+                Disposed = true;
+                CloseProcess();
             }
             base.Dispose(disposing);
+        }
+
+        private void CloseProcess()
+        {
+            if (_process is null) return;
+            if (!_process.HasExited) _process.Kill(entireProcessTree: true);
+            _process.WaitForExit();
+            _process.Dispose();
+            _process = null;
         }
     }
 }

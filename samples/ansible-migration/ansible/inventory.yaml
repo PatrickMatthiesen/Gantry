@@ -1,0 +1,13 @@
+all:
+  vars:
+    ansible_user: deploy
+  children:
+    nginx:
+      hosts:
+        web-01:
+          ansible_host: 192.0.2.10
+          nginx_server_name: migrated.example.test
+    database:
+      hosts:
+        db-01:
+          ansible_host: 192.0.2.20

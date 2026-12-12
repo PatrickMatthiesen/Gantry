@@ -1,0 +1,14 @@
+name: demo
+defaultUser: deploy
+targets:
+  - id: web-01
+    address: 192.0.2.10
+    os: linux
+    groups: [nginx]
+    elevate: true
+    variables:
+      nginx_server_name: migrated.example.test
+  - id: db-01
+    address: 192.0.2.20
+    os: linux
+    groups: [database]

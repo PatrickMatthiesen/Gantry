@@ -1,7 +1,6 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
-using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -18,6 +17,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public int? MaxInFlight { get; init; }
     public IReadOnlyList<string>? TargetIds { get; init; }
     public string? Shell { get; init; }
+    public string? RunAsUser { get; init; }
     public IReadOnlyDictionary<string, ShellKind>? ShellByTarget { get; init; }
     public IReadOnlyList<PipelineNode>? Init { get; init; }
     public IReadOnlyList<PipelineNode>? Body { get; init; }
@@ -25,6 +25,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public IReadOnlyList<PipelineNode>? Otherwise { get; init; }
     public PipelineRescue? TryRescue { get; init; }
     public string? ReconcileKind { get; init; }
+    public IReadOnlyList<HostFactKind>? Facts { get; init; }
     public double? IntervalMs { get; init; }
     public double? TimeoutMs { get; init; }
 }
@@ -37,17 +38,18 @@ public static class PipelineInspector
     public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default)
     {
         var selection = new TargetSelection(request);
-        var redactor = new SecretRedactor();
+        using var redaction = new ConfigurationRedaction(request, selection.Targets);
         var selected = new HashSet<string>(StringComparer.Ordinal);
         var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>());
         var targets = selection.Targets.Where(target => selected.Contains(target.Id)).Select(target =>
             new PipelineTarget(target.Id, target.Address, target.Os, target.Groups,
                 SolutionLoader.SelectedProxyId(target, request.Environment.DefaultProxy) ?? target.ResolvedProxy?.Id ?? "none",
                 target.Variables.ToDictionary(entry => entry.Key, entry =>
-                    ResolvedValueInfo.FromValue(entry.Key, target.Id, entry.Value,
-                        target.VariableOrigins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(ConfigLayer.Target, null, null))
+                    ConfigurationRedaction.DisplayValue(entry.Key, target.Id, entry.Value,
+                        target.VariableOrigins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(ConfigLayer.Target, null, null),
+                        redaction.MaskVariable(target, entry.Key))
                         .DisplayValue, StringComparer.Ordinal))).ToArray();
-        return new PipelineInspection(redactor.Redact(request.Pipeline.Name), targets, tree);
+        return new PipelineInspection(redaction.RedactText(request.Pipeline.Name), targets, tree);
 
         PipelineNode[] Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> hosts,
             IReadOnlyDictionary<string, ShellKind> parentShells) =>
@@ -56,7 +58,7 @@ public static class PipelineInspector
         PipelineNode Describe(IrNode node, IReadOnlyList<TargetHost> hosts, IReadOnlyDictionary<string, ShellKind> parentShells)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var name = redactor.Redact(node.Name);
+            var name = redaction.RedactText(node.Name);
             switch (node)
             {
                 case ScopeNode scope:
@@ -85,9 +87,11 @@ public static class PipelineInspector
                     var shells = hosts.ToDictionary(host => host.Id, host => session.Shell ??
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
-                    return new PipelineNode("session", name)
+                    var sessionKind = session.RunAsUser is not null ? "runAsSession" : session.Elevate ? "elevatedSession" : "session";
+                    return new PipelineNode(sessionKind, name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
+                        RunAsUser = session.RunAsUser is { } user ? redaction.RedactText(user) : null,
                         ShellByTarget = shells,
                         Init = Block(session.Init, hosts, shells),
                         Body = Block(session.Body, hosts, shells),
@@ -108,7 +112,14 @@ public static class PipelineInspector
                     selected.UnionWith(hosts.Select(host => host.Id));
                     return new PipelineNode("reconcile", name)
                     {
-                        ReconcileKind = redactor.Redact(reconcile.Kind)
+                        ReconcileKind = redaction.RedactText(reconcile.Kind)
+                    };
+
+                case ReadHostFactsNode facts:
+                    selected.UnionWith(hosts.Select(host => host.Id));
+                    return new PipelineNode("readHostFacts", name)
+                    {
+                        Facts = facts.Outputs.Select(output => output.Kind).Distinct().ToArray()
                     };
 
                 case WaitUntilNode wait:

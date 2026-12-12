@@ -112,6 +112,26 @@ public sealed class TransportSshTests
         Assert.Contains("eval 'printf", stream.LastCommand, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinuxShellFrameUsesLfAndPreservesCallerLineEndings(bool input)
+    {
+        const string nonce = "nonce";
+        var command = new ShellCommand("before\r\nafter", new Dictionary<string, string> { ["VALUE"] = "first\r\nsecond" });
+
+        var frame = ShellProtocol.Build(ShellKind.Sh, command, "/path\r\nname", nonce, input);
+
+        Assert.StartsWith("{\n", frame, StringComparison.Ordinal);
+        Assert.Contains("cd -- '/path\r\nname' || exit $?\n", frame, StringComparison.Ordinal);
+        Assert.Contains("export VALUE='first\r\nsecond' || exit $?\n", frame, StringComparison.Ordinal);
+        Assert.Contains("eval 'before\r\nafter'\n", frame, StringComparison.Ordinal);
+        Assert.Equal(3, frame.Count(character => character == '\r'));
+        Assert.EndsWith("}\n", frame, StringComparison.Ordinal);
+        if (input)
+            Assert.Contains($"\n{ShellProtocol.PayloadDelimiter(nonce)}\n", frame, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ShellQuotesPowerShellEnvironmentAndWorkingDirectory()
     {
@@ -155,6 +175,34 @@ public sealed class TransportSshTests
         await parent.DisposeAsync();
         Assert.True(parentStream.IsDisposed);
         Assert.All(childStreams, stream => Assert.True(stream.IsDisposed));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreflightFinishesAfterClosingItsShells(bool healthy)
+    {
+        var rootStream = new ScriptedStream(healthy ? EmptyFrame : nonce => $"\u001e{nonce}:out\u001f");
+        var childStream = new ScriptedStream(EmptyFrame);
+        bool? retained = null;
+        await using var root = new SshTargetSession(new TargetHost("host", "host.example.test", TargetOs.Linux),
+            new PersistentShellChannel(rootStream, ShellKind.Sh),
+            (kind, _) => ValueTask.FromResult(new PersistentShellChannel(childStream, kind)),
+            finishPreflight: reusable =>
+            {
+                Assert.True(rootStream.IsDisposed);
+                Assert.True(childStream.IsDisposed);
+                retained = reusable;
+            });
+        _ = await root.OpenChildSessionAsync("child");
+        if (healthy)
+            await root.ExecuteAsync(new ShellCommand("true"));
+        else
+            await Assert.ThrowsAsync<EndOfStreamException>(() => root.ExecuteAsync(new ShellCommand("true")).AsTask());
+
+        await root.DisposeAsync();
+
+        Assert.Equal(healthy, retained);
     }
 
     [Theory]
