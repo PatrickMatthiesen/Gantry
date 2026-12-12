@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
@@ -547,6 +548,7 @@ internal sealed partial class PipelineRun(
                     TargetTransportUnavailableException => UnavailableTransport(target, path, reconcileKind),
                     SshTargetConnectionException ssh => new Failure(target, path,
                         SshDiagnosticCode(ssh.Failure) ?? code, ssh.Message, reconcileKind),
+                    JinjaRenderException jinja => new Failure(target, path, "JINJA_RENDER_FAILED", jinja.Message, reconcileKind),
                     StepException step => new Failure(target, path, step.Code, step.Message, reconcileKind),
                     _ => new Failure(target, path, code, message, reconcileKind)
                 });

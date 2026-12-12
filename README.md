@@ -64,7 +64,7 @@ If your version lacks the `update` command, rerun the installer for your platfor
 
 ## Migrate an Ansible role
 
-The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible example with its Gantry pipeline and offline tests. To use the skills in another project, copy the [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) directories, including their references, into the project's `.agents/skills/` directory for Codex. For other agents, supply the skill files and their references as instructions.
+The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible role with its Gantry pipeline and offline tests. Run `gantry init homelab --skills` for a new solution or `gantry add --skills` inside an existing one. Both commands install [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) offline into `.agents/skills/`. See [skill installation](docs/skills.md) and [Jinja2 migration](docs/jinja.md).
 
 Start with one role. For example, ask your agent to "Use $ansible-to-gantry to assess the nginx role. Map each task and handler to its source line and flag unresolved behavior. Use $gantry-testing to test the converted role against in-memory targets. Do not contact live hosts."
 

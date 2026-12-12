@@ -63,6 +63,8 @@ Use self-contained templates. Gantry disables file access from inside templates,
 
 ## Liquid, Scriban, and Jinja migration
 
+To keep a self-contained Ansible template, use [RenderJinja](jinja.md) with a trusted Python environment on the controller. To avoid a Python dependency, convert the template to C# or Liquid.
+
 Gantry uses Fluid because it implements Liquid directly and provides strict variable checks and execution limits. Scriban also supports core Liquid through its Liquid parser, with restrictions on custom tag arguments. Scriban's native syntax is a separate language. Use common Shopify Liquid tags and filters for templates you intend to run on another Liquid implementation, and compare the rendered bytes on each implementation. [Fluid](https://www.nuget.org/packages/Fluid.Core/3.0.1), [Scriban Liquid support](https://scriban.github.io/docs/liquid-support/), [Shopify Liquid reference](https://shopify.github.io/liquid/)
 
 For Ansible migrations, translate simple Jinja templates to Liquid and supply their inputs explicitly. Jinja's `{% set %}` becomes Liquid's `{% assign %}`, `loop.index0` becomes `forloop.index0`, and filter arguments use `| filter: arg` syntax. Move macros, inheritance, Ansible filters and lookups, and implicit variables such as `hostvars` into explicit C# model construction or a native renderer. Compare the output against files produced by Ansible, including whitespace, final newlines, defaults, and escaping. [Jinja template reference](https://jinja.palletsprojects.com/en/stable/templates/), [Ansible template module](https://docs.ansible.com/projects/ansible/latest/collections/ansible/builtin/template_module.html)
