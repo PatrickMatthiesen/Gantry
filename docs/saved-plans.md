@@ -4,7 +4,6 @@ Save a plan with `--out` and give the review job access to its displayed preflig
 
 ```sh
 gantry plan deploy --env prod --target 'web-*' --out reviewed-plan.json --json > preflight.ndjson
-gantry apply deploy --env prod --target 'web-*' --approved-plan reviewed-plan.json --yes --json
 ```
 
 Both commands require an explicit `--env`, even if the solution has a default environment. Use the same pipeline and target filter for both commands. Apply still requires `--yes` for JSON or a noninteractive runner. On an interactive terminal, omit `--yes` to see the matching fresh preflight and confirm it at the prompt.
@@ -14,6 +13,16 @@ Both commands require an explicit `--env`, even if the solution has a default en
 1. Run plan against the commit you intend to deploy. Upload the artifact and retain the displayed plan for review only if the plan command succeeds. A failed plan can leave an older artifact at the same path.
 2. Require approval before the apply job. Give reviewers the plan output and its associated commit and deployment environment.
 3. Use a protected apply job that downloads the artifact from that same plan run. Pin the checkout, toolchain, dependencies, and deployment settings. The launcher rebuilds the host with `--no-incremental` for both commands. Use reproducible builds so runner-specific paths or timestamps do not change the compiled output.
+
+Run this command only in the approved job.
+
+```sh
+gantry apply deploy --env prod --target 'web-*' --approved-plan reviewed-plan.json --yes --json
+```
+
+For example, suppose a reviewer approves a change to `web-01`. If the inventory now points that ID at another address, Gantry rejects the build context before connecting to the target. If the address matches but a fresh preflight reports a different file diff, Gantry stops before apply. If the CI job substitutes a different build and its matching plan, Gantry can accept both. The job must verify which commit and artifact the reviewer approved.
+
+The host build and pipeline code run on the controller before Gantry can compare the plan. Run trusted code only. A workflow with production credentials must never run arbitrary pull request code. Keep write credentials out of the review job where possible.
 
 Gantry compares the artifact with the current build, loaded solution and inventory files, pipeline, explicit environment, effective target identities, and filter. The standalone CLI can run both saved-plan commands by rebuilding and launching the declared C# host. Gantry hashes the host assemblies and the managed dependencies that the runtime selects outside the shared framework. If the running host is bundled or Gantry cannot read the binaries it needs, both commands fail with `PLAN_ARTIFACT_INPUTS_UNAVAILABLE` before preflight.
 
