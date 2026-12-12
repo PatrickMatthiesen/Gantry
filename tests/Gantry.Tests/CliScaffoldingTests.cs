@@ -73,6 +73,24 @@ public sealed class CliScaffoldingTests
     }
 
     [Fact]
+    public async Task InitShowsDirectoryChangeBeforeTerminalNextSteps()
+    {
+        using var solution = new ScaffoldedSolution();
+        const string directory = "team's $(starter) solution";
+        const string tip = "Use cd to enter the solution directory shown above.";
+        var path = Path.Combine(solution.Parent, directory);
+        var result = await RunFromAsync(solution.Parent, ["init", directory]);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.True(Directory.Exists(path));
+        Assert.Contains($"  {tip}{Environment.NewLine}  gantry list", result.Output);
+
+        var inPlace = await RunFromAsync(path, ["init", "--force"]);
+        Assert.Equal(0, inPlace.ExitCode);
+        Assert.DoesNotContain(tip, inPlace.Output);
+    }
+
+    [Fact]
     public async Task NewProjectAndModulesCompileInTheScaffoldedHost()
     {
         using var solution = new ScaffoldedSolution();

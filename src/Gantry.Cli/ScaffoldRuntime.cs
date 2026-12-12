@@ -24,11 +24,17 @@ internal sealed partial class ScaffoldRuntime
 
         var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
         var version = ScaffoldVersion();
+        string[] nextSteps = ["gantry list", "gantry show example", "gantry check example --explain"];
+        if (!settings.Json && !directory.Equals(Directory.GetCurrentDirectory(), PathComparison))
+            nextSteps = ["Use cd to enter the solution directory shown above.", .. nextSteps];
         if (settings.Skills)
             CheckSkillDirectory(new DirectoryInfo(directory));
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
+            if (settings.Force)
+                CheckInitReset(directory);
+
             (string Inventory, string TargetSuffix)[] overlays = [("dev", "01"), ("prod", "prod-01")];
             var files = ProjectFiles(directory, "example", "Example", overlays,
                 settings.Force, useBaseline: true);
@@ -60,9 +66,32 @@ internal sealed partial class ScaffoldRuntime
                 AddSkillFiles(directory, files);
 
             WriteFiles(directory, files);
-            return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files),
-                ["gantry list", "gantry show example", "gantry check example --explain"]);
+            return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files), nextSteps);
         });
+    }
+
+    private static void CheckInitReset(string directory)
+    {
+        const string guidance = "Run 'gantry init' in a new directory to create a fresh solution.";
+        var manifest = new FileInfo(ManifestInDirectory(directory));
+        if (manifest.LinkTarget is not null)
+            throw new IOException($"Expected a regular file at '{manifest.FullName}'.");
+        if (manifest.Exists)
+        {
+            var starterEntry = Path.Combine(directory, "example");
+            var extra = new SolutionLoader().LoadProjectEntries(manifest.FullName).FirstOrDefault(project =>
+                !Path.TrimEndingDirectorySeparator(project.FullPath).Equals(starterEntry, PathComparison));
+            if (extra is not null)
+                throw new InvalidOperationException($"Cannot run 'gantry init --force' because the manifest registers project '{extra.Declared}'. {guidance}");
+        }
+
+        var projects = new DirectoryInfo(Path.Combine(directory, "projects"));
+        if (projects.Exists && projects.LinkTarget is null)
+        {
+            var extra = projects.EnumerateDirectories().FirstOrDefault(project => !project.Name.Equals("example", PathComparison));
+            if (extra is not null)
+                throw new InvalidOperationException($"Cannot run 'gantry init --force' because project directory 'projects/{extra.Name}' exists. {guidance}");
+        }
     }
 
     public ScaffoldResult NewProject(NewProjectOptions settings, CancellationToken cancellationToken)
@@ -262,7 +291,12 @@ internal sealed partial class ScaffoldRuntime
         var path = CliContextResolver.FindSolution(option, Directory.GetCurrentDirectory());
         if (path is null || !Directory.Exists(path))
             return path;
-        var yaml = Path.Combine(path, SolutionLoader.DefaultFileName);
+        return ManifestInDirectory(path);
+    }
+
+    private static string ManifestInDirectory(string directory)
+    {
+        var yaml = Path.Combine(directory, SolutionLoader.DefaultFileName);
         var yml = Path.ChangeExtension(yaml, ".yml");
         return File.Exists(yaml) || !File.Exists(yml) ? yaml : yml;
     }

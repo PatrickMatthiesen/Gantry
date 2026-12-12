@@ -63,6 +63,47 @@ public sealed class CliProjectTemplateTests
         Assert.All(results, result => Assert.True(result.GetProperty("succeeded").GetBoolean(), result.ToString()));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ForceInitProtectsTemplateFilesWithOrWithoutManifestEntry(bool registered)
+    {
+        using var solution = new TemplateSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", "homelab", "--template", "nginx");
+        if (!registered)
+        {
+            File.WriteAllText(solution.Manifest, File.ReadAllText(solution.Manifest).Replace("[example, nginx]", "[example]"));
+        }
+
+        File.WriteAllText(solution.PathFor(".gitignore"), "local.txt\n");
+        var before = solution.Snapshot();
+
+        var error = await RunErrorAsync(solution.Root, "init", "--force");
+
+        Assert.Contains("--force", error);
+        Assert.Contains(registered ? "manifest registers project 'nginx'" : "project directory 'projects/nginx' exists", error);
+        AssertSnapshot(solution, before);
+    }
+
+    [Theory]
+    [InlineData("projects", "yaml")]
+    [InlineData("pipelineProjects", "yaml")]
+    [InlineData("projects", "yml")]
+    public async Task ForceInitProtectsManifestProjectsWithoutDirectories(string projectList, string extension)
+    {
+        using var solution = new TemplateSolution();
+        using var init = await RunJsonAsync(solution.Parent, "init", "homelab");
+        File.Delete(solution.Manifest);
+        File.WriteAllText(solution.PathFor($"gantry.solution.{extension}"),
+            $"name: homelab\n{projectList}:\n  - example\n  - external/billing.csproj\n");
+        var before = solution.Snapshot();
+
+        var error = await RunErrorAsync(solution.Root, "init", "--force");
+
+        Assert.Contains("external/billing.csproj", error);
+        AssertSnapshot(solution, before);
+    }
+
     [Fact]
     public async Task ExistingProjectFileStopsTheWholeBatch()
     {
@@ -182,7 +223,7 @@ public sealed class CliProjectTemplateTests
         public string PathFor(string relativePath) => Path.GetFullPath(relativePath, Root);
 
         public SortedDictionary<string, string> Snapshot() => new(Directory.EnumerateFiles(Root, "*", SearchOption.AllDirectories)
-            .ToDictionary(file => Path.GetRelativePath(Root, file), File.ReadAllText));
+            .ToDictionary(file => Path.GetRelativePath(Root, file), file => Convert.ToBase64String(File.ReadAllBytes(file))));
 
         public void UseLocalProjects()
         {

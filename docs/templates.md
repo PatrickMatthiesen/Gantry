@@ -20,4 +20,6 @@ Both commands accept comma-separated names and repeated `--template` options. Na
 
 Each template creates a project under `projects/<name>/` and registers a pipeline of the same name in the C# host. Gantry adds missing package directives using the host's Gantry version and keeps existing package pins. A conflicting project, pipeline or file stops the command before any files change. To customize an installed template, edit its generated files.
 
+`gantry init --force` resets the starter scaffold files. Gantry refuses the reset before changing any files if the manifest registers an additional project or `projects/` contains an additional project directory. Use `gantry add --template <name>` to extend an existing solution.
+
 The generated project inventories contain example Linux targets. Replace the sample addresses and variables with values for your hosts before running `gantry plan <name>` or `gantry apply <name>`. For templates that install packages, write system files or manage services, set `elevate: true` on the applicable target if the configured account needs passwordless sudo. The monitoring checks run with the account's existing permissions.

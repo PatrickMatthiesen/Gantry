@@ -43,6 +43,7 @@ internal sealed class InitOptions : CommandSettings
     public string? Name { get; init; }
 
     [CommandOption("--force")]
+    [System.ComponentModel.Description("Reset starter scaffold files if no additional project entries or directories exist.")]
     public bool Force { get; init; }
 
     [CommandOption("--template <TEMPLATES>")]

@@ -107,7 +107,7 @@ gantry add Spectre.Console --version 0.57.2
 
 Omit `--version` to use the latest stable version on NuGet.org. If the package has only prereleases, Gantry uses the latest prerelease. `gantry new project` creates an inventory overlay for each environment under `projects/<project>/envs/`.
 
-`gantry init --force` replaces existing scaffold files, including the dev and prod environment files and the example project's inventory overlays. Back up or commit those files first if you need to keep custom settings.
+`gantry init --force` resets starter scaffold files, including the dev and prod environment files and the example project's inventory overlays. Back up or commit those files first if you need to keep custom settings. Gantry refuses the reset before changing any files if the manifest registers an additional project or `projects/` contains an additional project directory.
 
 ### Find reusable modules
 
