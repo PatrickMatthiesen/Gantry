@@ -24,6 +24,9 @@ Register a custom `SshTargetTransport` with `AddTargetTransport` to supply conne
 | `SSH_AUTHENTICATION_FAILED` | Check the account and its authorized credentials for the named hop. For a PAM gateway, also check the vault login and target username format. |
 | `SSH_UNREACHABLE` | Check the SSH listener, port, DNS, route and firewall. For a forwarded target, check whether the jump host allows forwarding and can reach the target's SSH port. |
 | `SSH_ELEVATION_FAILED` | Check sudo permissions for the session shell and verify that the deployment account can run it without a TTY. If the custom transport supplies a sudo password, check that credential. Set `elevate: false` when the target can run without elevation. |
+| `SSH_RUN_AS_FAILED` | Verify that the requested Linux account exists and that the login can start the shell as that account through sudo. See [named sessions](elevation.md). |
+
+When a custom transport supplies a sudo password, Gantry sends it once after the prompt. A second prompt fails startup. Cancelling a stalled shell startup can close the SSH connection and any other shells sharing it.
 
 For a non-root Linux login, the default transport uses `sudo -n` when the target enables elevation. Use a non-interactive SSH session to check that `sudo -n -- sh -c 'id -u'` returns `0` for the deployment account.
 

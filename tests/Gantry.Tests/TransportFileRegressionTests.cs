@@ -142,18 +142,6 @@ public sealed class TransportFileRegressionTests
     }
 
     [Fact]
-    public void PasswordAuthenticationLaunchesOneStdinAuthenticatedSudo()
-    {
-        var command = SshTargetTransport.PasswordSudoCommand("sh", "ready");
-
-        Assert.Equal(2, command.Split("sudo", StringSplitOptions.None).Length);
-        Assert.Contains("exec sudo -S -p '' -- sh -c", command);
-        Assert.Contains("IFS= read -r line", command);
-        Assert.DoesNotContain("sudo -n", command);
-        Assert.DoesNotContain(" -v", command);
-    }
-
-    [Fact]
     public void WindowsPublicationUsesSameVolumeRenameWithTheStagedAcl()
     {
         var command = SshTargetSession.WindowsPublishCommand("'C:\\stage\\file'", "'C:\\destination'",

@@ -48,6 +48,10 @@ public sealed class PersistentShellChannel : IAsyncDisposable
         CancellationToken cancellationToken = default) =>
         ExecuteCoreAsync(command, workingDirectory, null, null, cancellationToken);
 
+    // The transport coordinates cancellation and teardown with the SSH connection during startup.
+    internal ValueTask<CommandResult> ExecuteStartupProbeAsync(ShellCommand command, CancellationToken cancellationToken) =>
+        ExecuteCoreAsync(command, null, null, null, cancellationToken, startingUp: true);
+
     internal ValueTask<CommandResult> WriteFileAsync(ShellCommand command, ReadOnlyMemory<byte> input,
         CancellationToken cancellationToken) => ExecuteCoreAsync(command, null, input, null, cancellationToken);
 
@@ -64,7 +68,7 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     }
 
     private async ValueTask<CommandResult> ExecuteCoreAsync(ShellCommand command, string? workingDirectory,
-        ReadOnlyMemory<byte>? input, EncodedFile? output, CancellationToken cancellationToken)
+        ReadOnlyMemory<byte>? input, EncodedFile? output, CancellationToken cancellationToken, bool startingUp = false)
     {
         ArgumentNullException.ThrowIfNull(command);
         var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
@@ -79,7 +83,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             token.ThrowIfCancellationRequested();
 
             // ShellStream's synchronous read can block until the SSH channel closes.
-            using var interrupt = token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
+            using var interrupt = startingUp ? default :
+                token.UnsafeRegister(static state => ((PersistentShellChannel)state!).Close(), this);
             try
             {
                 if (Shell == ShellKind.Sh && input is { } shPayload)
@@ -126,7 +131,8 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             }
             catch
             {
-                Close();
+                if (!startingUp)
+                    Close();
                 token.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref _transportError) is { } error)
                     ExceptionDispatchInfo.Throw(error);
@@ -147,16 +153,22 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     internal async ValueTask WaitForStartupAsync(string marker, CancellationToken cancellationToken) =>
         await ReadUntilAsync($"\u001e{marker}\u001f", capture: false, cancellationToken).ConfigureAwait(false);
 
-    internal async ValueTask<bool> WaitForElevationStartupAsync(string marker, CancellationToken cancellationToken)
+    internal async ValueTask<string> ReadPrivilegeStartupStatusAsync(string marker, CancellationToken cancellationToken)
     {
         await ReadUntilAsync($"\u001e{marker}:", capture: false, cancellationToken).ConfigureAwait(false);
-        var status = await ReadUntilAsync("\u001f", capture: true, cancellationToken).ConfigureAwait(false);
-        return status switch
+        return await ReadUntilAsync("\u001f", capture: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal async ValueTask WaitForStartupExitAsync(CancellationToken cancellationToken)
+    {
+        try
         {
-            "ready" => true,
-            "failed" => false,
-            _ => throw new InvalidDataException("The SSH shell returned an invalid startup frame.")
-        };
+            while (await _stream.ReadAsync(_wire, cancellationToken).ConfigureAwait(false) != 0) { }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(_wire);
+        }
     }
 
     internal async ValueTask WriteAsync(string input, CancellationToken cancellationToken)

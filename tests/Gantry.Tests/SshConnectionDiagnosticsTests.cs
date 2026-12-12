@@ -148,12 +148,14 @@ public sealed class SshConnectionDiagnosticsTests
     }
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, false)]
-    [InlineData(true, false, true)]
-    public async Task StartupRecognizesSudoExitAndPreservesAWorkingShell(bool withPassword, bool allow, bool earlyExit)
+    [InlineData(false, false, 0)]
+    [InlineData(false, true, 0)]
+    [InlineData(true, false, 0)]
+    [InlineData(true, true, 0)]
+    [InlineData(true, false, 1)]
+    [InlineData(true, true, 1)]
+    [InlineData(true, false, 2)]
+    public async Task StartupSendsTheSudoPasswordOnlyOnTheFirstPrompt(bool withPassword, bool allow, int prompts)
     {
         if (!OperatingSystem.IsLinux())
             return;
@@ -163,24 +165,30 @@ public sealed class SshConnectionDiagnosticsTests
         {
             WriteTool("id", "echo 123");
             var outcome = allow ? "exec \"$@\"" : "echo private-sudo-output; exit 1";
-            var readPassword = """
+            var readPassword = $$"""
                 if [ "$1" = -S ]; then
-                    IFS= read -r password
-                    [ "$password" = private-password ] || exit 2
+                    for attempt in $(seq {{prompts}}); do
+                        printf '%s' "$3" >&2
+                        IFS= read -r password
+                        [ "$password" = private-password ] || exit 2
+                    done
                     shift 3
                 else
                     shift
                 fi
                 shift
                 """;
-            WriteTool("sudo", earlyExit ? outcome : readPassword + "\n" + outcome);
+            WriteTool("sudo", readPassword + "\n" + outcome);
             var transport = withPassword
                 ? new SshTargetTransport(_ => throw new InvalidOperationException(), (_, _) => false, _ => "private-password")
                 : new SshTargetTransport();
+            var credentialWrites = 0;
             await using var channel = TransportFileRegressionTests.StartShell(ShellKind.Sh, bytes =>
             {
-                if (earlyExit && bytes.Span.SequenceEqual("private-password\n"u8))
-                    throw new ObjectDisposedException("SSH stream");
+                if (bytes.Span.SequenceEqual("private-password\n"u8))
+                    credentialWrites++;
+                else
+                    Assert.True(bytes.Span.IndexOf("private-password"u8) < 0);
             });
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             await channel.WriteAsync($"set -e; export PATH='{directory.FullName}':\"$PATH\"\n", timeout.Token);
@@ -199,6 +207,7 @@ public sealed class SshConnectionDiagnosticsTests
                 Assert.Equal(SshConnectionFailure.ElevationFailed, error.Failure);
                 AssertSafe(error);
             }
+            Assert.Equal(prompts == 0 ? 0 : 1, credentialWrites);
 
             void WriteTool(string name, string body)
             {

@@ -127,15 +127,38 @@ public sealed class LinuxSshIntegrationTests(SshFixture fixture)
     [InlineData("gantrypw", "gantryapp", true)]
     public async Task RunAsRejectsMissingAccountsAndUnavailableSudoCredentials(string login, string user, bool badPassword)
     {
-        var transport = fixture.Transport(badPassword ? _ => "invalid-password" : null);
+        const string invalidPassword = "invalid-password";
+        var path = $"/tmp/gantry-runas-{Guid.NewGuid():N}";
+        var transport = fixture.Transport(badPassword ? _ => invalidPassword : null);
         var request = SshFixture.Request(fixture.Server.Target(login), "Reject named SSH account", graph =>
-            graph.RunAsSession("app scope", user, app => app.ReadExec(new ShellCommand("id -un"))));
+            graph.RunAsSession("app scope", user, app =>
+                app.WriteFile(app.Platform.Linux(path), "unexpected write"u8.ToArray())));
 
-        var plan = await SshFixture.Engine(transport).PlanAsync(request);
+        var apply = await SshFixture.Engine(transport).ApplyAsync(request).WaitAsync(TimeSpan.FromSeconds(10));
 
-        Assert.False(plan.Succeeded);
-        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "SSH_RUN_AS_FAILED");
-        Assert.Empty(plan.Steps);
+        Assert.False(apply.Succeeded);
+        var diagnostic = Assert.Single(apply.Diagnostics, diagnostic => diagnostic.Code == "SSH_RUN_AS_FAILED");
+        Assert.DoesNotContain(invalidPassword, diagnostic.Message);
+        Assert.Empty(apply.Steps);
+        await fixture.Server.ExecAsync($"test ! -e {path}");
+    }
+
+    [Fact]
+    public async Task RunAsCancellationInterruptsAnIdleSudoShell()
+    {
+        var server = await fixture.StartAsync();
+        await server.ExecAsync("""
+            printf '%s\n' '#!/bin/sh' 'touch /tmp/gantry-sudo-waiting' 'read -r line' > /usr/local/bin/sudo
+            chmod 755 /usr/local/bin/sudo
+            """);
+        var transport = fixture.Transport(_ => fixture.SudoPassword);
+        using var cancellation = new CancellationTokenSource();
+        var startup = transport.OpenRunAsSessionAsync(server.Target("gantrypw"), "gantryapp", cancellation.Token).AsTask();
+        await server.ExecAsync("timeout 5 sh -c 'until [ -e /tmp/gantry-sudo-waiting ]; do sleep 0.05; done'");
+
+        await cancellation.CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => startup.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
