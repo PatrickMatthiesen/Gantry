@@ -2,6 +2,9 @@ name: Deploy docs preview
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['docs/preview/**']
 
 jobs:
   upload:
