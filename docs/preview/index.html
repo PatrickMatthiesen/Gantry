@@ -1,0 +1,1021 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Learn to write, plan and run C# infrastructure automation with Gantry.">
+<title>Gantry Docs</title>
+<style>
+:root {
+  color-scheme:light;
+  --bg:#fff; --panel:#fafafb; --ink:#191a20; --text:#51545e; --dim:#696e7b; --line:#e4e5e9;
+  --hover:#f4f4f7; --red:#ce1641; --pink:#fff0f3; --focus:#ce1641; --wash:#fff9fa;
+  --action:#bb153b; --action-hover:#a51133;
+  --header:68px; --side:259px; --margin:clamp(28px,5vw,86px);
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;
+}
+:root.dark {
+  color-scheme:dark;
+  --bg:#17181c; --panel:#1b1c21; --ink:#f4f4f6; --text:#c0c2cd; --dim:#a4a7b2; --line:#35363f;
+  --hover:#24262e; --red:#ff7994; --pink:#3a202b; --focus:#ff7994; --wash:#251c24;
+  --action:#b5163c; --action-hover:#a51133;
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,pre {margin:0}
+body {background:var(--bg);color:var(--ink);-webkit-font-smoothing:antialiased}
+a {color:inherit;text-decoration:none}
+button,input,select {font:inherit;color:inherit;background:transparent;border:0;min-width:0}
+button,select {cursor:pointer}
+button {padding:0}
+:focus-visible {outline:2px solid var(--focus);outline-offset:3px}
+.visually-hidden,.skip-link:not(:focus) {
+  position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap
+}
+.skip-link:focus {
+  position:fixed;top:10px;left:12px;z-index:6;padding:8px 14px;border-radius:6px;background:var(--bg);color:var(--ink)
+}
+svg {display:block}
+.icon {width:18px;height:18px;flex-shrink:0;vertical-align:middle}
+.flex, .tool, .nav-item, .search, .crumb, .group-title, .row, .platforms, .os, .link-box, .code-top {display:flex;align-items:center;gap:10px}
+header {position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line)}
+.bar,.layout {max-width:1536px;margin:auto}
+.bar {height:var(--header);padding:0 36px;justify-content:space-between}
+.brand {gap:16px;font-size:17px;font-weight:550;letter-spacing:-.4px}
+.brand svg {width:122px;margin-top:3px}
+.brand .wordmark {fill:var(--ink)}
+.brand i {width:1px;height:22px;background:var(--line);transform:rotate(15deg)}
+.actions {gap:19px;color:var(--text);font-size:14px}
+.actions a:hover,.tool:hover {color:var(--red)}
+.actions a {gap:8px;font-weight:550}
+.tool {justify-content:center;min-height:34px;min-width:34px;border-radius:6px}
+.tool:hover {background:var(--hover)}
+.actions .tool {border:1px solid var(--line)}
+.search {background:var(--bg);color:var(--dim);border:1px solid var(--line);box-shadow:0 1px 3px #10172a08;border-radius:9px;padding:0 14px;min-height:44px}
+.search:focus-within {border-color:var(--focus);box-shadow:0 0 0 3px var(--pink)}
+#open-search {width:min(32vw,410px);min-height:38px;background:var(--panel);font-size:14px;padding-right:9px}
+#open-search:hover {border-color:var(--dim)}
+kbd {margin-left:auto;font-family:inherit;font-size:12px;line-height:21px;padding:0 6px;border:1px solid var(--line);border-radius:5px;background:var(--bg);color:var(--dim)}
+#menu, #shade {display:none}
+.layout {display:grid;grid-template-columns:var(--side) minmax(0,1fr)}
+aside {position:sticky;top:calc(var(--header) + 1px);height:calc(100dvh - var(--header) - 1px);overflow:auto;border-right:1px solid var(--line);background:var(--panel);padding:32px 18px 42px 24px;scrollbar-width:thin}
+.nav-label {font-size:12px;letter-spacing:1.05px;text-transform:uppercase;font-weight:650;margin:29px 12px 9px;color:var(--dim)}
+.nav-label:first-child {margin-top:0}
+.nav-item {padding:8px 12px;margin:2px 0;border-radius:7px;gap:11px;color:var(--text);font-size:14px;font-weight:500;line-height:22px}
+.nav-item:hover,.subnav a:hover {color:var(--ink);background:var(--hover)}
+.nav-item[aria-current] {background:var(--pink);color:var(--red);font-weight:600}
+.nav-item .icon:last-child:not(:first-child) {margin-left:auto;width:15px}
+.subnav {border-left:1px solid var(--line);margin:7px 0 8px 21px}
+.subnav a {display:flex;justify-content:space-between;align-items:center;color:var(--text);padding:6px 12px 6px 19px;font-size:13.5px;border-radius:0 5px 5px 0}
+.subnav a[aria-current] {box-shadow:-2px 0 var(--red);color:var(--red)}
+.subnav small {color:var(--dim);font:12px var(--mono)}
+main {width:100%;max-width:calc(978px + 2 * var(--margin));padding:36px var(--margin) 80px;margin:0 auto;min-width:0;scroll-margin-top:calc(var(--header) + 1px)}
+main:focus {outline:0}
+.crumb {font-size:13px;font-weight:500;color:var(--dim);gap:8px;margin-bottom:20px}
+.crumb .icon {width:14px}
+.crumb a:hover,article a:not(.link-box):hover {text-decoration:underline}
+.crumb span:last-child {color:var(--text)}
+.hero {position:relative;isolation:isolate;padding:4px 0 31px}
+.hero h1,.hero p {max-width:68%}
+h1 {font-size:clamp(36px,3.3vw,48px);font-weight:700;letter-spacing:-.047em;line-height:1.13;overflow-wrap:anywhere}
+.lead {font-size:17px;line-height:1.55;color:var(--text);margin-top:14px;text-wrap:pretty}
+.crane {position:absolute;width:32%;max-width:300px;right:0;bottom:15px;z-index:-1;color:var(--red)}
+.home-hero {
+  display:grid;grid-template-columns:minmax(0,1.14fr) minmax(0,1fr);align-items:center;gap:clamp(16px,2.4vw,36px);
+  min-height:340px;padding:clamp(24px,3.8vw,56px);border:1px solid var(--line);border-radius:16px;
+  background:radial-gradient(ellipse at 82% 55%,var(--pink),transparent 68%),var(--wash)
+}
+.home-hero h1 {font-size:clamp(2.4rem,4vw,4.2rem);line-height:1.04;letter-spacing:-.052em}
+.home-hero .lead {max-width:38ch}
+.home-actions {display:flex;flex-wrap:wrap;gap:10px;margin-top:25px}
+.home-action {
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:8px 13px;
+  border:1px solid var(--line);border-radius:7px;background:var(--bg);font-size:14px;font-weight:650
+}
+.home-action:hover {border-color:var(--red);color:var(--red)}
+.home-action.primary {border-color:var(--action);background:var(--action);color:#fff}
+.home-action.primary:hover {border-color:var(--action-hover);background:var(--action-hover)}
+.home-action .icon {width:16px;height:16px}
+.home-illustration .crane {position:static;z-index:auto;width:100%;max-width:520px;margin:auto}
+.home-guides {margin-top:33px}
+.home-guides h2 {margin-bottom:13px;font-size:23px}
+.guide-grid {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.guide-card {
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:12px;
+  height:100%;padding:16px;border:1px solid var(--line);border-radius:10px;background:var(--bg)
+}
+.guide-card:hover {background:var(--wash)}
+.guide-card:hover strong,.guide-card:hover>.icon:last-child {color:var(--red)}
+.guide-card>.icon:first-child {box-sizing:content-box;padding:8px;border-radius:7px;background:var(--pink);color:var(--red)}
+.guide-card>.icon:last-child {width:16px;margin-top:2px;color:var(--dim)}
+.guide-card strong,.guide-card small {display:block}
+.guide-card small {margin-top:3px;color:var(--text);font-size:14px;line-height:1.45}
+.filters {display:grid;grid-template-columns:1fr auto;gap:12px;margin-bottom:32px;font-size:14px}
+.search input {padding:0;outline:none;width:100%;height:42px;color:var(--ink)}
+input::placeholder {color:var(--dim);opacity:1}
+.select {position:relative;gap:9px;color:var(--text);padding:0}
+.select select {appearance:none;outline:0;width:100%;padding:0 36px 0 41px;height:42px;color:var(--ink);font-weight:500}
+.select option {background:var(--bg)}
+.select svg {position:absolute;pointer-events:none;left:14px}
+.select .icon:last-child {right:12px;left:auto;width:16px}
+.group {margin-bottom:34px;scroll-margin-top:calc(var(--header) + 25px)}
+.group-title {gap:9px;margin-bottom:13px}
+.group-title>.icon {color:var(--red);width:21px;height:21px}
+h2 {font-size:21px;letter-spacing:-.55px;line-height:1.38}
+.count {padding:1px 7px;border-radius:6px;font-size:12px;font-weight:550;color:var(--dim);background:var(--hover);font-variant-numeric:tabular-nums}
+.rows, .table-wrap {border:1px solid var(--line);border-radius:11px;overflow:hidden}
+.row {padding:17px 19px;gap:18px;display:grid;grid-template-columns:minmax(190px,24%) 1fr auto 16px;font-size:14px;line-height:1.45;color:var(--text)}
+.row+.row,.link-box+.link-box {border-top:1px solid var(--line)}
+.row:hover,.link-box:hover {background:var(--wash)}
+.row:focus-visible,.link-box:focus-visible {outline-offset:-2px}
+.row:hover code,.row:hover>.icon,.link-box:hover strong {color:var(--red)}
+.row code {color:var(--ink);font:600 14px var(--mono);letter-spacing:-.4px;overflow-wrap:anywhere}
+.row>.icon,.link-box>.icon:last-child {width:16px;color:var(--dim)}
+.platforms {gap:7px;flex-wrap:wrap}
+.os {color:var(--text);font-size:12px;gap:5px;padding:3px 7px;border-radius:5px;background:var(--panel);border:1px solid var(--line);line-height:16px}
+.os .icon {width:13px;height:13px}
+article {max-width:790px}
+article h2 {margin-top:32px;margin-bottom:12px;font-size:23px}
+article p,article li {line-height:1.7;color:var(--text);margin:12px 0;text-wrap:pretty}
+article p, article li, td, .crumb {overflow-wrap:anywhere}
+article a:not(.link-box),.reset {color:var(--red);font-weight:550}
+article .platforms {margin:19px 0}
+code,pre {font-family:var(--mono)}
+p code,td code,li code {background:var(--hover);padding:.14em .32em;border-radius:5px;font-size:.9em;color:var(--ink)}
+.code {background:#1b1d25;border:1px solid #353945;color:#f1f3f9;border-radius:10px;overflow:hidden;margin:16px 0 23px}
+.code-top {font-size:12px;min-height:42px;justify-content:space-between;padding:0 12px 0 19px;border-bottom:1px solid #373a43;color:#c4c8d6}
+.code-top .tool {padding:2px 7px;gap:6px}
+.code-top .tool:hover {color:white;background:#32353f}
+.code-top .icon {width:15px}
+pre {overflow:auto;padding:17px 19px;font-size:13.5px;line-height:1.75;tab-size:4}
+.str {color:#b6e4cc}
+.kw {color:#ff92aa}
+.fn {color:#b4c9ff}
+.links {margin-top:24px}
+.link-box {padding:17px 19px;gap:14px}
+.link-box>.icon:first-child {color:var(--red);width:21px;height:21px}
+.link-box strong {font-weight:600;display:block}
+.link-box small {display:block;color:var(--text);font-size:14px;margin-top:2px}
+.link-box>.icon:last-child {margin-left:auto}
+.table-wrap {overflow:auto;margin:15px 0 24px}
+table {border-collapse:collapse;text-align:left;width:100%;font-size:14px;line-height:1.5}
+th,td {padding:12px 15px;vertical-align:top}
+th {background:var(--panel);font-weight:600}
+td {border-top:1px solid var(--line);color:var(--text)}
+td:first-child {color:var(--ink);font-weight:500}
+.empty {text-align:center;padding:44px 20px;color:var(--text)}
+.empty button {margin-top:13px}
+dialog {width:min(580px,94vw);padding:0;border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--ink);margin:12vh auto 0;box-shadow:0 18px 60px #10121c30}
+dialog::backdrop,#shade {background:#12142155;backdrop-filter:blur(3px)}
+dialog .search {border:0;border-bottom:1px solid var(--line);border-radius:0;padding:7px 17px}
+#hits {padding:7px;overflow:auto;max-height:58dvh}
+#hits a {display:flex;align-items:center;padding:10px;border-radius:7px;gap:12px;font-weight:550;font-size:14px}
+#hits a.selected {background:var(--pink);color:var(--red)}
+#hits small {color:var(--dim);margin-left:auto;font-weight:400;text-align:right}
+body:has(dialog[open]) {overflow:hidden}
+@media(min-width:1537px) {aside {border-left:1px solid var(--line)}}
+@media(max-width:1190px) {
+  :root {--side:236px;--margin:34px}
+  .row {gap:6px 16px;grid-template-columns:1fr auto 14px;padding:14px 16px}
+  .row .desc {grid-column:1}
+  .row .platforms,.row>.icon {grid-row:1/3;grid-column:2}
+  .row>.icon {grid-column:3}
+  .bar {padding:0 25px}
+  aside {padding-left:15px;padding-right:12px}
+}
+@media(max-width:900px) {
+  :root {--header:60px;--margin:26px}
+  .layout {display:block}
+  #menu {display:flex}
+  aside {display:none;position:fixed;left:0;z-index:4;width:min(290px,86vw)}
+  .expanded aside,.expanded #shade {display:block}
+  body.expanded {overflow:hidden}
+  #shade {position:fixed;inset:calc(var(--header) + 1px) 0 0;z-index:3}
+  .actions {gap:12px}
+  .brand {gap:11px}
+  .brand svg {width:106px}
+  .bar {padding:0 18px;gap:12px}
+  #open-search {width:min(32vw,310px)}
+  main {padding-top:27px}
+}
+@media(max-width:670px) {
+  :root {--margin:19px}
+  .bar {padding:0 13px;gap:4px}
+  .bar>.flex {gap:5px}
+  .brand {font-size:15px}
+  .brand svg {width:95px}
+  .actions {gap:1px}
+  .actions a span,.actions a .icon:last-child,#open-search kbd {display:none}
+  #open-search span {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .actions a,.actions .tool,#open-search {width:40px;min-height:40px;justify-content:center;padding:0;border:0;box-shadow:none;background:none;color:var(--ink)}
+  #menu {min-width:40px;min-height:40px}
+  #open-search {margin-left:auto}
+  .home-hero {grid-template-columns:minmax(0,1fr);gap:10px;min-height:0;padding:24px 20px 14px}
+  .home-hero h1 {max-width:14ch}
+  .home-hero .lead {font-size:16px}
+  .home-actions {margin-top:20px}
+  .home-illustration .crane {max-width:390px}
+  .home-guides {margin-top:25px}
+  .guide-grid {grid-template-columns:minmax(0,1fr);gap:9px}
+  .guide-card {padding:13px}
+  .hero {padding-top:0;padding-bottom:22px}
+  .hero p {max-width:100%;font-size:15px}
+  .hero h1 {max-width:calc(100% - 116px);font-size:32px}
+  .crane {width:120px;top:-27px;right:-8px;bottom:auto}
+  h1 {font-size:32px}
+  .crumb {margin-bottom:16px;flex-wrap:wrap}
+  .filters {gap:8px;margin-bottom:25px}
+  .filters .search {gap:7px;padding:0 10px}
+  .filters .select {padding:0}
+  .select select {padding:0 28px 0 10px;font-size:13px}
+  .select .icon:first-child {display:none}
+  .select .icon:last-child {right:7px}
+  .row {padding:14px;grid-template-columns:1fr auto 12px;gap:7px}
+  .row .desc {grid-column:1/-1;grid-row:2}
+  .row .platforms,.row>.icon {grid-row:1}
+  .row .os {background:none;border:0;padding:2px;font-size:0;gap:0}
+  .row .os .icon {width:15px;height:15px}
+  .row code {font-size:14px}
+  .group {margin-bottom:26px}
+  .group-title {margin-bottom:10px}
+  h2 {font-size:19px}
+  th,td {padding:10px}
+  .search input {font-size:16px}
+  .search input::placeholder {font-size:14px}
+}
+@media(max-width:430px) {
+  .hero h1 {max-width:63%}
+  .crane {width:36%;top:0}
+}
+@media(max-width:350px) {
+  .brand span,.brand i {display:none}
+  .row {padding:12px 10px}
+}
+</style>
+</head>
+<body>
+<a href="#main" class="skip-link">Skip to content</a>
+<header>
+  <div class="bar flex">
+    <div class="flex">
+      <button id="menu" class="tool" aria-label="Toggle navigation" aria-expanded="false" aria-controls="sidebar" data-icon="menu"></button>
+      <a class="brand flex" href="#home" aria-label="Gantry Docs">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="200 194 1792 392" aria-hidden="true">
+  <path fill="#e11d48" d="M213 207 H716 V279 H681 V473 H716 V517 H581 V473 H618 V279 H483 V333 H530 V454 H399 V333 H446 V279 H310 V473 H348 V517 H213 V473 H248 V279 H213 Z"/>
+  <g class="wordmark" fill="#161616">
+    <path d="M922 211
+      C971 211 1017 234 1039 269 L989 303
+      C964 268 919 259 883 279 C826 310 826 400 884 430
+      C927 452 984 433 991 392 H919 V340 H1056 V360
+      C1056 445 1010 498 923 498 C840 498 775 438 775 355
+      C775 274 837 211 922 211 Z"/>
+    <path fill-rule="evenodd" d="M1166 287
+      C1227 287 1262 317 1262 375 V494 H1206 L1204 472
+      C1189 490 1168 498 1141 498 C1098 498 1067 475 1067 436
+      C1067 388 1109 368 1176 368 H1202
+      C1201 331 1143 326 1101 360 L1078 317
+      C1102 298 1135 287 1166 287 Z
+      M1177 406 C1145 406 1127 414 1127 432
+      C1127 446 1139 453 1158 453 C1184 453 1202 435 1202 413 V406 Z"/>
+    <path d="M1287 293 H1345 V318
+      C1357 299 1378 287 1403 287 C1447 287 1477 318 1477 364 V494 H1416 V378
+      C1416 356 1405 342 1385 342 C1363 342 1348 357 1348 382 V494 H1287 Z"/>
+    <path d="M1512 237 H1573 V293 H1620 V342 H1573 V416
+      C1573 440 1589 447 1619 437 V492
+      C1606 496 1593 498 1580 498 C1538 498 1512 474 1512 434 V342 H1484 V293 H1512 Z"/>
+    <path d="M1639 293 H1695 V318
+      C1709 294 1733 285 1760 290 V348 C1733 340 1699 351 1699 387 V494 H1639 Z"/>
+    <path d="M1767 293 H1829 L1876 405 L1921 293 H1984 L1898 504
+      C1880 550 1860 573 1820 573 C1807 573 1795 571 1784 568 V513
+      C1798 518 1809 519 1819 515 C1831 510 1837 497 1846 476 Z"/>
+  </g>
+</svg>
+        <i></i><span>Docs</span>
+      </a>
+    </div>
+    <button id="open-search" class="search" aria-keyshortcuts="Control+k Meta+k" data-icon="search"><span>Search docs</span><kbd aria-hidden="true">Ctrl K</kbd></button>
+    <div class="actions flex">
+      <a href="https://github.com/PatrickMatthiesen/Gantry" class="flex" aria-label="Gantry on GitHub" data-icon="github"><span>GitHub</span><span data-icon="external"></span></a>
+      <button class="tool" id="theme" aria-label="Switch color theme"></button>
+    </div>
+  </div>
+</header>
+<div class="layout">
+  <div id="shade"></div>
+  <aside id="sidebar"><nav aria-label="Documentation"></nav></aside>
+  <main id="main" tabindex="-1"></main>
+</div>
+<dialog aria-label="Search documentation">
+  <div class="search" data-icon="search">
+    <input id="query" type="search" aria-label="Search all documentation" placeholder="Search operations and guides..." autocomplete="off">
+    <button class="tool" data-icon="close" aria-label="Close search"></button>
+  </div>
+  <p id="search-status" class="visually-hidden" role="status"></p>
+  <div id="hits"></div>
+</dialog>
+<template id="drawing">
+<svg class="crane" viewBox="0 0 310 184" aria-hidden="true">
+  <defs>
+    <pattern id="grid" width="46" height="20" patternUnits="userSpaceOnUse">
+      <path d="M0 10 23 0 46 10 23 20Z" fill="none" stroke="currentColor" stroke-opacity=".23" stroke-width=".75"/>
+    </pattern>
+    <radialGradient id="fade"><stop offset=".45" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient>
+    <mask id="floor"><ellipse cx="155" cy="116" rx="155" ry="68" fill="url(#fade)"/></mask>
+    <g id="leg" stroke-linejoin="round">
+      <path fill="var(--pink)" d="M-23 80 13 64 26 69 26 75 -10 91 -23 86Z"/>
+      <path fill="var(--bg)" d="M-23 80 13 64 26 69 -10 85Z"/>
+      <path d="M-10 85v6m-13-11 13 5" fill="none"/>
+      <path d="M1 43 15 69 20 67 5 36Z" fill="var(--bg)"/>
+      <path d="M-6 0H7V73L0 76 -6 73Z" fill="var(--pink)"/>
+      <path d="M0 0V76L7 73V0Z" fill="currentColor" fill-opacity=".26"/>
+      <path d="M-4 40 -17 78 -12 80 0 46Z" fill="var(--bg)"/>
+      <path d="M-12 80 -8 78 0 55V46Z" fill="currentColor" fill-opacity=".32"/>
+    </g>
+    <g id="cargo" stroke-linejoin="round">
+      <path d="M0 0 23 10V34L0 24Z" fill="var(--pink)"/>
+      <path d="M23 10 46 0V24L23 34Z" fill="var(--pink)"/>
+      <path d="M23 10 46 0V24L23 34Z" fill="currentColor" fill-opacity=".19"/>
+      <path d="M0 0 23 -10 46 0 23 10Z" fill="var(--bg)"/>
+      <path d="M9 -4 32 6V13L37 11V4L14 -6Z" fill="currentColor" fill-opacity=".45"/>
+      <path d="m4 19 6 2.6m-6-5.6 6 2.6"/>
+    </g>
+  </defs>
+  <rect width="310" height="184" mask="url(#floor)" fill="url(#grid)"/>
+  <g stroke="currentColor" stroke-width="1.15" stroke-linejoin="round">
+    <g fill="currentColor" opacity=".09" stroke="none">
+      <path d="M36 116 84 95 111 106 63 127ZM181 174 229 153 255 164 207 185ZM111 136 135 125 161 136 137 147Z"/>
+    </g>
+    <path d="M87 61 46 43 13 58M241 118l32-14 25 11M156 159l-24 11-68-30" fill="none" stroke-dasharray="3 4" opacity=".5"/>
+    <use href="#leg" x="64" y="31"/>
+    <use href="#leg" x="210" y="94"/>
+    <path d="M47 18 67 9 231 80 211 89Z" fill="var(--bg)"/>
+    <path d="M47 18 211 89V103L47 32Z" fill="var(--pink)"/>
+    <path d="M211 89 231 80V94L211 103Z" fill="currentColor" fill-opacity=".45"/>
+    <path d="M48 22 211 93M48 29 211 100M54 15 218 86" fill="none" opacity=".7"/>
+    <path d="m127 56 19 8v9l-19-8zm19 8 10-4v9l-10 4Z" fill="currentColor"/>
+    <path d="M135 69v10m7-8v10m-3 6-22 10m22-10 23 10" fill="none"/>
+    <path d="m132 77 13 5-6 6-7-5Z" fill="var(--pink)"/>
+    <use href="#cargo" x="116" y="98"/>
+    <path d="M116 123v12l23 10 23-10v-12m-23 10v12" fill="none" stroke-dasharray="2 3" opacity=".65"/>
+    <use href="#cargo" transform="translate(239 129) scale(.8)" opacity=".7"/>
+    <use href="#cargo" transform="translate(39 138) scale(.63)" opacity=".48"/>
+    <path d="M254 56h9m-4.5-4.5v9M24 89h8m-4-4v8M92 163h7m-3.5-3.5v7" opacity=".65"/>
+  </g>
+</svg>
+</template>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const escapeText = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const paths = {
+  search:'M18 10a8 8 0 1 1-16 0 8 8 0 1 1 16 0M16 16l6 6',
+  menu:'M3 6h18M3 12h18M3 18h18', close:'M5 5l14 14M19 5 5 19',
+  external:'M6 18 18 6M7 6h11v11', right:'m9 6 6 6-6 6', down:'m6 9 6 6 6-6',
+  moon:'M21 13A9 9 0 1 1 11 3a7.5 7.5 0 0 0 10 10Z',
+  sun:'M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1',
+  home:'m3 10 9-7 9 7v10H3Zm6 10v-6h6v6',
+  book:'M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15',
+  terminal:'M3 4h18v16H3ZM7 9l3 3-3 3m6 0h4',
+  grid:'M3 3h7v7H3Zm11 0h7v7h-7ZM3 14h7v7H3Zm11 0h7v7h-7Z',
+  layers:'m2 7 10-5 10 5-10 5Zm0 5 10 5 10-5M2 17l10 5 10-5',
+  recipe:'M5 3h15v18H5Q2 19 5 16h15M5 3v13M9 8h7m-7 4h4',
+  migration:'M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4',
+  folder:'M2 7V5a1 1 0 0 1 1-1h6l3 3h9a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2ZM2 9h20',
+  server:'M4 3h16q1 0 1 1v5q0 1-1 1H4q-1 0-1-1V4q0-1 1-1Zm0 11h16q1 0 1 1v5q0 1-1 1H4q-1 0-1-1v-5q0-1 1-1ZM7 6.5h.3M7 17.5h.3',
+  box:'m3 7 9-5 9 5v10l-9 5-9-5ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5',
+  users:'M14 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 21v-2q0-4 5-4h5q5 0 5 4v2M18 5q5 3 0 6m1 4q3 1 3 5',
+  copy:'M9 9h12v12H9zM5 15H3V3h12v2', check:'m4 12 5 5L20 6',
+  Linux:'M9 8q-1-6 3-6t3 6q0 2 3 6l3 6-5 1-1-1H9l-1 1-5-1 3-6q3-4 3-6Zm1 1 2 1 2-1M11 6v.4M13 6v.4M6 15l3 5m9-5-3 5'
+};
+const solid = {
+  Windows:'M2 4 10.6 2.8V11H2Zm10-1.4L22 1v10H12ZM2 12.5h8.6V21L2 19.8Zm10 0h10V23l-10-1.8Z',
+  github:'M12 1a11 11 0 0 0-3.48 21.43c.55.1.75-.24.75-.53v-2.05c-3.06.67-3.7-1.3-3.7-1.3-.5-1.28-1.22-1.62-1.22-1.62-1-.68.08-.67.08-.67 1.1.08 1.68 1.14 1.68 1.14.99 1.68 2.58 1.2 3.2.92.1-.71.39-1.2.7-1.48-2.44-.27-5-1.22-5-5.43 0-1.2.42-2.18 1.13-2.95-.12-.28-.49-1.4.11-2.91 0 0 .92-.3 3.03 1.12a10.5 10.5 0 0 1 5.5 0c2.1-1.42 3.02-1.12 3.02-1.12.6 1.51.23 2.63.11 2.91.71.77 1.13 1.75 1.13 2.95 0 4.22-2.57 5.15-5.02 5.43.4.34.75 1 .75 2.04v3.02c0 .3.2.64.76.53A11 11 0 0 0 12 1Z'
+};
+function icon(key) {
+  const style = solid[key] ? 'fill="currentColor"' : 'stroke="currentColor" fill="none" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"';
+  return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" ${style}><path d="${solid[key] || paths[key]}"/></svg>`;
+}
+document.querySelectorAll('[data-icon]').forEach(el => el.insertAdjacentHTML('afterbegin',icon(el.dataset.icon)));
+
+const groups = {
+  files:['File system','folder'],
+  services:['Services & reboot','server'],
+  commands:['Commands & probes','terminal'],
+  packages:['Packages & artifacts','box'],
+  accounts:['Accounts & jobs','users'],
+  containers:['Containers','layers']
+};
+const modules = {
+  Core:['Linux','Windows'], Apt:['Linux'], Windows:['Windows'], Linux:['Linux'], Docker:['Linux','Windows']
+};
+const operations = [];
+function operation(group, module, name, summary, example, usage, result='ChangeResult') {
+  operations.push({group,module,name,summary,example,usage,result,platforms:modules[module]});
+}
+operation('files','Core','WriteFile','Write a file when its contents or permissions change.',
+`var config = scope.WriteFile(
+    scope.Platform.Linux("/etc/myapp/config.json"),
+    "{}"u8.ToArray(),
+    validateCommand: "jq -e . %s", backup: true);`,
+'Create the parent directory first. Here, jq checks the staged file before publication. Use one unquoted %s argument for its path. If validation fails, the live file stays in place. A changed write saves the previous file with a .bak suffix. Plan skips validation and backups.');
+operation('files','Core','ReadFile','Read the contents of a file on the target.',
+`var bytes = scope.ReadFile(scope.Platform.Select(
+    "/etc/myapp/config.json",
+    @"C:\\ProgramData\\MyApp\\config.json"));`,
+'A missing file returns null. An empty file returns a value with zero bytes. Pass the reference to Compute to inspect the bytes for each target.', 'ReadOnlyMemory<byte>?');
+operation('files','Core','TransformFile','Update a file based on its current contents.',
+`scope.TransformFile(
+    scope.Platform.Linux("/etc/myapp/config.json"),
+    current => current ?? "{}"u8.ToArray());`,
+'The callback receives null for a missing file. This example keeps existing content and creates an empty JSON object when the file is absent. Apply reads the latest content after preceding writes. WriteFile and TransformFile accept the same validation and backup options.');
+operation('files','Core','WriteSecretFile','Write a secret with explicit file permissions.',
+`scope.WriteSecretFile(
+    scope.Platform.Linux("/etc/myapp/token"),
+    new SecretRef("vault", "api-token"),
+    scope.Platform.Linux(new PosixFileAccess(null, null,
+        UnixFileMode.UserRead | UnixFileMode.UserWrite)));`,
+'Configure the vault provider ID in your environment and supply a trusted parent directory. Gantry omits secret contents from plan diffs. Use gantry plan --skip-secrets to defer these operations.');
+operation('files','Core','EnsureDirectory','Create a directory and manage its permissions.',
+`scope.EnsureDirectory(scope.Platform.Select(
+    "/etc/myapp", @"C:\\ProgramData\\MyApp"));`,
+'Pass an optional access profile to manage permissions. Gantry leaves a matching directory in place and refuses to replace a regular file. Run this step before writing into a new directory.');
+operation('files','Core','EnsureSymlink','Create a symbolic link to a file or directory.',
+`scope.EnsureSymlink(
+    scope.Platform.Linux("/etc/myapp/current.json"),
+    scope.Platform.Linux("config.json"));`,
+'Create the parent directory first. Linux can correct an existing link. Windows refuses to replace a link with a different target. Neither platform replaces an ordinary file or directory.');
+operation('services','Core','ServiceEnsure','Keep a service running or stopped.',
+`scope.ServiceEnsure(scope.Platform.Select(
+    new SystemdServiceSpec("myapp"),
+    new WindowsServiceSpec("MyApp", null,
+        WindowsServiceStartupType.Automatic)));`,
+'Running is the default. Pass ServiceState.Stopped to stop a service. Use restartOnChange to restart a running service after a change. For systemd units that support reload, use reloadOnChange. A restart takes precedence over a reload.');
+operation('services','Core','ReadService','Check the current state of a service.',
+`var state = scope.ReadService(
+    scope.Platform.Windows(new WindowsServiceSpec("Spooler", null,
+        WindowsServiceStartupType.Automatic)));`,
+'Check for Running, Stopped, Missing or Unknown in a Compute callback. Use WaitUntil for repeated checks during apply.', 'ServiceState');
+operation('services','Core','ServiceAction','Start, stop, restart or reload a service.',
+`scope.ServiceAction(
+    scope.Platform.Linux(new SystemdServiceSpec("nginx")),
+    ServiceAction.Reload);`,
+'Use an explicit action when the pipeline requires it on each apply. Reload only works for systemd units that support it. Use ServiceEnsure to restart only on a change.');
+operation('services','Core','Reboot','Restart a host and wait for it to reconnect.',
+`scope.Reboot(timeout: TimeSpan.FromMinutes(8));`,
+'This example reboots unconditionally during apply. Pass ifChanged with change references to make the reboot conditional. Place the step outside named sessions. The default timeout is five minutes. Gantry checks for a new boot identity and opens a fresh shell.');
+operation('commands','Core','ReadExec','Run a read-only shell command on the target.',
+`var host = scope.ReadExec(new ShellCommand("hostname"),
+    name: "Check hostname");`,
+'The probe can run during plan and again during apply. Use only commands that leave the target unchanged. Set redacted: true if the output can contain secrets.', 'CommandResult');
+operation('commands','Core','ExecWrite','Run a shell command during apply.',
+`scope.ExecWrite(scope.Platform.Linux(
+    new ShellCommand("systemctl daemon-reload")));`,
+'Plan defers the command. Apply runs it each time the step executes. For a conditional change, use Reconcile with a read-only probe.', 'CommandResult');
+operation('commands','Core','WaitUntil','Poll a command, file or service until it is ready.',
+`var ready = scope.WaitUntil(
+    new ShellCommand("systemctl is-active myapp"),
+    result => result.ExitCode == 0,
+    interval: TimeSpan.FromSeconds(2),
+    timeout: TimeSpan.FromMinutes(1));`,
+'Plan defers the wait. Apply probes immediately, then waits between attempts. The timeout covers both the probe and the delay. A successful wait returns the matching result. The file and service overloads return their own probe types.', 'CommandResult');
+operation('commands','Core','Reconcile','Probe a resource and correct detected drift.',
+`scope.Reconcile(
+    kind: "package", name: "Ensure curl",
+    probe: new ShellCommand("dpkg-query -W -f='\${Status}' curl"),
+    decide: (current, _) => {
+        var found = current.ExitCode == 0 &&
+            current.StandardOutput.Trim() == "install ok installed";
+        return new ReconcilePlan<bool>(!found, found);
+    },
+    apply: (_, _) => new ShellCommand("apt-get install -y curl"));`,
+'Plan evaluates the decision without building the apply command. Apply probes again and runs the command only when Changed is true. Declare all value references the callbacks read in dependencies. This example requires APT.');
+operation('packages','Core','ArtifactInstall','Install an artifact after verifying its SHA-256 digest.',
+`scope.ArtifactInstall(scope.Platform.Linux(
+    new ArtifactSpec(source, sha256, "/opt/myapp/app.bin")));`,
+'Supply source as a Uri and sha256 as a trusted hexadecimal digest string. Apply verifies the staged download before publication. Pass Extract: true for an archive and specify a destination directory.');
+operation('packages','Apt','EnsureAptPackage','Install, pin, update or remove one APT package.',
+`scope.EnsureAptPackage("nginx", AptPackageState.Latest);`,
+'Present accepts any installed version unless you set version. Latest uses the cached APT candidate and can downgrade a package. Absent removes the package. Plan leaves the cache unchanged.');
+operation('packages','Apt','EnsureAptPackages','Manage several packages in one APT transaction.',
+`scope.EnsureAptPackages(["curl", "ca-certificates"],
+    updateCache: true);`,
+'Use native or architecture-independent binary package names. With updateCache enabled, apply refreshes indexes before a required package change. It skips the refresh when all packages match.');
+operation('packages','Apt','EnsureAptRepository','Write a deb822 repository definition.',
+`scope.EnsureAptRepository("example",
+    "https://packages.example.invalid/debian",
+    ["stable"], ["main"], "/etc/apt/keyrings/example.gpg");`,
+'Replace the example URL and stage a trusted keyring first. Gantry writes the .sources file under /etc/apt/sources.list.d. Use an empty component list for exact repository paths ending in a slash.');
+operation('packages','Apt','EnsureAptPin','Set an APT package preference and priority.',
+`scope.EnsureAptPin("example-agent", ["example-agent"],
+    "version 1.2.*", 900);`,
+'Gantry writes one preference record under /etc/apt/preferences.d. Supply a nonzero priority between -32767 and 32767. The pin influences the APT candidate.');
+operation('packages','Apt','EnsureAptSystemUpgrade','Upgrade installed packages on an APT system.',
+`scope.EnsureAptSystemUpgrade(updateCache: false);`,
+'The default safe upgrade avoids installing new packages or removing existing ones. Plan simulates with cached indexes. By default apply refreshes the cache, so plan reports a change. This example skips that refresh.');
+operation('packages','Apt','ReadAptRebootRequired','Check the APT reboot marker.',
+`var required = scope.ReadAptRebootRequired();
+scope.Reboot(ifChanged: [required]);`,
+'The presence of /var/run/reboot-required sets both Changed and RebootRequired to true, even for an empty file. Only the second step requests a reboot.');
+operation('packages','Windows','EnsurePackage','Install a machine-wide MSI or EXE package.',
+`scope.EnsurePackage(new WindowsInstaller(@"C:\\Installers\\app.msi")
+{
+    ProductCode = "{C8FBEA5B-CF27-4DE9-A522-D36A41B9902B}"
+});`,
+'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.');
+operation('packages','Windows','EnsureWindowsFeature','Install or remove a Windows feature.',
+`scope.EnsureWindowsFeature(new WindowsFeature("Web-Server")
+{
+    IncludeManagementTools = true
+});`,
+'Use an elevated session. Server Manager is the default backend. Select WindowsFeatureBackend.Dism for optional features and omit Server Manager switches. Pass Installed = false to request removal.');
+operation('accounts','Linux','EnsureLinuxGroup','Create or remove a Linux group.',
+`scope.EnsureLinuxGroup("reporting");`,
+'Create the group before a user that names it as its primary group. Use LinuxResourceState.Absent to request removal.');
+operation('accounts','Linux','EnsureLinuxUser','Manage a Linux account and its group membership.',
+`scope.EnsureLinuxUser("reporter", primaryGroup: "reporting",
+    home: "/home/reporter", createHome: true);`,
+'Gantry leaves unspecified settings alone on existing accounts. A supplementary group list replaces current membership. Changing the home path leaves existing files in place.');
+operation('accounts','Linux','EnsureAuthorizedKeys','Manage SSH public keys for a user.',
+`scope.EnsureAuthorizedKeys("reporter", "reporting",
+    "/home/reporter", publicKeys, exclusive: false);`,
+'Supply publicKeys as a list of bare public key strings. The default replaces the entire file. This example retains existing keys and adds missing entries. Use a session that trusts the full path.');
+operation('accounts','Linux','EnsureSudoersRule','Validate and publish a sudoers rule.',
+`scope.EnsureSudoersRule("reporter",
+    "reporter ALL=(root) /usr/bin/true");`,
+'Gantry writes a dedicated file under /etc/sudoers.d. The visudo check validates syntax. Review the permissions separately and keep an independent administrative session available.');
+operation('accounts','Linux','EnsureCronJob','Schedule a command for a named user.',
+`scope.EnsureCronJob("report_check", "15 3 * * *",
+    "reporter", "/usr/bin/true");`,
+'The example runs daily at 03:15 on a target with cron. Replace the test command with the actual job. Standard cron rules for percent signs apply.');
+operation('accounts','Linux','EnsureSystemdTimer','Manage a systemd timer and its paired service.',
+`scope.EnsureSystemdTimer("report_check", "/usr/bin/true", "daily");`,
+'The timer owns both unit files. The oneshot service uses the system manager default identity. Removing the timer does not interrupt a service that is already running.');
+operation('containers','Docker','EnsureComposeStack','Manage a Docker Compose project.',
+`scope.EnsureComposeStack("/opt/myapp/compose.yaml",
+    projectName: "myapp", wait: true,
+    waitTimeout: TimeSpan.FromMinutes(2));`,
+'Install Docker with the Compose v2 plugin on the target. Running is the default. Stopped keeps containers, while Absent removes the stack. Pass recreateOnChange to recreate containers after a managed configuration change.');
+const recipes = {
+  'reload-nginx': {
+    name:'Reload Nginx after a configuration change', module:'Core', platform:'Linux',
+    summary:'Use a file change to trigger a systemd reload.',
+    setup:'Start with an installed Nginx service whose main configuration includes /etc/nginx/conf.d/*.conf in its http block. Review the directive for conflicts before applying it.',
+    example:`var config = scope.WriteFile(
+    scope.Platform.Linux("/etc/nginx/conf.d/uploads.conf"),
+    "client_max_body_size 16m;\\n"u8.ToArray(),
+    backup: true);
+
+scope.ServiceEnsure(
+    scope.Platform.Linux(new SystemdServiceSpec("nginx")),
+    reloadOnChange: [config]);`,
+    verify:'When Nginx is already running, a changed file causes one reload. A stopped service starts instead. Run plan again to check that the file matches and the service is running.',
+    related:['WriteFile','ServiceEnsure']
+  },
+  'upgrade-apt': {
+    name:'Upgrade an APT host', module:'Apt', platform:'Linux',
+    summary:'Reboot only when the target has a reboot marker.',
+    setup:'Use a Debian or Ubuntu target with package management privileges. Refresh the APT indexes before this run. Schedule a maintenance window for a possible reboot.',
+    example:`scope.EnsureAptSystemUpgrade(updateCache: false);
+var required = scope.ReadAptRebootRequired();
+scope.Reboot(ifChanged: [required]);`,
+    verify:'Plan simulates the upgrade with cached indexes. Apply checks the marker after the upgrade. A marker requests a reboot even if it was present before the upgrade.',
+    related:['EnsureAptSystemUpgrade','ReadAptRebootRequired','Reboot']
+  },
+  'windows-iis': {
+    name:'Install IIS on Windows Server', module:'Windows', platform:'Windows',
+    summary:'Check the feature result before requesting a reboot.',
+    setup:'Use an elevated Windows Server session with Server Manager available. Keep the reboot step outside a named session.',
+    example:`var web = scope.EnsureWindowsFeature(
+    new WindowsFeature("Web-Server")
+    {
+        IncludeManagementTools = true
+    });
+var required = scope.Compute(web,
+    result => new ChangeResult(result.RebootRequired));
+scope.Reboot(ifChanged: [required]);`,
+    verify:'The computed change requests a reboot only when Server Manager reports one may be required. Run plan again to check the installed feature.',
+    related:['EnsureWindowsFeature','Reboot']
+  }
+};
+const guides = {
+  ssh:['First Linux SSH plan','terminal','Connect to one Linux host and verify the starter pipeline.'],
+  inventory:['Inventory and overrides','layers','Select an environment and target, then trace the settings Gantry uses.'],
+  testing:['Test pipelines offline','check','Use Gantry.Testing to verify plans and changes against in-memory targets.'],
+  troubleshooting:['Troubleshooting','book','Diagnose host builds, target selection and SSH connections by error code.'],
+  quickstart:['Quick start','terminal','Install the CLI and inspect your first pipeline offline.'],
+  concepts:['Core concepts','book','Learn how targets, scopes and environments fit together.'],
+  compatibility:['Platform compatibility','layers','Compare controllers, target operating systems and module requirements.'],
+  recipes:['Recipes','recipe','See working examples for services, packages and Windows features.'],
+  migration:['Migrate from Ansible','migration','Move one play and its inventory into Gantry.']
+};
+const homeHeading = 'Infrastructure automation in C#';
+const homeIntro = 'Define the files, packages and services you want on Linux and Windows hosts. Check your pipeline locally, preview changes with a plan, then apply them to your targets.';
+const byName = name => operations.find(op => op.name === name);
+const badges = platforms => `<div class="platforms">${platforms.map(os => `<span class="os" title="${os}">${icon(os)}${os}</span>`).join('')}</div>`;
+const crumb = (section,title) => `<div class="crumb">${section}${icon('right')}<span>${title}</span></div>`;
+const links = items => `<div class="rows links">${items.map(([id,title,symbol,detail]) =>
+  `<a href="#${id}" class="link-box">${icon(symbol)}<div><strong>${title}</strong><small>${detail}</small></div>${icon('right')}</a>`).join('')}</div>`;
+const guideLinks = (...ids) => links(ids.map(id => [id,...guides[id]]));
+function home() {
+  const cards = ['concepts','ssh','inventory','testing','recipes','migration','compatibility','troubleshooting'].map(id => {
+    const [title,symbol,summary] = guides[id];
+    return `<a href="#${id}" class="guide-card">${icon(symbol)}
+      <div><strong>${title}</strong><small>${summary}</small></div>${icon('right')}</a>`;
+  }).join('');
+  return `<div class="home-hero">
+      <div>
+        <h1>${homeHeading}</h1>
+        <p class="lead">${homeIntro}</p>
+        <div class="home-actions">
+          <a class="home-action primary" href="#quickstart">${icon('terminal')}Quick start</a>
+          <a class="home-action" href="#operations">Browse operations${icon('right')}</a>
+        </div>
+      </div>
+      <div class="home-illustration">${$('#drawing').innerHTML}</div>
+    </div>
+    <section class="home-guides" aria-labelledby="guides-heading">
+      <h2 id="guides-heading">Guides</h2>
+      <div class="guide-grid">${cards}</div>
+    </section>`;
+}
+function code(source, label='C#') {
+  const pattern = /(@"[^"\n]*"|"(?:\\.|[^"\\])*")|(\b(?:new|var|using|static|class|public|true|false|null)\b)|(\b\w+(?=\())/g;
+  const content = label === 'C#' ? escapeText(source).replace(pattern, (token,str,kw) =>
+    `<span class="${str ? 'str' : kw ? 'kw' : 'fn'}">${token}</span>`) : escapeText(source);
+  return `<div class="code"><div class="code-top">${label}<button class="tool copy">${icon('copy')}Copy</button></div><pre tabindex="0"><code>${content}</code></pre></div>`;
+}
+const shell = source => code(source,'Terminal');
+function table(headers, rows) {
+  return `<div class="table-wrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(cell=>`<td>${cell}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+}
+function guide(id) {
+  const [name,,summary] = guides[id];
+  const body = {
+    ssh: () => `<h2>Verify the server's host key</h2>
+      <p>Start in the solution created in <a href="#quickstart">Quick start</a>. Use a test Linux host with an unprivileged SSH account that already authorizes your public key. From a trusted server console, get the SHA-256 fingerprint of the host key SSH presents. For Ed25519, run the following command and copy the <code>SHA256:</code> value.</p>
+      ${shell('ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub')}
+      <h2>Configure one target</h2>
+      <p>Replace <code>projects/example/envs/dev.yaml</code> with the following inventory. Substitute the host's address, IP, fully qualified domain name, login and verified fingerprint. Add <code>port</code> to the target if SSH uses a port other than 22.</p>
+      ${code(`targets:
+  - id: example-01
+    address: 192.0.2.10
+    os: linux
+    user: deploy
+    elevate: false
+    groups: [example]
+    variables:
+      ip: 192.0.2.10
+      fqdn: example-01.example.com
+      sshHostKeySha256: "SHA256:..."`, 'YAML')}
+      <p><code>groups: [example]</code> matches the starter pipeline's scope. <code>elevate: false</code> keeps this target unprivileged even if its environment enables sudo.</p>
+      <h2>Check and plan</h2>
+      <p>Run these commands from the solution root. Set the private key path to a controller key that the default transport can load without a passphrase. Keep the private key on the controller and restrict its permissions to your account.</p>
+      ${shell(`gantry check example --env dev --target example-01
+gantry show example --env dev --target example-01
+GANTRY_SSH_PRIVATE_KEY="$HOME/.ssh/gantry_ed25519" \\
+  gantry plan example --env dev --target example-01`)}
+      <p>Check and show validate and inspect the pipeline locally. Plan opens the SSH session and runs <a href="#ReadExec">ReadExec</a>. Look for <code>Check hostname ok</code> and the server's hostname.</p>
+      ${guideLinks('inventory','troubleshooting')}`,
+    inventory: () => `<h2>Select an environment and target</h2>
+      <p>Gantry uses <code>--env</code> first, then <code>GANTRY_ENV</code>. With neither set, <code>--target</code> must match targets in exactly one environment. With no filter, Gantry uses <code>defaultEnvironment</code> or the only loaded environment.</p>
+      <p><code>--target</code> matches target IDs and connection addresses without case sensitivity. Quote globs to prevent shell expansion. The pipeline's scopes still select from the filtered inventory.</p>
+      ${shell(`gantry show example --env dev --target 'example-*'
+gantry check example --env dev --target example-01 --explain`)}
+      <h2>Choose where to override a value</h2>
+      <p>Later layers override earlier layers for the same input or variable. Gantry merges target entries by ID. An environment's <code>name</code> selects it at the CLI. The overlay filename follows the inventory filename stem, so <code>environments/dev.yaml</code> still uses <code>envs/dev.yaml</code> if the environment is named <code>staging</code>.</p>
+      ${table(['Layer','Starter solution file','Use it for'],[
+        ['Solution defaults','<code>gantry.solution.yaml</code>','Shared input values under <code>defaults</code>'],
+        ['Environment','<code>environments/dev.yaml</code>','Shared inventory, <code>inputs</code>, <code>defaultUser</code> and <code>defaultElevate</code>'],
+        ['Project','<code>projects/example/config.yaml</code>','Inputs and target settings shared across environments for this project'],
+        ['Project environment','<code>projects/example/envs/dev.yaml</code>','Inputs and target settings for this project in dev']
+      ])}
+      <p>For example, add this top-level entry to <code>projects/example/envs/dev.yaml</code> alongside <code>targets</code>. It overrides the starter environment's <code>dnsDomain: dev.local</code> for the example project. Use a target's <code>user</code> and <code>elevate</code> fields for host-specific connection overrides.</p>
+      ${code(`inputs:
+  dnsDomain: lab.example.com`, 'YAML')}
+      <p>Rerun <code>gantry check example --env dev --explain</code> to see the winning value and its file and line. Run <code>gantry check --all</code> to validate every registered pipeline in every loaded environment. For a protected environment, pass <code>--env</code> explicitly on apply, even if <code>GANTRY_ENV</code> is set.</p>
+      ${guideLinks('ssh','concepts','troubleshooting')}`,
+    testing: () => `<h2>Set up an xUnit project</h2>
+      <p>From the starter solution root, create a test project that references <code>Gantry.Testing</code>. The fixture runs the real engine with in-memory targets and can supply fake secrets.</p>
+      ${shell(`dotnet new xunit --framework net11.0 -o PipelineTests
+dotnet add PipelineTests/PipelineTests.csproj package Gantry.Testing`)}
+      <p>Add this item group to <code>PipelineTests/PipelineTests.csproj</code> so the tests compile the same pipelines and modules as the file-based host. Keep <code>gantry.cs</code> outside the test project. For a conventional pipeline project, add a project reference and expose its pipeline factory to the tests.</p>
+      ${code(`<ItemGroup>
+  <Compile Include="../projects/**/*.cs" />
+  <Compile Include="../modules/**/*.cs" />
+</ItemGroup>`, 'XML')}
+      <h2>Exercise the starter pipeline</h2>
+      <p>Save this test as <code>PipelineTests/ExampleTests.cs</code>. The fixture gives the target the <code>example</code> group and supplies the expected result for the hostname probe.</p>
+      ${code(`using Gantry.Core.Abstractions;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+using Gantry.Testing;
+using Xunit;
+
+public class ExampleTests
+{
+    [Fact]
+    public async Task HostnameProbeSucceeds()
+    {
+        var host = new TargetHost("example-01", "192.0.2.10", TargetOs.Linux)
+        {
+            Groups = ["example"]
+        };
+        var fixture = new PipelineFixture().WithTarget(host, target =>
+            target.WithCommandResponse("hostname", new CommandResult(0, "example-01", "")));
+
+        var plan = await fixture.PlanAsync(ExampleProject.Build());
+        plan.AssertSucceeded()
+            .AssertStep(host.Id, "Check hostname", PlanDisposition.NoChange);
+
+        var apply = await fixture.ApplyAsync(ExampleProject.Build());
+        apply.AssertSucceeded();
+        fixture.Target(host.Id).AssertCommandInvoked("hostname", count: 3);
+    }
+}`)}
+      ${shell('dotnet test PipelineTests')}
+      <p>The three invocations come from the explicit plan, apply's preflight plan and the apply itself. NuGet restore can require network access. The test run needs no target connection.</p>
+      <h2>Verify a write and a second apply</h2>
+      <p>Seed a target with <code>WithFile</code> or <code>WithService</code>. Assert the proposed change with <code>plan.AssertChanged(targetId, stepName)</code> and verify the final state with <code>AssertFile</code> or <code>AssertService</code>. Use <code>AssertIdempotentAsync</code> to apply twice and require the second apply to succeed without changes or recoveries. Await fixture runs in sequence because they share target state and command history.</p>
+      <p>Call <code>AssertSucceeded()</code> on each result. A shell command without a registered response or built-in simulation fails the run. Use <code>WithInput</code> and pass the factory itself when it accepts an input dictionary. Use <code>WithSecret</code> with a fake value and the pipeline's matching <code>SecretRef</code>, including its version.</p>
+      ${guideLinks('ssh','recipes')}`,
+    troubleshooting: () => `<h2>Gantry cannot build the host or load YAML</h2>
+      <p>If the host fails to build, start on the controller. Check that the .NET 11 SDK is available and build the starter host directly to see compiler or restore output.</p>
+      ${shell(`dotnet --list-sdks
+dotnet build gantry.cs`)}
+      <p>For <code>SOLUTION_NOT_FOUND</code>, run from the solution root or pass <code>--solution /path/to/gantry.solution.yaml</code>. For <code>YAML_INVALID</code>, fix the file and line in the diagnostic and rerun <code>gantry check example --env dev --explain</code>. Use <code>--json</code> for structured diagnostics.</p>
+      <h2>The wrong hosts match</h2>
+      ${table(['Code','What to check'],[
+        ['<code>TARGET_AMBIGUOUS</code>','The filter matches more than one environment. Pass <code>--env dev</code>.'],
+        ['<code>TARGET_NO_MATCH</code> or <code>TARGET_FILTER_EMPTY</code>','Verify the target ID or address in the selected inventory. Quote globs and supply a nonempty pattern.'],
+        ['<code>TARGET_FILTER_NO_PIPELINE_MATCH</code> or <code>SELECTOR_EMPTY</code>','Compare the scope selector with the target groups. The starter scope expects <code>example</code>.'],
+        ['<code>ENVIRONMENT_PROTECTED</code>','Review a plan for the protected environment and pass its name explicitly with <code>--env</code> on apply.']
+      ])}
+      <p>Run <code>gantry show example --env dev</code> without a target filter to inspect the available targets and the scope's execution tree.</p>
+      <h2>Check passes but the plan cannot connect</h2>
+      <p><code>TARGET_CONNECTION</code> can cover network reachability, authentication, host key verification or shell startup. Test the same address, port, user and private key with OpenSSH. This command requires the independently verified server key in OpenSSH's <code>known_hosts</code>. Gantry uses its own fingerprint pin.</p>
+      ${shell(`test -r "$HOME/.ssh/gantry_ed25519"
+ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
+  -i "$HOME/.ssh/gantry_ed25519" -p 22 deploy@192.0.2.10 'hostname'`)}
+      <p>Use your actual connection details. If OpenSSH reports a timeout or refusal, check the route, port and SSH listener. For <code>Permission denied (publickey)</code>, verify that the account authorizes the public key for the specified identity. If Gantry still fails, confirm that it can load the private key without a passphrase and that <code>sshHostKeySha256</code> matches the fingerprint from a trusted console.</p>
+      <p><code>ELEVATION_REQUIRED</code> means the session could not verify elevation. Linux SSH can also report <code>TARGET_CONNECTION</code> when sudo fails during shell startup. For the starter probe, set <code>elevate: false</code>. If your pipeline requires elevation, test <code>sudo -n -- sh -c 'id -u'</code> as the deployment account in a session without a TTY. It must return <code>0</code> with no password prompt.</p>
+      ${guideLinks('ssh','inventory','testing')}`,
+    quickstart: () => `<h2>Install Gantry</h2>
+      <p>Install the .NET 11 SDK on the controller. Use the .NET global tool to run Gantry in your terminal.</p>
+      ${shell('dotnet tool install -g Gantry.Cli\ngantry --version')}
+      <p>These guides follow the main branch. Version 0.4.0 includes the starter commands, but its generated pipeline selects every target. Keep the starter inventory isolated and use an explicit target filter for the first plan.</p><h2>Create a solution</h2><p>Gantry creates a C# host, an example project, a reusable module and two environments. The first pipeline command builds the host and restores NuGet packages.</p>
+      <p>Use <code>list</code>, <code>show</code> and <code>check</code> for local inspection. Run them only in solutions you trust because Gantry can build and execute the solution's C# host on your controller.</p>
+      ${shell('gantry init my-automation\ncd my-automation\ngantry list\ngantry show example\ngantry check example --explain')}
+      <p>Look for the hostname probe in the execution tree. The check explains which configuration files supplied the values.</p>
+      <h2>Choose your next step</h2><p>For your first SSH plan, use an unprivileged login and pin the server's verified SHA-256 host key fingerprint. To keep working offline, use an in-memory target.</p>${guideLinks('ssh','testing','concepts')}`,
+    concepts: () => `<h2>Describe a pipeline</h2><p>The controller builds a C# pipeline. A scope selects targets and declares the steps each target runs. A session gives those steps a shared shell. Gantry runs on the controller, so you do not install it on targets.</p>
+      ${code(`var pipeline = PipelineBuilder.Build("example", pipeline =>
+    pipeline.Scope(new GroupSelector("example"), scope =>
+        scope.ReadExec(new ShellCommand("hostname"))));`)}
+      <p>Import <code>Gantry.Core.Dsl</code> and <code>Gantry.Core.Ir</code>. Operations return references to results. Use <code>scope.Compute</code> to read them in a later step.</p>
+      <h2>Resolve configuration</h2><p>Later layers override earlier values. Use <code>gantry check example --explain</code> to locate the source of each input.</p>
+      ${table(['Layer','Example file'],[['Solution defaults','gantry.solution.yaml'],['Environment','environments/dev.yaml'],['Project','projects/example/config.yaml'],['Project environment','projects/example/envs/dev.yaml']])}
+      <h2>Check, plan and apply</h2><p>Check validates the pipeline and inventory locally. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility')}`,
+    compatibility: () => `<h2>Controllers and targets</h2><p>Standalone installers cover Linux x64, macOS arm64 and Windows x64 controllers. Building the generated host requires the .NET 11 SDK. Gantry targets Linux and Windows.</p>
+      ${table(['Transport','Linux target','Windows target'],[['SSH','POSIX sh','pwsh and SFTP'],['WinRM','Unsupported','Windows PowerShell over HTTPS']])}
+      <p>SSH is the default transport. Register <code>Gantry.Transport.WinRm</code> for direct Windows connections. WinRM requires an HTTPS listener and limits individual file transfers to 47 MiB.</p>
+      <h2>Operation requirements</h2>
+      ${table(['Area','Linux','Windows'],[
+        ['File publication','GNU coreutils, Bash and flock','NTFS'],
+        ['Services','systemd','Windows services, without reload'],
+        ['APT','Debian or Ubuntu','Unsupported'],
+        ['Accounts and jobs','Linux account tools, cron or systemd','Unsupported'],
+        ['Windows packages and features','Unsupported','MSI or EXE, Server Manager or DISM'],
+        ['Compose','Compose v2','Compose v2']
+      ])}
+      <h2>Select a target path</h2><p>Use a platform profile to supply both values for a mixed scope. A Linux-only profile requires a scope that selects Linux targets.</p>
+      ${code(byName('EnsureDirectory').example)}${guideLinks('recipes')}`,
+    recipes: () => `<p>Each recipe runs inside a target scope. Select a group with the required operating system and permissions.</p>${links(Object.entries(recipes).map(([id,r])=>[id,r.name,'recipe',r.platform+' · '+r.summary]))}`,
+    migration: () => `<h2>Map the playbook</h2><p>Start with a play that manages a single service. Keep the existing Ansible tasks paused on your test host while Gantry manages the same files.</p>
+      ${table(['Ansible','Gantry'],[['Playbook','A named C# pipeline'],['Inventory and host_vars','Project environment targets and variables'],['hosts: web','A scope with <code>new GroupSelector("web")</code>'],['Role','A reusable C# module'],['copy','<a href="#WriteFile">WriteFile</a> for known content'],['notify and a handler','A change reference passed to <a href="#ServiceEnsure">ServiceEnsure</a>']])}
+      <h2>1. Create a test inventory</h2><p>In a <a href="#quickstart">starter solution</a>, run <code>gantry new project web</code>. Replace the inventory in <code>projects/web/envs/dev.yaml</code>. Use the address of a test host with systemd and an installed myapp service.</p>
+      ${code('targets:\n  - id: web-01\n    address: 192.0.2.20\n    os: linux\n    elevate: true\n    groups: [web]\n    variables:\n      ip: 192.0.2.20\n      fqdn: web-01.example.test\n      sshHostKeySha256: "SHA256:..."', 'YAML')}
+      <h2>2. Replace the task and handler</h2><p>In <code>projects/web/pipeline.cs</code>, add <code>using Gantry.Core.Platform;</code>. Replace the generated scope callback with this lambda. The handler runs only if the file changes. It restarts a running service or starts a stopped one. Plan defers the condition until the write result is available.</p>
+      ${code(`scope =>
+{
+    scope.EnsureDirectory(scope.Platform.Linux("/etc/myapp"));
+    var config = scope.WriteFile(
+        scope.Platform.Linux("/etc/myapp/config.json"),
+        "{}"u8.ToArray(), backup: true);
+    scope.When(scope.Compute(config, result => result.Changed), handler =>
+        handler.ServiceEnsure(
+            handler.Platform.Linux(new SystemdServiceSpec("myapp")),
+            restartOnChange: [config]));
+}`)}
+      <h2>3. Verify one host</h2><p>Set the address, IP, hostname and example JSON. Configure the SSH identity and pin the server fingerprint obtained through a trusted channel. Confirm the login account can use sudo for this deployment. Check the target group, file diff and service action before applying.</p>
+      ${shell('gantry check web --env dev --explain\ngantry plan web --env dev --target web-01')}
+      <p>Review the target before running apply. Some versions start without a confirmation prompt. After review, run <code>gantry apply web --env dev --target web-01</code>. Repeat the plan and confirm that the file and service match before moving more hosts.</p>${guideLinks('recipes')}`
+  };
+  return `<article>${crumb(id==='compatibility'?'Reference': ['quickstart','concepts'].includes(id)?'Get started':'Guides',name)}<h1>${name}</h1><p class="lead">${summary}</p>${body[id]()}</article>`;
+}
+function detail(item) {
+  const isRecipe = !!item.related;
+  const parent = isRecipe ? '<a href="#recipes">Recipes</a>' : '<a href="#operations">Operations</a>';
+  const pkg = item.module==='Core' ? '' : 'Gantry.Modules.'+item.module;
+  const related = isRecipe ? item.related.map(byName) : operations.filter(op=>op.group===item.group && op!==item).slice(0,3);
+  const title = isRecipe ? 'Guide' : groups[item.group][0];
+  return `<article>${crumb(parent,title)}<h1>${item.name}</h1><p class="lead">${item.summary}</p>
+    ${badges(item.platforms || [item.platform])}
+    ${item.setup?`<p>${item.setup}</p>`:''}
+    ${pkg?`<p>Add the module to your host and import <code>${pkg}</code> in the pipeline.</p>${shell('gantry add '+pkg)}`:''}
+    <h2>Example</h2><p>Use this inside a <code>scope</code> callback for the platform shown in the example. Import the Dsl, Ir, Model and Platform namespaces under <code>Gantry.Core</code>.</p>
+    ${code(item.example)}
+    <h2>${isRecipe?'Verify the result':'Usage'}</h2><p>${item.usage || item.verify}</p>
+    ${isRecipe?'':`<p>The <code>${item.name}</code> call returns <code>ValueRef&lt;${escapeText(item.result)}&gt;</code>.</p>`}
+    ${related.length?`<h2>Related operations</h2>${links(related.map(op=>[op.name,op.name,groups[op.group][1],op.summary]))}`:guideLinks('compatibility')}
+    </article>`;
+}
+const main = $('main');
+const nav = $('nav');
+const dialog = $('dialog');
+const query = $('#query');
+const sectionIds = Object.keys(groups);
+const match = (text,q) => q.toLowerCase().trim().split(/\s+/).every(word => text.toLowerCase().includes(word));
+const keywords = op => [op.name,op.summary,op.module,op.platforms.join(' '),groups[op.group][0],op.usage,op.example].join(' ');
+let lastSearch = '', lastPlatform = '';
+function filter() {
+  const term = $('#filter').value;
+  const os = $('#platform').value;
+  const results = operations.filter(op=>(!os || op.platforms.includes(os)) && match([op.name,op.summary,op.module,groups[op.group][0],...op.platforms].join(" "),term));
+  lastSearch = term;
+  lastPlatform = os;
+  $('#total').textContent = results.length+' operations';
+  $('#list').innerHTML = sectionIds.map(id=>{
+    const ops = results.filter(op=>op.group===id);
+    const [label,symbol] = groups[id];
+    return ops.length ? `<section class="group" id="group-${id}">
+      <div class="group-title">${icon(symbol)}<h2>${label}</h2><span class="count">${ops.length}</span></div>
+      <div class="rows">${ops.map(op=>`<a class="row" href="#${op.name}"><code>${op.name}</code><span class="desc">${op.summary}</span>${badges(op.platforms)}${icon('right')}</a>`).join('')}</div>
+    </section>` : '';
+  }).join('') || '<div class="empty">No operations match your filters.<br><button class="reset">Clear filters</button></div>';
+}
+function reference(restore) {
+  main.innerHTML = `${crumb('Reference','Operations')}
+    <div class="hero"><h1>Operation reference</h1>
+      <p class="lead">Browse ${operations.length} operations for Linux and Windows. Select an operation to see how to use it in a C# pipeline.</p>
+      ${$('#drawing').innerHTML}
+    </div>
+    <div class="filters">
+      <label class="search">${icon('search')}<input type="search" id="filter" aria-label="Filter operations" placeholder="Filter operations..." autocomplete="off"></label>
+      <label class="select search">${icon('layers')}<select id="platform" aria-label="Target platform"><option value="">All platforms</option><option>Linux</option><option>Windows</option></select>${icon('down')}</label>
+    </div>
+    <span id="total" class="visually-hidden" role="status"></span><div id="list"></div>`;
+  if(restore) {
+    $('#filter').value = lastSearch;
+    $('#platform').value = lastPlatform;
+  }
+  $('#filter').oninput = $('#platform').onchange = filter;
+  filter();
+}
+function menu(open) {
+  document.body.classList.toggle('expanded',open);
+  main.inert = open;
+  $('#menu').setAttribute('aria-expanded',open);
+  if(open) nav.querySelector('a').focus();
+}
+function navigate({restore=false,moveFocus=true}={}) {
+  const route=location.hash.slice(1);
+  const op = byName(route);
+  const recipe = Object.hasOwn(recipes,route) && recipes[route];
+  const page = !route || route==='home' ? 'home' :
+    Object.hasOwn(guides,route) ? route : recipe ? 'recipes' : 'operations';
+  const category = op?.group || (sectionIds.includes(route) ? route : '');
+  const active = yes=>yes?'aria-current="page"':'';
+  const navItem = id=>`<a href="#${id}" class="nav-item" ${active(page===id)}>${icon(guides[id][1])}${guides[id][0]}</a>`;
+  menu(false);
+  nav.innerHTML = `<div class="nav-label">Get started</div>
+    <a class="nav-item" href="#home" ${active(page==='home')}>${icon('home')}Overview</a>
+    ${navItem('quickstart')}${navItem('concepts')}
+    <div class="nav-label">Reference</div>
+    <a class="nav-item" href="#operations" ${active(page==='operations')}>${icon('grid')}Operations</a>
+    <div class="subnav">${sectionIds.map(id=>`<a href="#${id}" ${active(id===category)}>${groups[id][0]}<small>${operations.filter(op=>op.group===id).length}</small></a>`).join('')}</div>
+    ${navItem('compatibility')}
+    <div class="nav-label">Guides</div>${navItem('ssh')}${navItem('inventory')}${navItem('testing')}${navItem('recipes')}${navItem('migration')}${navItem('troubleshooting')}`;
+  if(page==='home') main.innerHTML = home();
+  else if(op || recipe) main.innerHTML = detail(op || recipe);
+  else if(page==='operations') reference(restore);
+  else main.innerHTML = guide(page);
+  main.insertAdjacentHTML('beforeend', '<footer style="margin-top:32px;padding:18px 0;border-top:1px solid var(--line);font-size:13px;color:var(--dim)">These docs follow <a style="text-decoration:underline" href="https://github.com/PatrickMatthiesen/Gantry/tree/main">main</a>. Some operations require a newer build than the <a style="text-decoration:underline" href="https://github.com/PatrickMatthiesen/Gantry/releases/latest">latest release</a>.</footer>');
+  document.title = $('h1').textContent+' | Gantry Docs';
+  if(moveFocus) main.focus({preventScroll:true});
+  if(category && !op && $('#group-'+category)) $('#group-'+category).scrollIntoView();
+  else window.scrollTo(0,0);
+}
+const searchIndex = [
+  {id:'home',name:'Overview',symbol:'home',section:'Get started',text:homeHeading+' '+homeIntro},
+  {id:'operations',name:'Operation reference',symbol:'grid',section:'Reference',text:'All operations'},
+  ...Object.entries(guides).map(([id,[name,symbol]])=>{
+    const el = document.createElement('div');
+    el.innerHTML = guide(id);
+    return {id,name,symbol,section:'Documentation',text:el.textContent};
+  }),
+  ...Object.entries(recipes).map(([id,r])=>({id,name:r.name,symbol:'recipe',section:'Recipe',text:Object.values(r).join(' ')})),
+  ...operations.map(op=>({id:op.name,name:op.name,symbol:groups[op.group][1],section:groups[op.group][0],text:keywords(op)}))
+];
+let index;
+function selectHit(next,announce=false) {
+  const hits = [...document.querySelectorAll('#hits a')];
+  if(!hits.length) return;
+  index = (next+hits.length)%hits.length;
+  hits.forEach((a,i)=>a.classList.toggle('selected',i===index));
+  hits[index].scrollIntoView({block:'nearest'});
+  if(announce) $('#search-status').textContent = hits[index].textContent.trim();
+}
+function search() {
+  const term = query.value.trim().toLowerCase();
+  const rank = item=>item.name.toLowerCase().startsWith(term)?0:item.name.toLowerCase().includes(term)?1:2;
+  const matches = searchIndex.filter(item=>match(item.name+' '+item.text,term)).sort((a,b)=>rank(a)-rank(b));
+  $('#hits').innerHTML = matches.map(item=>`<a href="#${item.id}">${icon(item.symbol)}${item.name} <small>${item.section}</small></a>`).join('') || '<div class="empty">No matching pages. Try a different search.</div>';
+  selectHit(0);
+  $('#search-status').textContent = matches.length ? `${matches.length} search result${matches.length===1?'':'s'}` : 'No matching pages';
+}
+function openSearch() {
+  if(dialog.open) {
+    query.focus();
+    return;
+  }
+  menu(false);
+  query.value='';
+  dialog.showModal();
+  query.focus();
+  search();
+}
+query.oninput=search;
+$('#open-search').onclick=openSearch;
+dialog.querySelector('button').onclick=()=>dialog.close();
+dialog.onkeydown = event=>{
+  if(event.key==='Escape') { event.preventDefault(); dialog.close(); return; }
+  if(['ArrowDown','ArrowUp'].includes(event.key)) {
+    event.preventDefault();
+    query.focus();
+    selectHit(index+(event.key==='ArrowDown'?1:-1),true);
+  } else if(event.key==='Enter' && event.target===query) $('#hits .selected')?.click();
+};
+document.onkeydown = event=>{
+  if((event.ctrlKey||event.metaKey) && event.key.toLowerCase()==='k') {
+    event.preventDefault();
+    openSearch();
+  } else if(event.key==='Escape' && document.body.classList.contains('expanded')) {
+    menu(false);
+    $('#menu').focus();
+  } else if(event.key==='/' && !dialog.open && !event.target.matches('input,select')) {
+    event.preventDefault();
+    openSearch();
+  }
+};
+$('#menu').onclick=()=>menu(!document.body.classList.contains('expanded'));
+$('#shade').onclick=()=>{
+  menu(false);
+  $('#menu').focus();
+};
+matchMedia('(max-width:900px)').onchange=()=>menu(false);
+function theme(dark) {
+  document.documentElement.classList.toggle('dark',dark);
+  $('#theme').innerHTML=icon(dark?'sun':'moon');
+  $('#theme').setAttribute('aria-label',dark?'Use light theme':'Use dark theme');
+}
+theme(matchMedia('(prefers-color-scheme: dark)').matches);
+$('#theme').onclick=()=>theme(!document.documentElement.classList.contains('dark'));
+
+async function copy(button) {
+  const source = button.closest('.code').querySelector('code');
+  let done = false;
+  try {
+    await navigator.clipboard.writeText(source.textContent);
+    done = true;
+  } catch {
+    const selection = getSelection();
+    selection.selectAllChildren(source);
+    try { done = document.execCommand('copy'); } catch {}
+    if(done) selection.removeAllRanges();
+  }
+  button.innerHTML=done ? icon('check')+'Copied' : 'Select and copy';
+  setTimeout(()=>button.innerHTML=icon('copy')+'Copy',1800);
+}
+document.addEventListener('click',event=>{
+  const link=event.target.closest('a[href^="#"]');
+  if(event.target===dialog || link && dialog.open) dialog.close();
+  if(link && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    if(link.classList.contains('skip-link')) {
+      menu(false);
+      main.scrollIntoView();
+      main.focus({preventScroll:true});
+      return;
+    }
+    if(link.hash!==location.hash) history.pushState({},'',link.hash);
+    navigate();
+  }
+  const button=event.target.closest('.copy');
+  if(button) copy(button);
+  if(event.target.closest('.reset')) reference(false);
+});
+window.addEventListener('popstate',()=>navigate({restore:true}));
+navigate({moveFocus:false});
+</script>
+</body>
+</html>
