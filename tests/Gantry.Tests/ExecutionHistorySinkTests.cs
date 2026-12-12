@@ -1,0 +1,170 @@
+using System.Net;
+using System.Text.Json;
+using Gantry.Cli;
+using Xunit;
+
+namespace Gantry.Tests;
+
+[Collection(nameof(CliV02Tests))]
+public sealed class ExecutionHistorySinkTests : IDisposable
+{
+    private const string BearerVariable = "GANTRY_HISTORY_BEARER_TOKEN";
+    private const string SplunkVariable = "GANTRY_HISTORY_SPLUNK_TOKEN";
+    private const string Endpoint = "https://collector.example.test/services/collector/event";
+    private readonly string? _previousBearer = Environment.GetEnvironmentVariable(BearerVariable);
+    private readonly string? _previousSplunk = Environment.GetEnvironmentVariable(SplunkVariable);
+    private readonly TextWriter _previousError = Console.Error;
+    private readonly StringWriter _error = new();
+
+    public ExecutionHistorySinkTests()
+    {
+        Environment.SetEnvironmentVariable(BearerVariable, null);
+        Environment.SetEnvironmentVariable(SplunkVariable, null);
+        Console.SetError(_error);
+    }
+
+    [Fact]
+    public async Task ConcurrentJsonlAppendsKeepCompleteRecords()
+    {
+        var directory = Directory.CreateTempSubdirectory("gantry-history-jsonl-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "nested", "runs.jsonl");
+            var indexes = Enumerable.Range(0, 8).ToArray();
+            var details = new string('a', 8192);
+            await Task.WhenAll(indexes.Select(index => Task.Run(() =>
+                ExecutionHistorySinks.AppendAsync(path, new { Index = index, Details = details }))));
+
+            var logged = File.ReadLines(path).Select(line =>
+            {
+                using var record = JsonDocument.Parse(line);
+                Assert.Equal(details, record.RootElement.GetProperty("details").GetString());
+                return record.RootElement.GetProperty("index").GetInt32();
+            });
+            Assert.Equal(indexes, logged.Order());
+            Assert.Empty(_error.ToString());
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, null, null)]
+    [InlineData(false, "Bearer", "bearer-token")]
+    [InlineData(true, "Splunk", "splunk-token")]
+    public async Task PostsTheRecordWithTheConfiguredFormatAndAuthentication(bool splunk, string? scheme, string? token)
+    {
+        Environment.SetEnvironmentVariable(splunk ? SplunkVariable : BearerVariable, token);
+        Environment.SetEnvironmentVariable(splunk ? BearerVariable : SplunkVariable, "other-sink-token");
+        using var handler = new FakeHandler(async (request, cancellationToken) =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal(Endpoint, request.RequestUri!.AbsoluteUri);
+            Assert.Equal(scheme, request.Headers.Authorization?.Scheme);
+            Assert.Equal(token, request.Headers.Authorization?.Parameter);
+            Assert.Equal("application/json", request.Content!.Headers.ContentType?.MediaType);
+            var body = await request.Content.ReadAsStringAsync(cancellationToken);
+            using var document = JsonDocument.Parse(body);
+            var record = splunk ? document.RootElement.GetProperty("event") : document.RootElement;
+            Assert.Equal(1, record.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal("plan", record.GetProperty("phase").GetString());
+            Assert.DoesNotContain("-token", body);
+            return new HttpResponseMessage(HttpStatusCode.OK);
+        });
+
+        await ExecutionHistorySinks.PostAsync(Endpoint, new { SchemaVersion = 1, Phase = "plan" }, splunk, handler);
+
+        Assert.Equal(1, handler.Requests);
+        Assert.Empty(_error.ToString());
+    }
+
+    [Theory]
+    [InlineData("http://collector.example.test/")]
+    [InlineData("https://user:private-password@collector.example.test/")]
+    [InlineData("https://collector.example.test/?token=private-query")]
+    [InlineData("https://collector.example.test/#private-fragment")]
+    [InlineData("/private-relative-path")]
+    public async Task RejectsUnsafeEndpointsWithoutSending(string url)
+    {
+        using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+
+        await ExecutionHistorySinks.PostAsync(url, new { Phase = "plan" }, splunk: false, handler);
+
+        Assert.Equal(0, handler.Requests);
+        Assert.Contains("could not send execution history", _error.ToString());
+        Assert.DoesNotContain(url, _error.ToString());
+    }
+
+    [Fact]
+    public async Task MissingOrInvalidCredentialsDoNotTriggerRequests()
+    {
+        using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+
+        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: true, handler);
+        Environment.SetEnvironmentVariable(BearerVariable, "invalid\r\nAuthorization: private-value");
+        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: false, handler);
+        await ExecutionHistorySinks.PostAsync(null, new { Phase = "plan" }, splunk: false, handler);
+
+        Assert.Equal(0, handler.Requests);
+        Assert.Contains("could not send execution history to Splunk HEC", _error.ToString());
+        Assert.Contains("could not send execution history to the HTTPS sink", _error.ToString());
+        Assert.DoesNotContain("private-value", _error.ToString());
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.TemporaryRedirect)]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    public async Task HttpFailureWarnsOnceAndOmitsResponseAndRequestDetails(HttpStatusCode status)
+    {
+        using var transport = ExecutionHistorySinks.CreateHttpHandler();
+        Assert.False(transport.AllowAutoRedirect);
+        using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(status)
+        {
+            Headers = { Location = new Uri("https://private-redirect.example.test/") },
+            Content = new StringContent("private-response")
+        }));
+
+        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "private-request" }, splunk: false, handler);
+
+        Assert.Equal(1, handler.Requests);
+        Assert.Equal("Gantry could not send execution history to the HTTPS sink. The exit code reflects the plan or apply result.",
+            _error.ToString().TrimEnd());
+    }
+
+    [Fact]
+    public async Task RequestTimeoutCancelsAStalledEndpoint()
+    {
+        using var handler = new FakeHandler(async (_, cancellationToken) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            throw new InvalidOperationException("The request should have timed out.");
+        });
+
+        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: false, handler)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, handler.Requests);
+        Assert.Contains("could not send execution history", _error.ToString());
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable(BearerVariable, _previousBearer);
+        Environment.SetEnvironmentVariable(SplunkVariable, _previousSplunk);
+        Console.SetError(_previousError);
+        _error.Dispose();
+    }
+
+    private sealed class FakeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            return send(request, cancellationToken);
+        }
+    }
+}

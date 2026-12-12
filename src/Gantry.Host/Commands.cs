@@ -61,6 +61,21 @@ internal class ExecutionOptions : PipelineOptions
     [CommandOption("--history-dir <PATH>")]
     [System.ComponentModel.Description("Save a sanitized JSON record of the run in this directory.")]
     public string? HistoryDirectory { get; init; }
+
+    [CommandOption("--history-jsonl <PATH>")]
+    [System.ComponentModel.Description("Append a sanitized JSON record of the run to this file.")]
+    public string? HistoryJsonl { get; init; }
+
+    [CommandOption("--history-https <URL>")]
+    [System.ComponentModel.Description("POST a sanitized JSON record of the run to this HTTPS endpoint.")]
+    public string? HistoryHttps { get; init; }
+
+    [CommandOption("--history-splunk <URL>")]
+    [System.ComponentModel.Description("POST a sanitized record of the run to this HTTPS Splunk HEC event endpoint.")]
+    public string? HistorySplunk { get; init; }
+
+    internal bool HasHistoryDestination => HistoryDirectory is not null || HistoryJsonl is not null ||
+        HistoryHttps is not null || HistorySplunk is not null;
 }
 
 internal sealed class PlanOptions : ExecutionOptions
@@ -167,8 +182,8 @@ internal sealed class CommandRuntime(
     public async Task<int> RunAsync(ExecutionPhase phase, PipelineOptions settings, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
-        var history = settings is ExecutionOptions { HistoryDirectory: { } directory }
-            ? new ExecutionHistory(directory, phase)
+        var history = settings is ExecutionOptions { HasHistoryDestination: true } execution
+            ? new ExecutionHistory(execution, phase)
             : null;
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
@@ -337,7 +352,8 @@ internal sealed class CommandRuntime(
         }
         finally
         {
-            history?.Write(stopwatch.Elapsed);
+            if (history is not null)
+                await history.WriteAsync(stopwatch.Elapsed);
         }
 
         int RenderFailure(Diagnostic diagnostic) => RenderDiagnostics([diagnostic]);

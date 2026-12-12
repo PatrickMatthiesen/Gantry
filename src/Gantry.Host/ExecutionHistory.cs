@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Globalization;
-using System.Security;
 using System.Text.Json;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
@@ -8,7 +7,7 @@ using Gantry.Secrets;
 
 namespace Gantry.Cli;
 
-internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
+internal sealed class ExecutionHistory(ExecutionOptions options, ExecutionPhase phase)
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -62,7 +61,19 @@ internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
         _exitCode = 130;
     }
 
-    public void Write(TimeSpan duration)
+    public async Task WriteAsync(TimeSpan duration)
+    {
+        var artifact = CreateArtifact(duration);
+        if (options.HistoryDirectory is { } directory)
+            WriteDirectory(directory, artifact);
+        if (options.HistoryJsonl is { } path)
+            await ExecutionHistorySinks.AppendAsync(path, artifact);
+        await Task.WhenAll(
+            ExecutionHistorySinks.PostAsync(options.HistoryHttps, artifact, splunk: false),
+            ExecutionHistorySinks.PostAsync(options.HistorySplunk, artifact, splunk: true));
+    }
+
+    private void WriteDirectory(string directory, object artifact)
     {
         string? temporary = null;
         try
@@ -74,21 +85,14 @@ internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
             using (var stream = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 temporary = stagingPath;
-                JsonSerializer.Serialize(stream, CreateArtifact(duration), JsonOptions);
+                JsonSerializer.Serialize(stream, artifact, JsonOptions);
             }
             File.Move(temporary, Path.Combine(destination, $"{name}.json"), overwrite: false);
             temporary = null;
         }
-        catch (Exception exception) when (IsWriteFailure(exception))
+        catch (Exception exception) when (ExecutionHistorySinks.IsWriteFailure(exception))
         {
-            try
-            {
-                Console.Error.WriteLine("Gantry could not save execution history. The exit code reflects the plan or apply result.");
-            }
-            catch (Exception outputError) when (outputError is IOException or ObjectDisposedException)
-            {
-                // A closed stderr cannot report the history failure.
-            }
+            ExecutionHistorySinks.Warn("Gantry could not save execution history.");
         }
         finally
         {
@@ -98,7 +102,7 @@ internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
                 {
                     File.Delete(temporary);
                 }
-                catch (Exception exception) when (IsWriteFailure(exception))
+                catch (Exception exception) when (ExecutionHistorySinks.IsWriteFailure(exception))
                 {
                     // The prior warning already reports the history failure.
                 }
@@ -150,7 +154,7 @@ internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
                 recovered = group.Count(entry => entry.Outcome == StepKind.Recovered),
                 errors = group.Count(entry => entry.Severity == DiagnosticSeverity.Error),
                 warnings = group.Count(entry => entry.Severity == DiagnosticSeverity.Warning)
-            })
+            }).ToArray()
     };
 
     private string? CleanIdentifier(string? value) => value switch
@@ -180,10 +184,6 @@ internal sealed class ExecutionHistory(string directory, ExecutionPhase phase)
         StepOutcome.Recovered => StepKind.Recovered,
         _ => null
     };
-
-    private static bool IsWriteFailure(Exception exception) =>
-        exception is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or
-            NotSupportedException or InvalidOperationException;
 
     private enum StepKind
     {

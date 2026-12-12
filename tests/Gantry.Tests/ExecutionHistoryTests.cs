@@ -64,6 +64,34 @@ public sealed class ExecutionHistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task JsonlAppendsTheSameRecordAsHistoryDirectory()
+    {
+        const string existing = "{\"existing\":true}";
+        var path = Path.Combine(_directory.FullName, "runs.jsonl");
+        File.WriteAllText(path, existing);
+
+        var plan = await RunAsync(["plan", "--history-jsonl", path, "--history-dir", _history]);
+        Assert.Equal(0, plan.ExitCode);
+        using var artifact = ReadArtifact();
+        var firstWrite = File.ReadAllText(path);
+
+        var apply = await RunAsync(["apply", "--yes", "--history-jsonl", path]);
+        Assert.Equal(0, apply.ExitCode);
+        Assert.Equal("new-config-private\n"u8.ToArray(), _first.Files[ConfigPath]);
+        Assert.StartsWith(firstWrite, File.ReadAllText(path));
+        var lines = File.ReadAllLines(path);
+        Assert.Equal(3, lines.Length);
+        Assert.Equal(existing, lines[0]);
+        using var planRecord = JsonDocument.Parse(lines[1]);
+        Assert.True(JsonElement.DeepEquals(artifact.RootElement, planRecord.RootElement));
+        using var applyRecord = JsonDocument.Parse(lines[2]);
+        Assert.Equal("apply", applyRecord.RootElement.GetProperty("phase").GetString());
+        Assert.DoesNotContain("private-input-value", lines[2]);
+        Assert.DoesNotContain("raw-command-text", lines[2]);
+        Assert.DoesNotContain("new-config-private", lines[2]);
+    }
+
+    [Fact]
     public async Task FailedPlanCountsItsFailedStepAndOmitsDiagnosticText()
     {
         var result = await RunAsync(["plan", "--target", "first", "--history-dir", _history],
@@ -162,6 +190,40 @@ public sealed class ExecutionHistoryTests : IDisposable
 
         Assert.Contains("could not save execution history", error.ToString());
         Assert.Equal("existing file", File.ReadAllText(_history));
+    }
+
+    [Fact]
+    public async Task SinkFailuresWarnWithoutLeakingDetailsAndPreserveHistoryAndApplyResult()
+    {
+        var path = Path.Combine(_directory.FullName, "private-log-directory");
+        Directory.CreateDirectory(path);
+        using var error = new StringWriter();
+        var previousError = Console.Error;
+        try
+        {
+            Console.SetError(error);
+            var result = await RunAsync(["apply", "--yes", "--history-dir", _history, "--history-jsonl", path,
+                "--history-https", "http://private-endpoint.example/runs",
+                "--history-splunk", "https://splunk.example/services/collector/event?token=private-query"]);
+            Assert.Equal(0, result.ExitCode);
+            Assert.True(result.Summary.GetProperty("succeeded").GetBoolean());
+            Assert.DoesNotContain("execution history", result.Output);
+            Assert.Equal("new-config-private\n"u8.ToArray(), _first.Files[ConfigPath]);
+            using var artifact = ReadArtifact();
+            Assert.Equal("succeeded", artifact.RootElement.GetProperty("outcome").GetString());
+        }
+        finally
+        {
+            Console.SetError(previousError);
+        }
+
+        var warnings = error.ToString();
+        Assert.Contains("append execution history to JSONL", warnings);
+        Assert.Contains("send execution history to the HTTPS sink", warnings);
+        Assert.Contains("send execution history to Splunk HEC", warnings);
+        Assert.DoesNotContain("private-log-directory", warnings);
+        Assert.DoesNotContain("private-endpoint", warnings);
+        Assert.DoesNotContain("private-query", warnings);
     }
 
     [Theory]
