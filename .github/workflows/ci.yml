@@ -28,3 +28,10 @@ jobs:
         with:
           global-json-file: global.json
       - run: dotnet test tests/Gantry.Tests
+      - name: Check standalone CLI packaging
+        if: runner.os == 'Linux'
+        run: |
+          dotnet publish src/Gantry.Cli -c Release -r linux-x64 --self-contained true \
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true \
+            -p:GantryStandaloneRelease=true -o "$RUNNER_TEMP/gantry-cli"
+          PATH="" "$RUNNER_TEMP/gantry-cli/gantry" --version

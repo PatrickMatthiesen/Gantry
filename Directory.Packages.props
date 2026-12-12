@@ -3,6 +3,7 @@
     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
   </PropertyGroup>
   <ItemGroup>
+    <PackageVersion Include="Fluid.Core" Version="3.0.1" />
     <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
     <PackageVersion Include="NuGet.Versioning" Version="8.0.0" />
     <PackageVersion Include="Spectre.Console" Version="0.57.2" />

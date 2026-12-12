@@ -20,10 +20,12 @@ internal static class ScaffoldCommands
             branch.AddCommand<NewProjectCommand>("project").WithDescription("Create and register a project.").WithData(runtime);
             branch.AddCommand<NewModuleCommand>("module").WithDescription("Create a reusable module.").WithData(runtime);
         });
-        config.AddCommand<AddPackageCommand>("add").WithDescription("Add or update a NuGet package in the solution host.")
+        config.AddCommand<AddCommand>("add").WithDescription("Add a project template or a NuGet package to the solution.")
+            .WithData(runtime);
+        config.AddCommand<TemplatesCommand>("templates").WithDescription("List available project templates.")
             .WithData(runtime);
 
-        if (args is ["init" or "new" or "add", ..] && args.Contains("--json", StringComparer.Ordinal))
+        if (args is ["init" or "new" or "add" or "templates", ..] && args.Contains("--json", StringComparer.Ordinal))
         {
             var command = args is ["new", "project" or "module", ..] ? $"new {args[1]}" : args[0];
             config.SetExceptionHandler((_, _) => runtime.Fail(command, true,
@@ -42,6 +44,10 @@ internal sealed class InitOptions : CommandSettings
 
     [CommandOption("--force")]
     public bool Force { get; init; }
+
+    [CommandOption("--template <TEMPLATES>")]
+    [System.ComponentModel.Description("Project template names, separated by commas or supplied with repeated options.")]
+    public string[] Templates { get; init; } = [];
 
     [CommandOption("--json")]
     public bool Json { get; init; }
@@ -62,13 +68,23 @@ internal sealed class NewModuleOptions : NewProjectOptions
     public bool Folder { get; init; }
 }
 
-internal sealed class AddPackageOptions : SolutionOptions
+internal sealed class AddOptions : SolutionOptions
 {
-    [CommandArgument(0, "<PACKAGE>")]
-    public string Package { get; init; } = "";
+    [CommandArgument(0, "[PACKAGE]")]
+    public string? Package { get; init; }
 
     [CommandOption("--version <VERSION>")]
     public string? Version { get; init; }
+
+    [CommandOption("--template <TEMPLATES>")]
+    [System.ComponentModel.Description("Project template names, separated by commas or supplied with repeated options.")]
+    public string[] Templates { get; init; } = [];
+}
+
+internal sealed class TemplatesOptions : CommandSettings
+{
+    [CommandOption("--json")]
+    public bool Json { get; init; }
 }
 
 internal sealed class InitCommand : AsyncCommand<InitOptions>
@@ -98,12 +114,21 @@ internal sealed class NewModuleCommand : AsyncCommand<NewModuleOptions>
     }
 }
 
-internal sealed class AddPackageCommand : AsyncCommand<AddPackageOptions>
+internal sealed class AddCommand : AsyncCommand<AddOptions>
 {
-    public override Task<int> ExecuteAsync(CommandContext context, AddPackageOptions settings, CancellationToken cancellationToken)
+    public override Task<int> ExecuteAsync(CommandContext context, AddOptions settings, CancellationToken cancellationToken)
     {
         var runtime = (ScaffoldRuntime)context.Data!;
-        return runtime.Run("add", settings.Json, () => runtime.AddPackageAsync(settings, cancellationToken), cancellationToken);
+        return runtime.Run("add", settings.Json, () => runtime.AddAsync(settings, cancellationToken), cancellationToken);
+    }
+}
+
+internal sealed class TemplatesCommand : AsyncCommand<TemplatesOptions>
+{
+    public override Task<int> ExecuteAsync(CommandContext context, TemplatesOptions settings, CancellationToken cancellationToken)
+    {
+        var runtime = (ScaffoldRuntime)context.Data!;
+        return runtime.Run("templates", settings.Json, () => Task.FromResult(ScaffoldRuntime.ListTemplates()), cancellationToken);
     }
 }
 
@@ -127,6 +152,8 @@ internal sealed partial class ScaffoldRuntime(IAnsiConsole console, TextWriter o
                 console.MarkupLine($"[green]{Markup.Escape(result.Message)}[/]");
                 foreach (var file in result.Files)
                     console.WriteLine($"  {file}");
+                foreach (var template in result.Templates ?? [])
+                    console.WriteLine($"  {template.Name} ({template.Language})  {template.Description}");
                 foreach (var step in result.NextSteps ?? [])
                     console.WriteLine($"  {step}");
             }
@@ -154,5 +181,5 @@ internal sealed partial class ScaffoldRuntime(IAnsiConsole console, TextWriter o
     }
 }
 
-internal sealed record ScaffoldResult(string Message, string Directory, string[] Files, string[]? NextSteps = null,
-    string? Package = null, string? Version = null);
+internal sealed record ScaffoldResult(string Message, string? Directory, string[] Files, string[]? NextSteps = null,
+    string? Package = null, string? Version = null, ProjectTemplateInfo[]? Templates = null);

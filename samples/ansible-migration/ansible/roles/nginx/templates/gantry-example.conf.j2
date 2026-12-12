@@ -1,0 +1,8 @@
+server {
+    listen 8080;
+    server_name {{ nginx_server_name }};
+
+    location / {
+        return 200 "Migrated to Gantry\n";
+    }
+}

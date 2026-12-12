@@ -5,11 +5,34 @@ namespace Gantry.Cli;
 
 internal sealed class SelectingTargetTransport(
     IReadOnlyList<Func<TargetHost, ITargetTransport?>> selectors,
-    ITargetTransport? fallback) : ITargetTransport
+    ITargetTransport? fallback) : IPreflightTargetTransport
 {
-    public ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default)
+    public ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default) =>
+        Select(target, cancellationToken, out _).OpenSessionAsync(target, cancellationToken);
+
+    public async ValueTask<PreflightTargetSession> OpenPreflightSessionAsync(TargetHost target, CancellationToken cancellationToken)
+    {
+        var selected = Select(target, cancellationToken, out var useFallback);
+        return useFallback && selected is IPreflightTargetTransport reusable
+            ? await reusable.OpenPreflightSessionAsync(target, cancellationToken).ConfigureAwait(false)
+            : new(await selected.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false));
+    }
+
+    public async ValueTask<ITargetSession> OpenApplySessionAsync(TargetHost target, IAsyncDisposable connection,
+        CancellationToken cancellationToken)
+    {
+        var selected = Select(target, cancellationToken, out var useFallback);
+        if (useFallback && selected is IPreflightTargetTransport reusable)
+            return await reusable.OpenApplySessionAsync(target, connection, cancellationToken).ConfigureAwait(false);
+
+        await connection.DisposeAsync().ConfigureAwait(false);
+        return await selected.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
+    }
+
+    private ITargetTransport Select(TargetHost target, CancellationToken cancellationToken, out bool useFallback)
     {
         ArgumentNullException.ThrowIfNull(target);
+        useFallback = false;
         foreach (var selector in selectors)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -17,13 +40,14 @@ internal sealed class SelectingTargetTransport(
             if (selected is not null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return selected.OpenSessionAsync(target, cancellationToken);
+                return selected;
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
         if (fallback is null)
             throw new TargetTransportUnavailableException(target.Id);
-        return fallback.OpenSessionAsync(target, cancellationToken);
+        useFallback = true;
+        return fallback;
     }
 }

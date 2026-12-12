@@ -20,7 +20,7 @@ public sealed partial class SolutionLoader
 
     private static void LoadProjects(Dictionary<string, EnvironmentConfig> projects,
         IReadOnlyList<string> folders, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
-        ProxySettings environmentProxies, TargetDefaults defaults)
+        ProxySettings environmentProxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
     {
         // Use the inventory filename as a safe path segment, even when YAML provides a display name.
         var inventory = Path.GetFileName(source.File) == "env.yaml"
@@ -37,7 +37,7 @@ public sealed partial class SolutionLoader
             if (!hasConfig && !hasOverlay)
                 continue;
 
-            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults, recordInputDigest);
             if (hasConfig)
                 project.LoadConfig(config, ConfigLayer.Project);
             if (hasOverlay)
@@ -48,7 +48,7 @@ public sealed partial class SolutionLoader
 
     private static void LoadLegacyProjects(Dictionary<string, EnvironmentConfig> projects,
         string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
-        ProxySettings environmentProxies, TargetDefaults defaults)
+        ProxySettings environmentProxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
     {
         foreach (var folder in Directory.GetDirectories(directory).Order(StringComparer.Ordinal))
         {
@@ -70,7 +70,7 @@ public sealed partial class SolutionLoader
             if (!hasConfig && !hasHosts && directFiles.Length == 0)
                 continue;
 
-            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults, recordInputDigest);
             if (hasConfig)
                 project.LoadConfig(config, ConfigLayer.Project);
             foreach (var file in directFiles)
@@ -96,13 +96,15 @@ public sealed partial class SolutionLoader
         private IReadOnlyList<TargetSchemaRule> _targetSchemas;
         private readonly Dictionary<string, TargetHost> _targets;
         private readonly Dictionary<string, ConfigOrigin> _targetOrigins;
+        private readonly Action<string, string>? _recordInputDigest;
 
         public ProjectLayers(EnvironmentConfig environment, EnvironmentSource source,
-            ProxySettings proxies, TargetDefaults defaults)
+            ProxySettings proxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
         {
             _environment = environment;
             _source = source;
             _defaults = defaults;
+            _recordInputDigest = recordInputDigest;
             _inputs.Merge(environment.Inputs, environment.InputOrigins);
             _proxies = new ProxySettings(proxies);
             _targetSchemas = environment.TargetSchemas;
@@ -129,7 +131,7 @@ public sealed partial class SolutionLoader
             foreach (var entry in entries)
                 MergeTarget(_targets, _targetOrigins, entry, file, layer, _defaults);
             return true;
-        });
+        }, _recordInputDigest);
 
         public void LoadHost(string path, string realRoot)
         {
@@ -139,7 +141,7 @@ public sealed partial class SolutionLoader
                 MergeTarget(_targets, _targetOrigins, root, file, ConfigLayer.Target, _defaults,
                     Path.GetFileNameWithoutExtension(file));
                 return true;
-            });
+            }, _recordInputDigest);
         }
 
         public EnvironmentConfig Resolve()
@@ -374,14 +376,17 @@ public sealed partial class SolutionLoader
         var fields = Entries(map, "fields", file).Select(node =>
         {
             var field = Map(node, file);
-            Keys(field, file, "name", "type", "required", "nonEmpty", "format", "pattern");
+            Keys(field, file, "name", "type", "required", "nonEmpty", "format", "pattern", "sensitive");
             var format = Optional(field, "format") is { } formatNode
                 ? ParseEnum<InputFormat>(formatNode, file, alias: "ip", aliasValue: InputFormat.IpAddress)
                 : InputFormat.None;
             return new InputField(RequiredString(field, "name", file),
                 ParseEnum<InputFieldType>(Required(field, "type", file), file),
                 Boolean(field, "required", file, fallback: false), Boolean(field, "nonEmpty", file, fallback: false),
-                format, Optional(field, "pattern") is { } pattern ? Scalar(pattern, file) : null);
+                format, Optional(field, "pattern") is { } pattern ? Scalar(pattern, file) : null)
+            {
+                Sensitive = Boolean(field, "sensitive", file, fallback: false)
+            };
         }).ToArray();
 
         try

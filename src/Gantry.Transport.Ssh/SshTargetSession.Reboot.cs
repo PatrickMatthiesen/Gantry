@@ -153,7 +153,7 @@ public sealed partial class SshTargetSession
         // SSH.NET channel and connection disposal can block synchronously.
         return Task.Run(async () =>
         {
-            try { await DisposeClaimedSessionAsync().ConfigureAwait(false); }
+            try { await DisposeClaimedSessionAsync(allowConnectionReuse: false).ConfigureAwait(false); }
             catch (Exception error) when (IsExpectedCleanupFailure(error)) { }
         });
     }
@@ -322,6 +322,7 @@ public sealed partial class SshTargetSession
 
     private static bool IsTransientReconnectFailure(Exception error) =>
         IsDisconnected(error) ||
+        error is SshTargetConnectionException { Failure: SshConnectionFailure.Unreachable } ||
         error is SshOperationTimeoutException or OperationCanceledException or TimeoutException or BootIdentityException or ObjectDisposedException ||
         error is SshConnectionException
         {

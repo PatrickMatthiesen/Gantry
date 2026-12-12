@@ -179,7 +179,7 @@ public sealed class HostTests : IDisposable
 
         Assert.Equal(1, result.ExitCode);
         var diagnostic = Assert.Single(result.Summary.GetProperty("diagnostics").EnumerateArray());
-        Assert.Equal("TARGET_CONNECTION", diagnostic.GetProperty("code").GetString());
+        Assert.Equal("SSH_HOST_KEY_PIN_MISSING", diagnostic.GetProperty("code").GetString());
         Assert.Equal(registerNonmatchingSelector ? ["second"] : Array.Empty<string>(), result.SelectedTargets);
         Assert.Empty(result.OpenedTargets);
     }
@@ -203,7 +203,7 @@ public sealed class HostTests : IDisposable
         Assert.Empty(blocked.SelectedTargets);
         Assert.Empty(blocked.OpenedTargets);
 
-        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home");
+        var applied = await RunAsync("apply", "--pipeline", "metricsService", "--target", "second", "--env", "home", "--yes");
         Assert.Equal(0, applied.ExitCode);
         var step = Assert.Single(applied.Summary.GetProperty("steps").EnumerateArray());
         Assert.Equal("second", step.GetProperty("targetId").GetString());
@@ -296,7 +296,7 @@ public sealed class HostTests : IDisposable
 
     private void ConfigureUnusableSshIdentity()
     {
-        // If the default SSH transport is reached, loading the missing proxy key fails before any connection.
+        // The missing proxy pin stops SSH before it loads an identity or connects.
         var missingKey = JsonSerializer.Serialize(Path.Combine(_directory.FullName, "missing-ssh-identity"));
         File.AppendAllText(Path.Combine(_directory.FullName, "home", "env.yaml"), "\n" + $$"""
             defaultProxy: test-jump

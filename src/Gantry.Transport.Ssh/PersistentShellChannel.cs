@@ -143,6 +143,18 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     internal async ValueTask WaitForStartupAsync(string marker, CancellationToken cancellationToken) =>
         await ReadUntilAsync($"\u001e{marker}\u001f", capture: false, cancellationToken).ConfigureAwait(false);
 
+    internal async ValueTask<bool> WaitForElevationStartupAsync(string marker, CancellationToken cancellationToken)
+    {
+        await ReadUntilAsync($"\u001e{marker}:", capture: false, cancellationToken).ConfigureAwait(false);
+        var status = await ReadUntilAsync("\u001f", capture: true, cancellationToken).ConfigureAwait(false);
+        return status switch
+        {
+            "ready" => true,
+            "failed" => false,
+            _ => throw new InvalidDataException("The SSH shell returned an invalid startup frame.")
+        };
+    }
+
     internal async ValueTask WriteAsync(string input, CancellationToken cancellationToken)
     {
         await _stream.WriteAsync(Encoding.UTF8.GetBytes(input), cancellationToken).ConfigureAwait(false);
@@ -171,17 +183,27 @@ public sealed class PersistentShellChannel : IAsyncDisposable
     private async ValueTask WriteEncodedAsync(ReadOnlyMemory<byte> bytes, int chunkSize, bool lineBreaks,
         CancellationToken token)
     {
-        var encoded = new byte[Base64.GetMaxEncodedToUtf8Length(chunkSize) + (lineBreaks ? 1 : 0)];
+        var encodedChunkSize = Base64.GetMaxEncodedToUtf8Length(chunkSize) + (lineBreaks ? 1 : 0);
+        var chunkCount = bytes.IsEmpty ? 0 : (bytes.Length - 1) / chunkSize + 1;
+        var chunksPerWrite = Math.Min(lineBreaks ? 128 : 1, chunkCount);
+        var encoded = new byte[encodedChunkSize * chunksPerWrite];
         try
         {
             for (var offset = 0; offset < bytes.Length;)
             {
-                var count = Math.Min(chunkSize, bytes.Length - offset);
-                Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded, out _, out var written);
-                if (lineBreaks)
-                    encoded[written++] = (byte)'\n';
+                token.ThrowIfCancellationRequested();
+                var end = offset + Math.Min(chunkSize * chunksPerWrite, bytes.Length - offset);
+                var written = 0;
+                while (offset < end)
+                {
+                    var count = Math.Min(chunkSize, end - offset);
+                    Base64.EncodeToUtf8(bytes.Span.Slice(offset, count), encoded.AsSpan(written), out _, out var length);
+                    written += length;
+                    if (lineBreaks)
+                        encoded[written++] = (byte)'\n';
+                    offset += count;
+                }
                 await _stream.WriteAsync(encoded.AsMemory(0, written), token).ConfigureAwait(false);
-                offset += count;
             }
 
             await _stream.FlushAsync(token).ConfigureAwait(false);

@@ -3,6 +3,9 @@
     <Description>Gantry's configuration model, pipeline DSL, and execution interfaces.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Fluid.Core" />
+    <InternalsVisibleTo Include="Gantry.Engine" />
+    <InternalsVisibleTo Include="Gantry.Host" />
     <InternalsVisibleTo Include="Gantry.Transport.Ssh" />
     <InternalsVisibleTo Include="Gantry.Transport.WinRm" />
     <InternalsVisibleTo Include="Gantry.Tests" />

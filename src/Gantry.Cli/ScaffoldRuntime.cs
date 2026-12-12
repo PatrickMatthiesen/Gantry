@@ -11,6 +11,7 @@ namespace Gantry.Cli;
 internal sealed partial class ScaffoldRuntime
 {
     private const string HostFileName = "gantry.cs";
+    private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
 
     public ScaffoldResult Init(InitOptions settings, CancellationToken cancellationToken)
     {
@@ -21,19 +22,23 @@ internal sealed partial class ScaffoldRuntime
         if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
             throw new ArgumentException("Specify a non-empty solution name on one line.");
 
-        var installed = UpdateCommand.InstalledVersion;
-        var version = installed != "1.0.0" && NuGetVersion.TryParse(installed, out _)
-            ? installed!
-            : "0.3.0";
+        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
+        var version = ScaffoldVersion();
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
-            var files = ProjectFiles(directory, "example", "Example", [("dev", "01"), ("prod", "prod-01")],
+            (string Inventory, string TargetSuffix)[] overlays = [("dev", "01"), ("prod", "prod-01")];
+            var files = ProjectFiles(directory, "example", "Example", overlays,
                 settings.Force, useBaseline: true);
+            var manifest = ScaffoldTemplates.Manifest(name);
+            var host = ScaffoldTemplates.Host(version);
+            foreach (var template in templates)
+                AddTemplateFiles(directory, template, overlays, template.SampleAddress, HostFileName,
+                    ref manifest, ref host, files);
             files.InsertRange(0,
             [
-                NewFile(directory, HostFileName, ScaffoldTemplates.Host(version), settings.Force),
-                NewFile(directory, SolutionLoader.DefaultFileName, ScaffoldTemplates.Manifest(name), settings.Force),
+                NewFile(directory, HostFileName, host.TrimEnd('\r', '\n'), settings.Force),
+                NewFile(directory, SolutionLoader.DefaultFileName, manifest.TrimEnd('\r', '\n'), settings.Force),
                 NewFile(directory, "environments/dev.yaml", ScaffoldTemplates.Dev, settings.Force),
                 NewFile(directory, "environments/prod.yaml", ScaffoldTemplates.Prod, settings.Force),
                 NewFile(directory, "modules/Baseline.cs", ScaffoldTemplates.Module("Baseline"), settings.Force)
@@ -174,9 +179,8 @@ internal sealed partial class ScaffoldRuntime
         });
     }
 
-    public async Task<ScaffoldResult> AddPackageAsync(AddPackageOptions settings, CancellationToken cancellationToken)
+    private async Task<ScaffoldResult> AddPackageAsync(AddOptions settings, string package, CancellationToken cancellationToken)
     {
-        var package = settings.Package;
         if (package.Length > 100 || !PackageIdPattern().IsMatch(package))
             throw new ArgumentException("Specify a NuGet package ID containing letters, digits, dots, hyphens or underscores.");
 
@@ -258,6 +262,12 @@ internal sealed partial class ScaffoldRuntime
         return File.Exists(yaml) || !File.Exists(yml) ? yaml : yml;
     }
 
+    private static string ScaffoldVersion()
+    {
+        var installed = UpdateCommand.InstalledVersion;
+        return installed != "1.0.0" && NuGetVersion.TryParse(installed, out _) ? installed! : "0.3.0";
+    }
+
     private static (string Name, string Type) ParseName(string input)
     {
         if (!ScaffoldNamePattern().IsMatch(input))
@@ -298,11 +308,15 @@ internal sealed partial class ScaffoldRuntime
 
     private static List<FileEdit> ProjectFiles(string directory, string name, string type,
         IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, bool useBaseline = false)
+        => ProjectFiles(directory, name, ScaffoldTemplates.Pipeline(name, type, useBaseline), overlays, force, "192.0.2.10");
+
+    private static List<FileEdit> ProjectFiles(string directory, string name, string pipeline,
+        IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, string sampleAddress)
     {
         var project = Path.Combine("projects", name);
         List<FileEdit> files =
         [
-            NewFile(directory, Path.Combine(project, "pipeline.cs"), ScaffoldTemplates.Pipeline(name, type, useBaseline), force),
+            NewFile(directory, Path.Combine(project, "pipeline.cs"), pipeline, force),
             NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force)
         ];
         foreach (var (inventory, targetSuffix) in overlays)
@@ -312,7 +326,7 @@ internal sealed partial class ScaffoldRuntime
                 throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
 
             files.Add(NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"),
-                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix), force));
+                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix, sampleAddress), force));
         }
         return files;
     }
@@ -381,7 +395,7 @@ internal sealed partial class ScaffoldRuntime
                 var temporary = Path.Combine(parent, $".gantry-scaffold-{Guid.NewGuid():N}.tmp");
                 var backup = file.Overwrite && File.Exists(file.Path) ? temporary + ".bak" : null;
                 staged.Add((file, temporary, backup));
-                File.WriteAllText(temporary, file.Content);
+                File.WriteAllText(temporary, file.Content, file.Encoding ?? Utf8WithoutBom);
                 if (!OperatingSystem.IsWindows() && backup is not null)
                     File.SetUnixFileMode(temporary, File.GetUnixFileMode(file.Path));
             }
@@ -459,5 +473,5 @@ internal sealed partial class ScaffoldRuntime
         Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
 
     private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHostPath);
-    private sealed record FileEdit(string Path, string Content, bool Overwrite);
+    private sealed record FileEdit(string Path, string Content, bool Overwrite, Encoding? Encoding = null);
 }

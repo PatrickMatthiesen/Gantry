@@ -59,9 +59,20 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         Summary("Check all", passed == entries.Count, $"{passed} passed, {entries.Count - passed} failed", elapsed);
     }
 
-    public void Render(PlanResult result, TimeSpan elapsed)
+    public void Render(PlanResult result, TimeSpan elapsed) => RenderPlan(result, elapsed, preflight: false);
+
+    internal void RenderApplyPreflight(PlanResult result, TimeSpan elapsed)
     {
-        RenderTree("Plan", result.Steps, step => step.Path, step => step.TargetId, step => step.IsController, step =>
+        var targets = result.TargetIds.Concat(result.Steps.Where(step => !step.IsController).Select(step => step.TargetId))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        console.MarkupLine($"[bold]Targets:[/] {(targets.Length == 0 ? "none" : Escape(string.Join(", ", targets)))}");
+        RenderPlan(result, elapsed, preflight: true);
+    }
+
+    private void RenderPlan(PlanResult result, TimeSpan elapsed, bool preflight)
+    {
+        var title = preflight ? "Apply preflight" : "Plan";
+        RenderTree(title, result.Steps, step => step.Path, step => step.TargetId, step => step.IsController, step =>
         {
             var label = step.Disposition switch
             {
@@ -80,9 +91,12 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         });
 
         Diagnostics(result.Diagnostics);
-        Summary("Plan", result.Succeeded,
-            $"{result.Steps.Count(IsProvisional)} provisional, " +
-            $"{result.Steps.Count(step => step.Disposition == PlanDisposition.Deferred && !IsProvisional(step))} pending", elapsed);
+        var status = preflight
+            ? $"{result.Steps.Count(step => step.Disposition == PlanDisposition.Change)} planned change(s), " +
+              $"{result.Steps.Count(step => step.Disposition == PlanDisposition.Deferred)} deferred"
+            : $"{result.Steps.Count(IsProvisional)} provisional, " +
+              $"{result.Steps.Count(step => step.Disposition == PlanDisposition.Deferred && !IsProvisional(step))} pending";
+        Summary(title, result.Succeeded, status, elapsed);
     }
 
     public void Render(ApplyResult result, TimeSpan elapsed, bool includeSteps = true)

@@ -90,7 +90,7 @@ public sealed class CliV02Tests
         target.Files[path] = "filtering: {rewrites: []}"u8.ToArray();
 
         var result = await sample.RunAsync(new InMemoryServiceFactory(transport),
-            ["apply", "adguard-rewrites", "--target", "adguard.home.arpa", "--env", "home", "--json"]);
+            ["apply", "adguard-rewrites", "--target", "adguard.home.arpa", "--env", "home", "--json", "--yes"]);
 
         Assert.True(result.ExitCode == 0, result.Json);
         Assert.Contains("panel.home.arpa", System.Text.Encoding.UTF8.GetString(target.Files[path]));
@@ -146,7 +146,7 @@ public sealed class CliV02Tests
         using var sample = new FlatSolution();
         var factory = new RecordingFactory();
         string[] pipeline = useOption ? ["--pipeline", MetricsServicePipeline.Name] : ["metricsService"];
-        var arguments = command == "apply" ? new[] { "--env", "home" } : Array.Empty<string>();
+        var arguments = command == "apply" ? new[] { "--env", "home", "--yes" } : Array.Empty<string>();
         var result = await sample.RunAsync(factory,
             [command, .. pipeline, "--target", "*.home.arpa", .. arguments]);
 
@@ -163,7 +163,7 @@ public sealed class CliV02Tests
     [InlineData("apply", null, null, false, "default")]
     [InlineData("apply", null, "--inferred", false, "inferred from '*.home.arpa'")]
     [InlineData("apply", "home", null, false, "GANTRY_ENV")]
-    [InlineData("apply", "lab", "--env", true, "explicit")]
+    [InlineData("apply", "lab", "--env", false, "explicit")]
     [InlineData("apply", null, "--yes", false, "default")]
     [InlineData("apply", "home", "--yes", false, "GANTRY_ENV")]
     [InlineData("apply", "lab", "--env --yes", true, "explicit")]
@@ -190,8 +190,13 @@ public sealed class CliV02Tests
         else
         {
             Assert.Null(factory.Request);
-            Assert.Contains("ENVIRONMENT_PROTECTED", result.Terminal);
-            Assert.Contains("Pass --env home to apply.", result.Terminal);
+            if (confirmation == "--env")
+                Assert.Contains("APPLY_CONFIRMATION_REQUIRED", result.Terminal);
+            else
+            {
+                Assert.Contains("ENVIRONMENT_PROTECTED", result.Terminal);
+                Assert.Contains("Pass --env home to apply.", result.Terminal);
+            }
         }
     }
 

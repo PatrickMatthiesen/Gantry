@@ -19,6 +19,7 @@ public sealed partial class SshTargetSession : ITargetSession
     private readonly bool _preserveShellState;
     private readonly SshClient? _bastion;
     private readonly ForwardedPortLocal? _forward;
+    private readonly Action<bool>? _finishPreflight;
     private readonly SemaphoreSlim _lifetime = new(1);
     private readonly Dictionary<string, SshTargetSession> _children = new(StringComparer.Ordinal);
     private int _disposed;
@@ -27,7 +28,8 @@ public sealed partial class SshTargetSession : ITargetSession
         Func<ShellKind, CancellationToken, ValueTask<PersistentShellChannel>> openShell,
         SftpClient? sftp = null, SshClient? ownedSsh = null, PersistentShellChannel? fileShell = null,
         SshClient? bastion = null, ForwardedPortLocal? forward = null,
-        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null, bool preserveShellState = false)
+        Func<CancellationToken, ValueTask<ITargetSession>>? reopenSession = null, bool preserveShellState = false,
+        Action<bool>? finishPreflight = null)
     {
         Target = target;
         _shell = shell;
@@ -39,6 +41,7 @@ public sealed partial class SshTargetSession : ITargetSession
         _ownedSsh = ownedSsh;
         _bastion = bastion;
         _forward = forward;
+        _finishPreflight = finishPreflight;
     }
 
     public TargetHost Target { get; }
@@ -309,20 +312,36 @@ public sealed partial class SshTargetSession : ITargetSession
 
     // Claim disposal before waiting on the lifetime lock so a second disposal
     // cannot block behind a reboot's abandoned cleanup.
-    private async ValueTask DisposeClaimedSessionAsync()
+    private async ValueTask DisposeClaimedSessionAsync(bool allowConnectionReuse = true)
     {
         await _lifetime.WaitAsync().ConfigureAwait(false);
         try
         {
+            var canReuse = allowConnectionReuse && !_shell.IsClosed && !_fileShell.IsClosed;
+            var channelsClosed = false;
             try
             {
                 await Task.WhenAll(_children.Values.Select(child => child.DisposeAsync().AsTask())
                     .Append(_shell.DisposeAsync().AsTask())).ConfigureAwait(false);
+                channelsClosed = true;
             }
             finally
             {
                 _children.Clear();
-                if (_ownedSsh is not null)
+                if (_finishPreflight is not null)
+                {
+                    var filesClosed = false;
+                    try
+                    {
+                        _sftp?.Dispose();
+                        filesClosed = true;
+                    }
+                    finally
+                    {
+                        _finishPreflight(canReuse && channelsClosed && filesClosed);
+                    }
+                }
+                else if (_ownedSsh is not null)
                     DisposeConnections(_sftp, _ownedSsh, _bastion, _forward);
             }
         }

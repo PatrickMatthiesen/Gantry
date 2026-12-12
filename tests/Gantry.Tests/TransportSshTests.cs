@@ -158,6 +158,34 @@ public sealed class TransportSshTests
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PreflightFinishesAfterClosingItsShells(bool healthy)
+    {
+        var rootStream = new ScriptedStream(healthy ? EmptyFrame : nonce => $"\u001e{nonce}:out\u001f");
+        var childStream = new ScriptedStream(EmptyFrame);
+        bool? retained = null;
+        await using var root = new SshTargetSession(new TargetHost("host", "host.example.test", TargetOs.Linux),
+            new PersistentShellChannel(rootStream, ShellKind.Sh),
+            (kind, _) => ValueTask.FromResult(new PersistentShellChannel(childStream, kind)),
+            finishPreflight: reusable =>
+            {
+                Assert.True(rootStream.IsDisposed);
+                Assert.True(childStream.IsDisposed);
+                retained = reusable;
+            });
+        _ = await root.OpenChildSessionAsync("child");
+        if (healthy)
+            await root.ExecuteAsync(new ShellCommand("true"));
+        else
+            await Assert.ThrowsAsync<EndOfStreamException>(() => root.ExecuteAsync(new ShellCommand("true")).AsTask());
+
+        await root.DisposeAsync();
+
+        Assert.Equal(healthy, retained);
+    }
+
+    [Theory]
     [InlineData("Missing", ServiceState.Missing)]
     [InlineData("Stopped", ServiceState.Stopped)]
     [InlineData("Running", ServiceState.Running)]

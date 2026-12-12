@@ -7,6 +7,9 @@ namespace Gantry.Core.Abstractions;
 
 public interface IGantryEngine
 {
+    /// <summary>Indicates that <see cref="ApplyAsync"/> honors <see cref="EngineRequest.ApproveApplyAsync"/>.</summary>
+    bool SupportsApplyApproval => false;
+
     /// <summary>Performs local validation without opening a target connection or resolving secrets.</summary>
     Task<CheckResult> CheckAsync(EngineRequest request, CancellationToken cancellationToken = default);
 
@@ -27,6 +30,27 @@ public sealed record EngineRequest(Pipeline Pipeline, EnvironmentConfig Environm
 {
     /// <summary>Restricts targets by a case-insensitive glob on target ID or address.</summary>
     public string? TargetFilter { get; init; }
+
+    /// <summary>Limits concurrent startup and elevated session connection setup. Zero allows unlimited concurrency.
+    /// Null uses GANTRY_MAX_CONNECTIONS or the default of 100.</summary>
+    public int? MaxConnections
+    {
+        get;
+        init
+        {
+            if (value is < 0)
+                throw new ArgumentOutOfRangeException(nameof(MaxConnections), value, "The connection limit cannot be negative.");
+            field = value;
+        }
+    }
+
+    /// <summary>Optional approval of the successful preflight plan. An engine that supports approval must
+    /// await this callback once before starting apply. A false result or cancellation must end apply without writes.</summary>
+    [JsonIgnore]
+    public Func<PlanResult, CancellationToken, ValueTask<bool>>? ApproveApplyAsync { get; init; }
+
+    /// <summary>Masks all input and target variable values in check and inspection output.</summary>
+    public bool RedactConfigurationValues { get; init; }
 }
 
 public sealed record CheckResult(IReadOnlyList<Diagnostic> Diagnostics)
@@ -65,6 +89,9 @@ public sealed record ResolvedValueInfo(string Key, string Scope, string DisplayV
 
 public sealed record PlanResult(IReadOnlyList<PlannedStep> Steps, IReadOnlyList<Diagnostic> Diagnostics)
 {
+    /// <summary>Sanitized IDs of the selected targets, including targets with no recorded steps.</summary>
+    public IReadOnlyList<string> TargetIds { get; init; } = [];
+
     public bool Succeeded => Diagnostics.All(diagnostic => diagnostic.Severity != DiagnosticSeverity.Error);
 }
 

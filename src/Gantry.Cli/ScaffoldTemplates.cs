@@ -32,14 +32,14 @@ internal static class ScaffoldTemplates
 
     internal const string Dev = """
         defaultUser: gantry
-        defaultElevate: true
+        defaultElevate: false
         inputs: { dnsDomain: dev.local }
         """;
 
     internal const string Prod = """
         protected: true
         defaultUser: gantry
-        defaultElevate: true
+        defaultElevate: false
         inputs: { dnsDomain: example.com }
         """;
 
@@ -77,15 +77,15 @@ internal static class ScaffoldTemplates
         inputs: {}
         """;
 
-    internal static string ProjectEnvironment(string name, string targetSuffix = "01") => $$"""
+    internal static string ProjectEnvironment(string name, string targetSuffix, string sampleAddress) => $$"""
         # Replace the example address with a reachable target before running plan or apply.
         targets:
           - id: {{name}}-{{targetSuffix}}
-            address: 192.0.2.10
+            address: {{sampleAddress}}
             os: linux
             groups: [{{(name is "true" or "false" or "null" ? $"'{name}'" : name)}}]
             variables:
-              ip: 192.0.2.10
+              ip: {{sampleAddress}}
               fqdn: {{name}}-{{targetSuffix}}.example.com
         """;
 }

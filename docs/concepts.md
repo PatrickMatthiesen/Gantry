@@ -41,15 +41,21 @@ projects/
 
 A later layer wins when it supplies the same input or host variable. CLI flags take precedence where supported. A target entry can specify its own `user` and `elevate`. Gantry also supports existing flat inventories and folder inventories with `environments/<env>/env.yaml` and per-project configuration under that directory.
 
+Set `elevate: true` on a Linux target to request an elevated SSH session. Targets without `elevate` inherit `defaultElevate` from their environment, including targets defined in a project inventory overlay. If both keys are omitted, Gantry runs the session as the SSH login user. Use `elevate: false` to opt a target out of an environment default of `true`. For an elevated session with a non-root login, Gantry's default SSH transport starts the shell with `sudo -n`, which requires passwordless sudo for that shell.
+
 Run `gantry check pelican-update --explain` to see the winning value, layer, and source file and line for inputs, variables, and proxies. Secret references appear as `[redacted]`.
 
 ## Create a solution, projects, and modules
 
-Run `gantry init [directory]` to create the starter layout. The directory defaults to the current one. Use `--name` to set the solution name and `--force` to replace existing scaffold files. The example project has a dev target for offline validation. The prod environment requires an explicit environment selection for `apply`.
+Run `gantry init [directory]` to create the starter layout. The directory defaults to the current one. Use `--name` to set the solution name. The starter dev and prod environments both set `defaultElevate: false`. The example project has a dev target for offline validation. The prod environment requires an explicit environment selection for `apply`.
 
-Run `gantry new project billing` to put the pipeline and shared configuration in `projects/billing/`. Gantry creates the target overlay for the default environment, or the first environment when the manifest has no default. A solution without environments gets a dev overlay. Gantry adds the project to an explicit `projects` list and registers its pipeline in the file-based host when it can identify the builder call. For a custom host, copy the registration printed by the command.
+`gantry init --force` replaces existing scaffold files. It resets the dev and prod files to `defaultElevate: false` and replaces any custom target entries in the example project's generated dev and prod inventory overlays. Back up or commit custom settings before using `--force`.
+
+Run `gantry new project billing` to put the pipeline and shared configuration in `projects/billing/`. Gantry creates a target overlay in `projects/billing/envs/` for every environment. The overlay uses the inventory filename stem, or the directory name for a folder inventory. A solution without environments gets `envs/dev.yaml` under the new project. Gantry adds the project to an explicit `projects` list and registers its pipeline in the file-based host when it can identify the builder call. For a custom host, copy the registration printed by the command.
 
 Run `gantry new module nginx` to create `modules/Nginx.cs`. Use `--folder` for a module with several source files. For example, `gantry new module adguard --folder` writes `modules/adguard/AdguardModule.cs`. Project and module names must start with a letter and can contain letters, digits, hyphens, and underscores. Gantry derives lowercase folder names and PascalCase C# type names.
+
+Pipelines call module helpers from local C# files or NuGet packages. See [reusable modules](../README.md#find-reusable-modules) for the package examples.
 
 Run `gantry add <packageId>` to add or update a package directive in `gantry.cs`. It uses the latest stable version on NuGet.org, or the latest prerelease if there is no stable version. Pass `--version` to select a version without a lookup.
 
@@ -58,6 +64,8 @@ Use `--solution` with `new` or `add` to select a manifest. Use `--json` for stru
 ## File-based C# hosts
 
 With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host: gantry.cs` to declare the entry point. Gantry also discovers the file when the manifest declares no `.csproj`. The generated host references the released `Gantry.Host` NuGet package. Use a local project reference when developing against a checkout.
+
+Register your pipeline with `AddPipeline` as in the example below. The [homelab sample host](../samples/homelab/gantry.cs) calls `Gantry.Cli.Program.Main` to use Gantry's built-in homelab registry.
 
 ```csharp
 #!/usr/bin/env dotnet
@@ -68,7 +76,7 @@ With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host:
 using Gantry.Host;
 
 return await GantryHost.CreateBuilder(args)
-    .AddPipeline("pelican-update", PelicanPipeline.Build, project: "pelican")
+    .AddPipeline("example", ExampleProject.Build, project: "example")
     .RunAsync();
 ```
 
@@ -78,9 +86,13 @@ Adjust the project reference to your Gantry checkout. Use `dotnet build gantry.c
 
 ## Inspect a pipeline offline
 
-Run `gantry show pelican-update` to validate the pipeline and inspect the resolved environment, target inventory, and execution order. The tree lists each scope's dispatch policy and target IDs, each session's shell and init and body steps, both branches of `When`, and rescue blocks. Gantry does not connect to targets, fetch secrets, or evaluate conditions. The launcher builds the host first if its assembly is missing or out of date.
+Run `list`, `show`, and `check` only in solutions you trust. When a solution has a C# host, the launcher executes it on your controller and builds it first if its assembly is missing or out of date.
+
+Run `gantry show example` in the starter solution to validate the pipeline and inspect the resolved environment, target inventory, and execution order. The tree lists each scope's dispatch policy and target IDs, each session's shell and init and body steps, both branches of `When`, and rescue blocks. Gantry does not connect to targets, fetch secrets, or evaluate conditions during `show`.
 
 Pass `--env`, `--target`, or `--solution` to select the configuration. Use `--json` for a single structured summary with the same tree. If the host registers one pipeline, `gantry show` selects it automatically.
+
+Follow the [first SSH plan](../README.md#run-your-first-ssh-plan) to connect the starter pipeline to a Linux target.
 
 ## SSH proxies and PAM jump hosts
 

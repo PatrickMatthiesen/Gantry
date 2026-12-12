@@ -1,0 +1,8 @@
+name: ansible-migration
+host: gantry.cs
+defaultEnvironment: demo
+environments: [environments/demo.yaml]
+targetSchemas:
+  - group: nginx
+    fields:
+      - { name: nginx_server_name, type: string, required: true, format: fqdn }

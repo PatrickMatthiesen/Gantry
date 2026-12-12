@@ -47,13 +47,13 @@ public sealed class EndToEndIntegrationTests
             item.TryGetProperty("summary", out var summary) &&
             summary.GetString() == "Unknown. Secret resolution was skipped."));
 
-        var first = await Run("apply", pipeline);
+        var first = await Run("apply", [.. pipeline, "--yes"]);
         var changes = Steps(first).Where(step => step.GetProperty("outcome").GetString() == "changed").ToArray();
         Assert.Equal(new[] { "admin01", "dns01" },
             changes.Select(step => step.GetProperty("targetId").GetString()).Distinct().Order().ToArray());
         Assert.Equal(6, changes.Length);
 
-        var second = await Run("apply", pipeline);
+        var second = await Run("apply", [.. pipeline, "--yes"]);
         Assert.Equal(6, Steps(second).Length);
         Assert.All(Steps(second), step => Assert.Equal("unchanged", step.GetProperty("outcome").GetString()));
 

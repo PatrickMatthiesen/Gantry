@@ -25,7 +25,11 @@ public sealed record SessionNode(
     ShellKind? Shell,
     IReadOnlyList<IrNode> Init,
     IReadOnlyList<IrNode> Body,
-    FailurePolicy OnFailure) : IrNode(Name);
+    FailurePolicy OnFailure) : IrNode(Name)
+{
+    /// <summary>Use an isolated elevated target connection for this Linux session.</summary>
+    public bool Elevate { get; init; }
+}
 
 public enum AssertionGate
 {

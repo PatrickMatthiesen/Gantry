@@ -443,6 +443,42 @@ public sealed class EngineV02Tests
         Assert.DoesNotContain("vault", json);
     }
 
+    [Theory]
+    [InlineData("", false)]
+    [InlineData("defaultElevate: false", false)]
+    [InlineData("defaultElevate: true", true)]
+    public void TargetElevationInheritsTheEnvironmentDefaultUnlessOverridden(string defaultSetting, bool expectedDefault)
+    {
+        using var files = new ConfigurationFiles();
+        files.Write(SolutionLoader.DefaultFileName, """
+            name: test
+            environments: [environments/dev.yaml]
+            projects: [example]
+            """);
+        files.Write("environments/dev.yaml", $$"""
+            {{defaultSetting}}
+            targets:
+              - { id: inherited, address: 192.0.2.1, os: linux }
+              - { id: elevate, address: 192.0.2.2, os: linux }
+              - { id: unprivileged, address: 192.0.2.3, os: linux }
+            """);
+        files.Write("projects/example/envs/dev.yaml", """
+            targets:
+              - { id: inherited, groups: [example] }
+              - { id: elevate, elevate: true }
+              - { id: unprivileged, elevate: false }
+              - { id: project-only, address: 192.0.2.4, os: linux }
+            """);
+
+        var environment = Assert.Single(new SolutionLoader().Load(files.Root).Environments);
+        Assert.All(environment.Targets, target => Assert.Equal(expectedDefault, target.Elevate));
+        var targets = environment.ProjectConfigs["example"].Targets.ToDictionary(target => target.Id);
+        Assert.Equal(expectedDefault, targets["inherited"].Elevate);
+        Assert.Equal(expectedDefault, targets["project-only"].Elevate);
+        Assert.True(targets["elevate"].Elevate);
+        Assert.False(targets["unprivileged"].Elevate);
+    }
+
     [Fact]
     public async Task GlobFiltersValidationConnectionsPlanAndMutations()
     {

@@ -3,7 +3,6 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Secrets;
 
 namespace Gantry.Engine;
 
@@ -22,14 +21,15 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         var validation = new Validation(request.Environment, cancellationToken, providerValidator);
         validation.Check(request, selection);
         var source = EnvironmentSources.Find(request.Environment);
-        var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input", ConfigLayer.Environment)
-            .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source)))
+        using var redaction = new ConfigurationRedaction(request, selection.Targets);
+        var provenance = Provenance(request.Environment.Inputs, request.Environment.InputOrigins, "input",
+                ConfigLayer.Environment, redaction.MaskInput)
+            .Concat(selection.Targets.SelectMany(target => TargetProvenance(target, request.Environment, source, redaction)))
             .Concat(ProxyProvenance(request.Environment, source));
-        var redactor = new SecretRedactor();
         var diagnostics = validation.Diagnostics.Select(diagnostic => diagnostic with
         {
-            Message = redactor.Redact(diagnostic.Message),
-            Suggestion = diagnostic.Suggestion is { } suggestion ? redactor.Redact(suggestion) : null
+            Message = redaction.RedactText(diagnostic.Message),
+            Suggestion = diagnostic.Suggestion is { } suggestion ? redaction.RedactText(suggestion) : null
         }).ToArray();
         return (new CheckResult(diagnostics) { Provenance = provenance.ToArray() },
             Stopwatch.GetElapsedTime(started));
@@ -52,15 +52,16 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
     }
 
     private static IEnumerable<ResolvedValueInfo> Provenance(IReadOnlyDictionary<string, object?> values,
-        IReadOnlyDictionary<string, ConfigOrigin> origins, string scope, ConfigLayer fallback) =>
-        values.Select(entry => ResolvedValueInfo.FromValue(entry.Key, scope, entry.Value,
-            origins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(fallback, null, null)));
+        IReadOnlyDictionary<string, ConfigOrigin> origins, string scope, ConfigLayer fallback, Func<string, bool> mask) =>
+        values.Select(entry => ConfigurationRedaction.DisplayValue(entry.Key, scope, entry.Value,
+            origins.GetValueOrDefault(entry.Key) ?? new ConfigOrigin(fallback, null, null), mask(entry.Key)));
 
     private static IEnumerable<ResolvedValueInfo> TargetProvenance(TargetHost target,
-        EnvironmentConfig environment, EnvironmentSource? source)
+        EnvironmentConfig environment, EnvironmentSource? source, ConfigurationRedaction redaction)
     {
         var scope = $"target:{target.Id}";
-        foreach (var entry in Provenance(target.Variables, target.VariableOrigins, scope, ConfigLayer.Target))
+        foreach (var entry in Provenance(target.Variables, target.VariableOrigins, scope, ConfigLayer.Target,
+                     key => redaction.MaskVariable(target, key)))
             yield return entry;
 
         var proxyId = SolutionLoader.SelectedProxyId(target, environment.DefaultProxy);
@@ -140,13 +141,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             foreach (var target in selection.Targets)
             {
                 CheckProxy(target, checkedProxies);
-                foreach (var rule in environment.TargetSchemas)
+                foreach (var targetSchema in ConfigurationRedaction.TargetSchemas(environment, target))
                 {
-                    if (string.IsNullOrEmpty(rule.Group) || target.Groups.Contains(rule.Group, StringComparer.Ordinal))
-                    {
-                        CheckSchema(rule.Schema, target.Variables, target.VariableOrigins,
-                            _source?.Targets.GetValueOrDefault(target.Id) ?? InputLocation, target.Id);
-                    }
+                    CheckSchema(targetSchema, target.Variables, target.VariableOrigins,
+                        _source?.Targets.GetValueOrDefault(target.Id) ?? InputLocation, target.Id);
                 }
             }
             Block(pipeline.Body, selection.Targets, [], pipeline.Name, selection, pipelineLevel: true);
@@ -258,7 +256,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
 
         private void Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> targets,
             HashSet<ValueRef> defined, string scope, TargetSelection selection, bool inSession = false,
-            bool pipelineLevel = false)
+            bool pipelineLevel = false, bool inElevatedSession = false)
         {
             foreach (var node in nodes)
             {
@@ -269,6 +267,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 switch (node)
                 {
                     case ScopeNode nested:
+                        CheckExclusionReferences(nested.Targets, path);
                         IReadOnlyList<TargetHost> selected;
                         try
                         {
@@ -295,19 +294,22 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");
                             }
                         }
-                        catch (InvalidOperationException)
+                        catch (InvalidOperationException exception)
                         {
-                            Error("SELECTOR_CARDINALITY", $"{path} has a selector that does not match exactly one target.");
+                            Error("SELECTOR_CARDINALITY", $"{path} has an invalid target selector. {exception.Message}");
                             selected = [];
                         }
                         _hasPipelineTargets |= selected.Count > 0;
                         if (nested.MaxInFlight is <= 0)
                             Error("SCOPE_CONCURRENCY", $"{path} requires a positive MaxInFlight.");
-                        var inherited = selected.All(target => targets.Any(parent => parent.Id == target.Id))
-                            ? defined : [];
+                        var staysInScope = selected.All(target => targets.Any(parent => parent.Id == target.Id));
+                        if (inElevatedSession && !staysInScope)
+                            Error("ELEVATED_SESSION_SCOPE", $"{path} selects a target outside the enclosing elevated session.");
+                        var inherited = staysInScope ? defined : [];
                         var scopeValues = new HashSet<ValueRef>(inherited);
-                        Block(nested.Body, selected, scopeValues, path, selection, inSession);
-                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession);
+                        Block(nested.Body, selected, scopeValues, path, selection, inSession,
+                            inElevatedSession: inElevatedSession);
+                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession, inElevatedSession);
                         if (nested.Export is { } scopeExport)
                         {
                             if (!pipelineLevel)
@@ -333,6 +335,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             DefineController(local.Output);
                         break;
                     case SessionNode session:
+                        if (session.Elevate)
+                            foreach (var target in targets.Where(target => target.Os != TargetOs.Linux))
+                                Error("ELEVATED_SESSION_PLATFORM", $"{path} requires Linux, but target '{target.Id}' is {target.Os}.");
                         if (session.Shell is { } shell)
                         {
                             foreach (var target in targets)
@@ -342,14 +347,20 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             }
                         }
                         var sessionValues = new HashSet<ValueRef>(defined);
-                        Block(session.Init, targets, sessionValues, $"{path} / Init", selection, inSession: true);
-                        Block(session.Body, targets, sessionValues, path, selection, inSession: true);
-                        Rescue(session.OnFailure, targets, defined, path, selection, inSession: true);
+                        var elevated = inElevatedSession || session.Elevate;
+                        Block(session.Init, targets, sessionValues, $"{path} / Init", selection,
+                            inSession: true, inElevatedSession: elevated);
+                        Block(session.Body, targets, sessionValues, path, selection,
+                            inSession: true, inElevatedSession: elevated);
+                        Rescue(session.OnFailure, targets, defined, path, selection,
+                            inSession: true, inElevatedSession: elevated);
                         break;
                     case WhenNode conditional:
                         Operand(conditional.Condition);
-                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection, inSession);
-                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection, inSession);
+                        Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection,
+                            inSession, inElevatedSession: inElevatedSession);
+                        Block(conditional.OtherwiseBody, targets, new HashSet<ValueRef>(defined), $"{path} / Otherwise", selection,
+                            inSession, inElevatedSession: inElevatedSession);
                         break;
                     case AssertNode assertion:
                         Operand(assertion.Condition);
@@ -357,6 +368,21 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case ComputeNode compute:
                         Dependencies(compute.Dependencies);
                         Define(compute.Output);
+                        break;
+                    case ReadHostFactsNode facts:
+                        if (facts.Outputs.IsDefaultOrEmpty)
+                        {
+                            Error("HOST_FACT_OUTPUT", $"{path} requires at least one fact output.");
+                            break;
+                        }
+                        foreach (var fact in facts.Outputs)
+                        {
+                            if (fact is null || fact.Output is null || fact.Output.IsTargetValue ||
+                                fact.Output.ValueType != HostFactProbe.OutputType(fact.Kind))
+                                Error("HOST_FACT_OUTPUT", $"{path} requires a typed output for each host fact.");
+                            else
+                                Define(fact.Output);
+                        }
                         break;
                     case ReadFileNode read:
                         Profile(read.Path);
@@ -457,6 +483,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         break;
                     case ServiceEnsureNode ensure:
                         Profile(ensure.Service);
+                        if (inElevatedSession && (ensure.DesiredState == ServiceState.Stopped ||
+                            ensure.Service is { } service && service.TrySelect(TargetOs.Linux, out var linux) &&
+                            linux is SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null }))
+                            Error("ELEVATED_SESSION_SERVICE", $"{path} can stop a service that requires recovery beyond the elevated session.");
                         Dependencies(ensure.RestartOnChange);
                         Dependencies(ensure.ReloadOnChange);
                         if (ensure.ReloadOnChange.Count > 0)
@@ -467,6 +497,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         break;
                     case ServiceActionNode action:
                         Profile(action.Service);
+                        if (inElevatedSession && action.Action is ServiceAction.Stop or ServiceAction.RestoreIfStoppedByRun)
+                            Error("ELEVATED_SESSION_SERVICE", $"{path} requires stop tracking beyond the elevated session.");
                         if (action.Action == ServiceAction.Reload)
                             ServiceReload(action.Service);
                         Define(action.Output);
@@ -589,6 +621,47 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
             }
         }
 
+        private void CheckExclusionReferences(TargetSelector selector, string path)
+        {
+            // A filter can omit a known exclusion. Validate names against the full inventory.
+            foreach (var reference in ExclusionReferences(selector, excluded: false).Distinct())
+            {
+                switch (reference)
+                {
+                    case HostSelector host:
+                        CheckName("host", host.Host, environment.Targets.Select(target => target.Id));
+                        break;
+                    case GroupSelector group:
+                        CheckName("group", group.Group, environment.Targets.SelectMany(target => target.Groups));
+                        break;
+                }
+            }
+
+            void CheckName(string kind, string name, IEnumerable<string> knownNames)
+            {
+                var names = knownNames.ToHashSet(StringComparer.Ordinal);
+                if (names.Contains(name))
+                    return;
+
+                Diagnostics.Add(new Diagnostic("SELECTOR_EXCLUSION_UNKNOWN", DiagnosticSeverity.Error,
+                    $"{path} excludes by {kind} '{name}', which is unknown in environment '{environment.Name}'.",
+                    environment.SourceFile, _source?.RootLine,
+                    string.IsNullOrEmpty(name) ? null : SpellingSuggestion(name, names)));
+            }
+        }
+
+        private static IEnumerable<TargetSelector> ExclusionReferences(TargetSelector selector, bool excluded) =>
+            selector switch
+            {
+                ExceptSelector except => ExclusionReferences(except.Include, excluded)
+                    .Concat(ExclusionReferences(except.Exclude, excluded: true)),
+                IntersectSelector intersect => intersect.Selectors.SelectMany(child => ExclusionReferences(child, excluded)),
+                UnionSelector union => union.Selectors.SelectMany(child => ExclusionReferences(child, excluded)),
+                ExactlyOneSelector one => ExclusionReferences(one.Inner, excluded),
+                HostSelector or GroupSelector when excluded => [selector],
+                _ => []
+            };
+
         private void CheckTargetVariable(ValueRef reference, string variable, TargetHost target, string path)
         {
             var targetOrigin = _source?.Targets.GetValueOrDefault(target.Id);
@@ -607,10 +680,11 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         }
 
         private void Rescue(FailurePolicy failure, IReadOnlyList<TargetHost> targets, HashSet<ValueRef> defined,
-            string scope, TargetSelection selection, bool inSession)
+            string scope, TargetSelection selection, bool inSession, bool inElevatedSession)
         {
             if (failure is FailurePolicy.Rescue rescue)
-                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection, inSession);
+                Block(rescue.Body, targets, new HashSet<ValueRef>(defined), $"{scope} / Rescue", selection,
+                    inSession, inElevatedSession: inElevatedSession);
         }
 
         private void CheckSecret(SecretRef? reference, string context, ConfigOrigin? origin)

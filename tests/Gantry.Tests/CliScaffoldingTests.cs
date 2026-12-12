@@ -32,6 +32,11 @@ public sealed class CliScaffoldingTests
         Assert.Equal("dev", manifest.DefaultEnvironment);
         Assert.False(manifest.Environments[0].Protected);
         Assert.True(manifest.Environments[1].Protected);
+        Assert.All(manifest.Environments, environment =>
+        {
+            Assert.Contains("defaultElevate: false", File.ReadAllLines(solution.PathFor($"environments/{environment.Name}.yaml")));
+            Assert.False(Assert.Single(environment.ProjectConfigs["example"].Targets).Elevate);
+        });
 
         solution.UseLocalHost();
         using var list = await RunJsonAsync(solution.Root, "list");
@@ -53,14 +58,18 @@ public sealed class CliScaffoldingTests
 
         File.AppendAllText(solution.Host, "// Keep this without --force.\n");
         File.AppendAllText(solution.PathFor(".gitignore"), "local.txt\n");
+        var devInventory = solution.PathFor("environments/dev.yaml");
+        File.WriteAllText(devInventory, File.ReadAllText(devInventory).Replace("defaultElevate: false", "defaultElevate: true", StringComparison.Ordinal));
         var refused = await RunFromAsync(solution.Root, ["init", "--json"]);
         Assert.Equal(1, refused.ExitCode);
         Assert.Contains("--force", refused.Output);
         Assert.Contains("Keep this", File.ReadAllText(solution.Host));
+        Assert.Contains("defaultElevate: true", File.ReadAllLines(devInventory));
 
         using var forced = await RunJsonAsync(solution.Root, "init", "--force");
         Assert.DoesNotContain("Keep this", File.ReadAllText(solution.Host));
         Assert.Contains("local.txt", File.ReadAllLines(solution.PathFor(".gitignore")));
+        Assert.Contains("defaultElevate: false", File.ReadAllLines(devInventory));
     }
 
     [Fact]

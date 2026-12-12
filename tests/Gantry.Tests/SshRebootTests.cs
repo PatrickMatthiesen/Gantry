@@ -19,9 +19,10 @@ public sealed class SshRebootTests
     private static readonly TargetHost Windows = new("windows", "example.test", TargetOs.Windows) { Elevate = true };
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ReturnsOnlyFreshRootAfterDisconnectOrSuccessfulExit(bool disconnect)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ReturnsOnlyFreshRootAfterDisconnectOrSuccessfulExit(bool disconnect, bool typedFailure)
     {
         var rootStream = new ScriptedStream(Result(OriginalBoot),
             disconnect ? nonce => $"\u001e{nonce}:out\u001f" : Result());
@@ -35,7 +36,9 @@ public sealed class SshRebootTests
             Assert.True(rootStream.IsDisposed);
             return ++attempts switch
             {
-                1 => throw new SocketException((int)SocketError.ConnectionRefused),
+                1 => throw (typedFailure
+                    ? new SshTargetConnectionException(SshConnectionFailure.Unreachable, SshConnectionHop.Target)
+                    : new SocketException((int)SocketError.ConnectionRefused)),
                 2 => ValueTask.FromResult<ITargetSession>(Session(Linux, early)),
                 3 => ValueTask.FromResult<ITargetSession>(Session(Linux, invalid)),
                 4 => ValueTask.FromResult<ITargetSession>(replacement),
@@ -128,6 +131,28 @@ public sealed class SshRebootTests
         await using var verified = await root.RebootAsync(TimeSpan.FromSeconds(5));
 
         Assert.True(rootStream.IsDisposed);
+        Assert.False(fresh.IsDisposed);
+        Assert.Single(fresh.Commands);
+    }
+
+    [Fact]
+    public async Task RebootInvalidatesTheConnectionBeforeReconnecting()
+    {
+        var target = Linux with { Elevate = false };
+        var original = new ScriptedStream(Result(OriginalBoot), Result());
+        var fresh = new ScriptedStream(Result(NewBoot));
+        bool? retained = null;
+        await using var root = new SshTargetSession(target, new PersistentShellChannel(original, ShellKind.Sh),
+            (_, _) => throw new InvalidOperationException("Unexpected child session."),
+            reopenSession: _ =>
+            {
+                Assert.True(original.IsDisposed);
+                Assert.Equal(false, retained);
+                return ValueTask.FromResult<ITargetSession>(Session(target, fresh));
+            }, finishPreflight: reusable => retained = reusable);
+
+        await using var replacement = await root.RebootAsync(TimeSpan.FromSeconds(5));
+
         Assert.False(fresh.IsDisposed);
         Assert.Single(fresh.Commands);
     }

@@ -36,7 +36,12 @@ internal class PipelineOptions : SolutionOptions
     public string? Target { get; init; }
 }
 
-internal sealed class ShowOptions : PipelineOptions;
+internal sealed class ShowOptions : PipelineOptions
+{
+    [CommandOption("--redact")]
+    [System.ComponentModel.Description("Mask all input and target variable values in the output.")]
+    public bool Redact { get; init; }
+}
 
 internal sealed class CheckOptions : PipelineOptions
 {
@@ -45,18 +50,38 @@ internal sealed class CheckOptions : PipelineOptions
 
     [CommandOption("--explain")]
     public bool Explain { get; init; }
+
+    [CommandOption("--redact")]
+    [System.ComponentModel.Description("Mask all input and target variable values in --explain output.")]
+    public bool Redact { get; init; }
 }
 
-internal sealed class PlanOptions : PipelineOptions
+internal class ExecutionOptions : PipelineOptions
+{
+    [CommandOption("--history-dir <PATH>")]
+    [System.ComponentModel.Description("Save a sanitized JSON record of the run in this directory.")]
+    public string? HistoryDirectory { get; init; }
+}
+
+internal sealed class PlanOptions : ExecutionOptions
 {
     [CommandOption("--skip-secrets")]
     public bool SkipSecrets { get; init; }
+
+    [CommandOption("--out <PATH>")]
+    [System.ComponentModel.Description("Save a redacted plan artifact for later approval. Requires --env.")]
+    public string? Out { get; init; }
 }
 
-internal sealed class ApplyOptions : PipelineOptions
+internal sealed class ApplyOptions : ExecutionOptions
 {
     [CommandOption("--yes")]
+    [System.ComponentModel.Description("Approve apply without an interactive prompt.")]
     public bool Yes { get; init; }
+
+    [CommandOption("--approved-plan <PATH>")]
+    [System.ComponentModel.Description("Require fresh preflight to match a saved plan. Requires --env and separate confirmation.")]
+    public string? ApprovedPlan { get; init; }
 }
 
 internal sealed class CheckCommand : AsyncCommand<CheckOptions>
@@ -142,9 +167,12 @@ internal sealed class CommandRuntime(
     public async Task<int> RunAsync(ExecutionPhase phase, PipelineOptions settings, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
+        var history = settings is ExecutionOptions { HistoryDirectory: { } directory }
+            ? new ExecutionHistory(directory, phase)
+            : null;
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
-        var progress = new ExecutionProgress(settings.Json ? json : terminal);
+        var progress = new ExecutionProgress(settings.Json ? json : terminal, history);
         var show = settings is ShowOptions;
         string? solutionDirectory = null;
 
@@ -159,9 +187,23 @@ internal sealed class CommandRuntime(
                         Suggestion: "Remove those arguments to check all pipelines, or omit --all to check one pipeline."));
             }
 
+            if (settings is CheckOptions { Redact: true, Explain: false })
+                return RenderFailure(new Diagnostic("CHECK_REDACT_REQUIRES_EXPLAIN", DiagnosticSeverity.Error,
+                    "--redact requires --explain when checking a pipeline."));
+
+            var planOutput = (settings as PlanOptions)?.Out;
+            var approvedPlanPath = (settings as ApplyOptions)?.ApprovedPlan;
+            var usesSavedPlan = planOutput is not null || approvedPlanPath is not null;
+            if (usesSavedPlan && string.IsNullOrWhiteSpace(settings.Environment))
+                throw SavedPlan.Error("PLAN_ARTIFACT_ENV_REQUIRED", "Saved plan commands require an explicit --env <name>.");
+            if (planOutput is not null && settings is PlanOptions { SkipSecrets: true })
+                throw SavedPlan.Error("PLAN_ARTIFACT_SKIP_SECRETS", "--out requires secret resolution. Omit --skip-secrets.");
+
+            var approvedPlan = approvedPlanPath is null ? null : SavedPlan.Read(approvedPlanPath);
             var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
             solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
-            var solution = _loader.Load(solutionPath);
+            var planInputs = usesSavedPlan ? new SavedPlanInputs(solutionPath) : null;
+            var solution = _loader.Load(solutionPath, planInputs is null ? null : planInputs.RecordYaml);
             if (settings is CheckOptions { All: true })
             {
                 var entries = await CheckAllAsync(solution, solutionPath, settings.Environment, cancellationToken);
@@ -175,12 +217,18 @@ internal sealed class CommandRuntime(
             var resolution = CliContextResolver.ResolveEnvironment(solution, solutionPath, settings.Environment,
                 Environment.GetEnvironmentVariable("GANTRY_ENV"), settings.Target);
             var environment = resolution.Environment;
+            if (history is not null)
+                history.EnvironmentName = environment.Name;
             if (settings.Json)
                 json.EnvironmentResolution = resolution;
             else
                 terminal.RenderEnvironment(resolution);
 
             CliContextResolver.RequireExplicitApplyEnvironment(phase, resolution, settings.Environment is not null);
+            if (settings is ApplyOptions { Yes: false } && (settings.Json || !console.Profile.Capabilities.Interactive))
+                return RenderFailure(new Diagnostic("APPLY_CONFIRMATION_REQUIRED", DiagnosticSeverity.Error,
+                    "Apply requires --yes with --json or without an interactive terminal."));
+
             var pipelineName = show && settings.PipelineArgument is null && settings.Pipeline is null
                 ? null
                 : ResolvePipeline();
@@ -192,10 +240,14 @@ internal sealed class CommandRuntime(
 
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
+            if (history is not null)
+                history.PipelineName = pipelineName;
 
             var request = PrepareRequest(registration, environment, settings.Target, out var diagnostics);
             if (request is null)
                 return RenderDiagnostics(diagnostics);
+            if (settings is ShowOptions { Redact: true } or CheckOptions { Redact: true })
+                request = request with { RedactConfigurationValues = true };
             if (show)
             {
                 var check = offlineFactory.Check(request, cancellationToken);
@@ -212,13 +264,58 @@ internal sealed class CommandRuntime(
 
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
             var engine = factory.Create(request.Environment, skipSecrets);
+            if (approvedPlan is not null && !engine.SupportsApplyApproval)
+                throw SavedPlan.Error("PLAN_ARTIFACT_APPROVAL_UNSUPPORTED",
+                    "This engine cannot validate an approved plan before apply.");
+
+            var planContext = planInputs?.Bind(pipelineName, registration, request, engine, _loader.ProjectEntries(solution),
+                solution.Host, cancellationToken);
+            if (approvedPlan is not null)
+                approvedPlan.ValidateContext(planContext!);
 
             switch (phase)
             {
                 case ExecutionPhase.Check:
                     return Render(await engine.CheckAsync(request, cancellationToken));
                 case ExecutionPhase.Plan:
-                    return RenderPlan(await engine.PlanAsync(request, progress, cancellationToken));
+                    var plan = await engine.PlanAsync(request, progress, cancellationToken);
+                    if (planOutput is not null && plan.Succeeded)
+                    {
+                        try
+                        {
+                            SavedPlan.Capture(planContext!, plan).Write(planOutput, cancellationToken);
+                        }
+                        catch (CliDiagnosticException exception)
+                        {
+                            plan = plan with { Diagnostics = [.. plan.Diagnostics, exception.Diagnostic] };
+                        }
+                    }
+                    return RenderPlan(plan);
+                case ExecutionPhase.Apply when settings is ApplyOptions apply && (!apply.Yes || approvedPlan is not null):
+                    if (!engine.SupportsApplyApproval)
+                        return RenderFailure(new Diagnostic("APPLY_CONFIRMATION_UNSUPPORTED", DiagnosticSeverity.Error,
+                            "This engine requires --yes because it does not support interactive apply approval."));
+
+                    var approved = false;
+                    var result = await engine.ApplyAsync(request with
+                    {
+                        ApproveApplyAsync = async (plan, token) =>
+                        {
+                            if (!plan.Succeeded)
+                                return false;
+                            approvedPlan?.ValidatePreflight(plan);
+                            if (apply.Yes)
+                                return approved = true;
+                            terminal.RenderApplyPreflight(plan, stopwatch.Elapsed);
+                            approved = await console.ConfirmAsync("Apply this plan?", defaultValue: false, token);
+                            return approved;
+                        }
+                    }, progress, cancellationToken);
+
+                    return result.Succeeded && !approved
+                        ? RenderFailure(new Diagnostic("APPLY_CONFIRMATION_MISSING", DiagnosticSeverity.Error,
+                            "The engine reported a successful apply without approval."))
+                        : RenderApply(result);
                 default:
                     return RenderApply(await engine.ApplyAsync(request, progress, cancellationToken));
             }
@@ -230,12 +327,17 @@ internal sealed class CommandRuntime(
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             RenderFailure(new Diagnostic("RUN_CANCELLED", DiagnosticSeverity.Error, "Gantry cancelled the operation."));
+            history?.MarkCancelled();
             return 130;
         }
         catch (Exception)
         {
             return RenderFailure(new Diagnostic("RUN_FAILED", DiagnosticSeverity.Error,
                 "Gantry could not complete the operation."));
+        }
+        finally
+        {
+            history?.Write(stopwatch.Elapsed);
         }
 
         int RenderFailure(Diagnostic diagnostic) => RenderDiagnostics([diagnostic]);
@@ -263,6 +365,7 @@ internal sealed class CommandRuntime(
 
         int RenderPlan(PlanResult result)
         {
+            history?.Complete(result);
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -272,6 +375,7 @@ internal sealed class CommandRuntime(
 
         int RenderApply(ApplyResult result)
         {
+            history?.Complete(result);
             if (settings.Json)
                 json.Render(result, stopwatch.Elapsed);
             else
@@ -397,7 +501,7 @@ internal sealed class CommandRuntime(
         }
     }
 
-    private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer) : IProgress<ExecutionEvent>
+    private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer, ExecutionHistory? history) : IProgress<ExecutionEvent>
     {
         private int _renderedStep;
 
@@ -405,6 +509,7 @@ internal sealed class CommandRuntime(
 
         public void Report(ExecutionEvent value)
         {
+            history?.Observe(value);
             if (value.Kind == ExecutionEventKind.StepCompleted)
                 Interlocked.Exchange(ref _renderedStep, 1);
             renderer.Report(value);

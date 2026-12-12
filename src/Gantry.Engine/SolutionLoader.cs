@@ -1,5 +1,7 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
 using Gantry.Core.Model;
 using YamlDotNet.Core;
 using YamlDotNet.RepresentationModel;
@@ -12,7 +14,10 @@ public sealed partial class SolutionLoader
 
     public const string DefaultFileName = SolutionManifest.DefaultFileName;
 
-    public SolutionManifest Load(string path)
+    public SolutionManifest Load(string path) => Load(path, null);
+
+    /// <summary>Optionally records the path and SHA-256 of each YAML input as it is read.</summary>
+    public SolutionManifest Load(string path, Action<string, string>? recordInputDigest)
     {
         if (Directory.Exists(path))
             path = Path.Combine(path, DefaultFileName);
@@ -37,7 +42,7 @@ public sealed partial class SolutionLoader
             var realRoot = ResolveRealPath(directory);
             var projectFolders = FindProjectFolders(directory, realRoot);
             var loaded = environments.Select(path => LoadEnvironment(path, defaults, environmentSchema, targetSchemas,
-                proxies, projectFolders, realRoot)).ToArray();
+                proxies, projectFolders, realRoot, recordInputDigest)).ToArray();
             var names = new HashSet<string>(StringComparer.Ordinal);
             foreach (var environment in loaded)
             {
@@ -59,7 +64,7 @@ public sealed partial class SolutionLoader
             };
             Projects.Add(solution, projects);
             return solution;
-        });
+        }, recordInputDigest);
     }
 
     public IReadOnlyList<ProjectEntry> ProjectEntries(SolutionManifest solution) =>
@@ -107,7 +112,8 @@ public sealed partial class SolutionLoader
 
     private static EnvironmentConfig LoadEnvironment(string path, ConfigValues defaults,
         InputSchema? environmentSchema, IReadOnlyList<TargetSchemaRule> targetSchemas, ProxySettings solutionProxies,
-        IReadOnlyList<string>? projectFolders = null, string? solutionRoot = null)
+        IReadOnlyList<string>? projectFolders = null, string? solutionRoot = null,
+        Action<string, string>? recordInputDigest = null)
     {
         var folder = Directory.Exists(path);
         var environmentFile = Path.GetFullPath(folder ? Path.Combine(path, "env.yaml") : path);
@@ -160,14 +166,14 @@ public sealed partial class SolutionLoader
                     }, StringComparer.Ordinal), targetOrigins, proxies.Sources);
             var projects = new Dictionary<string, EnvironmentConfig>(StringComparer.Ordinal);
             if (folder || Path.GetFileName(file) == "env.yaml")
-                LoadLegacyProjects(projects, directory, realRoot, environment, source, proxies, targetDefaults);
+                LoadLegacyProjects(projects, directory, realRoot, environment, source, proxies, targetDefaults, recordInputDigest);
             if (projectFolders is { Count: > 0 })
-                LoadProjects(projects, projectFolders, solutionRoot!, environment, source, proxies, targetDefaults);
+                LoadProjects(projects, projectFolders, solutionRoot!, environment, source, proxies, targetDefaults, recordInputDigest);
             if (projects.Count > 0)
                 environment = environment with { ProjectConfigs = projects };
             EnvironmentSources.Add(environment, source);
             return environment;
-        });
+        }, recordInputDigest);
     }
 
     private static TargetSchemaRule[] ReadTargetSchemas(YamlMappingNode root, string file) =>
@@ -226,14 +232,22 @@ public sealed partial class SolutionLoader
 
     private static bool IsYaml(string file) => Path.GetExtension(file) is ".yaml" or ".yml";
 
-    private static T Read<T>(string path, Func<string, YamlMappingNode, T> parse)
+    private static T Read<T>(string path, Func<string, YamlMappingNode, T> parse,
+        Action<string, string>? recordInputDigest = null)
     {
         var fullPath = Path.GetFullPath(path);
         try
         {
             using var reader = File.OpenText(fullPath);
             var yaml = new YamlStream();
-            yaml.Load(reader);
+            if (recordInputDigest is null)
+                yaml.Load(reader);
+            else
+            {
+                var text = reader.ReadToEnd();
+                recordInputDigest(fullPath, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))));
+                yaml.Load(new StringReader(text));
+            }
             if (yaml.Documents.Count != 1)
                 throw Invalid(fullPath, null, "Expected one YAML document.");
             return parse(fullPath, Map(yaml.Documents[0].RootNode, fullPath));

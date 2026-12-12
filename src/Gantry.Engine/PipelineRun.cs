@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Globalization;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -15,7 +16,8 @@ internal sealed partial class PipelineRun(
     bool skipSecrets,
     ExecutionPhase phase,
     IProgress<ExecutionEvent>? events,
-    CancellationToken cancellationToken) : IDisposable
+    CancellationToken cancellationToken,
+    Func<TargetHost, CancellationToken, ValueTask<ITargetSession>>? openInitialSession = null) : IDisposable
 {
     private readonly ConcurrentDictionary<string, HostContext> _connected = new(StringComparer.Ordinal);
     private readonly TargetSelection _selection = new(request);
@@ -25,8 +27,11 @@ internal sealed partial class PipelineRun(
     private readonly ConcurrentQueue<string> _unavailableCleanupTargets = new();
     private readonly ControllerValues _controller = new();
     private readonly bool _suppressSummaries = HasRedactedControllerValue(request.Pipeline.Body);
+    private readonly int? _connectionLimit = ConnectionLimit(request.MaxConnections);
+    private TargetHost[] _targets = [];
     private bool Planning => phase == ExecutionPhase.Plan;
 
+    public IReadOnlyList<string> TargetIds => _targets.Select(target => _redactor.Redact(target.Id)).ToArray();
     public ConcurrentQueue<PlannedStep> PlannedSteps { get; } = new();
     public ConcurrentQueue<AppliedStep> AppliedSteps { get; } = new();
     public List<Diagnostic> Diagnostics { get; } = [];
@@ -38,23 +43,25 @@ internal sealed partial class PipelineRun(
         var inventory = _selection.Targets;
         var selected = new HashSet<string>(StringComparer.Ordinal);
         CollectTargets(request.Pipeline.Body, inventory, selected);
+        _targets = inventory.Where(target => selected.Contains(target.Id)).ToArray();
         Report(ExecutionEventKind.RunStarted, path);
         try
         {
-            var connection = await Across(
-                inventory.Where(target => selected.Contains(target.Id)).ToArray(), [],
+            var connection = await Across(_targets, [],
                 target => target.Id, path, new FailurePolicy.Continue(), async target =>
                 {
-                    var session = await transport.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
+                    var session = await (openInitialSession ?? transport.OpenSessionAsync)(target, cancellationToken)
+                        .ConfigureAwait(false);
                     _connected[target.Id] = new HostContext(target, session, _controller);
                     if (target.Elevate && !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
                         throw new StepException("ELEVATION_REQUIRED", "The target session could not verify elevation.");
-                }, "TARGET_CONNECTION", "Could not connect to or verify the target.").ConfigureAwait(false);
+                }, "TARGET_CONNECTION", "Could not connect to or verify the target.",
+                maxConcurrency: _connectionLimit).ConfigureAwait(false);
             if (connection.Succeeded)
             {
                 var hosts = inventory.Where(target => _connected.ContainsKey(target.Id))
                     .Select(target => _connected[target.Id]).ToArray();
-                var result = await Block(request.Pipeline.Body, hosts, new HashSet<string>(StringComparer.Ordinal), [], path, new FailurePolicy.Stop())
+                var result = await Block(request.Pipeline.Body, hosts, null, [], path, new FailurePolicy.Stop())
                     .ConfigureAwait(false);
                 foreach (var failure in result.Failures)
                     Record(failure, DiagnosticSeverity.Error);
@@ -67,13 +74,35 @@ internal sealed partial class PipelineRun(
         }
         finally
         {
-            if (!Planning)
-                await RecoverStops(_connected.Values, path).ConfigureAwait(false);
-            await CloseSessions(_connected.Values, path).ConfigureAwait(false);
+            try
+            {
+                if (!Planning)
+                    await RecoverStops(_connected.Values, path).ConfigureAwait(false);
+            }
+            finally
+            {
+                await CloseSessions(_connected.Values, path).ConfigureAwait(false);
+            }
             foreach (var target in _unavailableCleanupTargets.Distinct(StringComparer.Ordinal))
                 Record(UnavailableTransport(target, path), DiagnosticSeverity.Error);
             Report(ExecutionEventKind.RunCompleted, path, duration: Stopwatch.GetElapsedTime(started));
         }
+    }
+
+    private static int? ConnectionLimit(int? configured)
+    {
+        if (configured is null)
+        {
+            var setting = Environment.GetEnvironmentVariable("GANTRY_MAX_CONNECTIONS");
+            if (string.Equals(setting?.Trim(), "unlimited", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            configured = int.TryParse(setting, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) && limit >= 0
+                ? limit
+                : 100;
+        }
+
+        return configured == 0 ? null : configured;
     }
 
     private void CollectTargets(
@@ -111,9 +140,10 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Block(IReadOnlyList<IrNode> nodes, HostContext[] hosts,
-        HashSet<string> excluded, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
+        HostExclusions? excluded, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
     {
         var result = new BlockResult();
+        HostExclusions? continuedExclusions = null;
         foreach (var node in nodes)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -141,15 +171,15 @@ internal sealed partial class PipelineRun(
             }
             if (policy is not FailurePolicy.Continue)
                 break;
-            excluded = new HashSet<string>(excluded, StringComparer.Ordinal);
-            excluded.UnionWith(step.FailedHosts);
-            hosts = hosts.Where(host => !excluded.Contains(host.Id)).ToArray();
+            continuedExclusions ??= new HostExclusions(excluded, result.FailedHosts);
+            excluded = continuedExclusions;
+            hosts = hosts.Where(host => !continuedExclusions.Contains(host.Id)).ToArray();
         }
         return result;
     }
 
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
-        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
+        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
         var selected = _selection.Resolve(scope);
         var hosts = ScopeHosts(selected, parentHosts, excluded);
@@ -171,9 +201,13 @@ internal sealed partial class PipelineRun(
             var result = new BlockResult();
             var export = scope.Export;
             var values = export is null ? null : new Dictionary<string, object?>(StringComparer.Ordinal);
+            // Share the selected targets' membership index across all cohorts.
+            var cohortCandidates = selected.Count > Math.Min(size, hosts.Length) ? HostIds(selected) : null;
             foreach (var cohort in hosts.Chunk(size))
             {
-                var cohortExcluded = ExcludeOtherHosts(excluded, selected.Select(target => target.Id), cohort);
+                var cohortExcluded = cohortCandidates is null
+                    ? excluded
+                    : ExcludeOtherHosts(excluded, cohortCandidates, cohort);
                 var forks = cohort.Select(host => host.Fork()).ToArray();
                 var block = await Block(scope.Body, forks, cohortExcluded,
                     narrowed, path, scope.OnFailure).ConfigureAwait(false);
@@ -204,46 +238,69 @@ internal sealed partial class PipelineRun(
     }
 
     private HostContext[] ScopeHosts(IReadOnlyList<TargetHost> selected, HostContext[] parents,
-        HashSet<string> excluded)
+        HostExclusions? excluded)
     {
         var available = parents.ToDictionary(host => host.Id, StringComparer.Ordinal);
+        var canExpand = !parents.Any(host => host.RootSession.IsScopedElevation);
         var hosts = new List<HostContext>();
         foreach (var target in selected)
         {
             if (available.TryGetValue(target.Id, out var parent))
                 hosts.Add(parent);
-            else if (!excluded.Contains(target.Id) && _connected.TryGetValue(target.Id, out var outside))
+            else if (canExpand && excluded?.Contains(target.Id) != true && _connected.TryGetValue(target.Id, out var outside))
                 hosts.Add(outside);
         }
         return hosts.ToArray();
     }
 
-    private static HashSet<string> ExcludeOtherHosts(HashSet<string> inherited, IEnumerable<string> candidates,
-        IReadOnlyList<HostContext> eligible)
+    private static HashSet<string> HostIds(HostContext[] hosts) =>
+        hosts.Select(host => host.Id).ToHashSet(StringComparer.Ordinal);
+
+    private static HashSet<string> HostIds(IReadOnlyList<TargetHost> targets) =>
+        targets.Select(target => target.Id).ToHashSet(StringComparer.Ordinal);
+
+    private static HostExclusions? ExcludeOtherHosts(HostExclusions? inherited, HashSet<string> candidates,
+        HostContext[] eligible)
     {
-        var allowed = eligible.Select(host => host.Id).ToHashSet(StringComparer.Ordinal);
-        var excluded = new HashSet<string>(inherited, StringComparer.Ordinal);
-        excluded.UnionWith(candidates.Where(candidate => !allowed.Contains(candidate)));
-        return excluded;
+        var allowed = eligible.Length == 0 ? null : HostIds(eligible);
+        return candidates.Count == (allowed?.Count ?? 0)
+            ? inherited
+            : new HostExclusions(inherited, candidates, allowed);
     }
 
     private async Task<BlockResult> Session(SessionNode session, HostContext[] parents,
-        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
+        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
-        var candidates = parents.Select(parent => parent.Id).ToArray();
+        var candidates = HostIds(parents);
         var opened = new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal);
+        var elevatedRoots = session.Elevate ? new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal) : null;
         var started = Stopwatch.GetTimestamp();
         Report(ExecutionEventKind.ScopeStarted, path);
         try
         {
             var opening = await Across(parents, limits, parent => parent.Id, path, session.OnFailure, async parent =>
             {
-                var shell = await parent.Session.OpenChildSessionAsync(session.Name, session.Shell, cancellationToken)
+                var control = parent.RootSession;
+                var shellParent = parent.Session;
+                var kind = session.Shell ?? parent.ActiveSession.Kind;
+                if (elevatedRoots is not null)
+                {
+                    shellParent = await transport.OpenSessionAsync(parent.Target with { Elevate = true }, cancellationToken)
+                        .ConfigureAwait(false);
+                    control = new SessionHolder(shellParent, isScopedElevation: true);
+                    elevatedRoots[parent.Id] = parent.Fork(control, control);
+                    await VerifyScopedElevation(shellParent).ConfigureAwait(false);
+                }
+
+                var shell = await shellParent.OpenChildSessionAsync(session.Name,
+                        session.Elevate ? kind : session.Shell, cancellationToken)
                     .ConfigureAwait(false);
-                var child = new SessionHolder(shell);
-                opened[parent.Id] = parent.Fork(child);
-            }, "SESSION_OPEN", "Could not open the child session.").ConfigureAwait(false);
-            var children = parents.Where(parent => opened.ContainsKey(parent.Id))
+                opened[parent.Id] = parent.Fork(new SessionHolder(shell, kind), control);
+                if (control.IsScopedElevation)
+                    await VerifyScopedElevation(shell).ConfigureAwait(false);
+            }, "SESSION_OPEN", "Could not open the child session.",
+                maxConcurrency: session.Elevate ? _connectionLimit : null).ConfigureAwait(false);
+            var children = parents.Where(parent => opened.ContainsKey(parent.Id) && !opening.FailedHosts.Contains(parent.Id))
                 .Select(parent => opened[parent.Id]).ToArray();
             var sessionExcluded = ExcludeOtherHosts(excluded, candidates, children);
 
@@ -277,7 +334,8 @@ internal sealed partial class PipelineRun(
             if ((!opening.Succeeded || !result.Succeeded) && !Planning && session.OnFailure is FailurePolicy.Rescue rescue)
             {
                 var parentsById = parents.ToDictionary(parent => parent.Id, StringComparer.Ordinal);
-                var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.ActiveSession)).ToArray();
+                var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.ActiveSession, child.RootSession))
+                    .ToArray();
                 result = await Rescue(rescue, result, rescueContexts, sessionExcluded, limits, path).ConfigureAwait(false);
             }
             result.Merge(opening);
@@ -286,14 +344,22 @@ internal sealed partial class PipelineRun(
         finally
         {
             await CloseSessions(opened.Values, path).ConfigureAwait(false);
+            if (elevatedRoots is not null)
+                await CloseSessions(elevatedRoots.Values, path).ConfigureAwait(false);
             Report(ExecutionEventKind.ScopeCompleted, path, duration: Stopwatch.GetElapsedTime(started));
         }
     }
 
-    private async Task<BlockResult> Conditional(WhenNode conditional, HostContext[] hosts,
-        HashSet<string> excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+    private async Task VerifyScopedElevation(ITargetSession session)
     {
-        var candidates = hosts.Select(host => host.Id).ToArray();
+        if (!session.Target.Elevate || !await session.CheckElevationAsync(cancellationToken).ConfigureAwait(false))
+            throw new StepException("ELEVATION_REQUIRED", "The elevated session could not verify elevation.");
+    }
+
+    private async Task<BlockResult> Conditional(WhenNode conditional, HostContext[] hosts,
+        HostExclusions? excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+    {
+        var candidates = HostIds(hosts);
         var choices = new ConcurrentDictionary<string, bool>();
         var pending = new ConcurrentDictionary<string, byte>();
         var result = await Across(hosts, limits, host => host.Id, path, policy, host =>
@@ -330,7 +396,7 @@ internal sealed partial class PipelineRun(
         return result;
     }
 
-    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, HashSet<string> excluded,
+    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, HostExclusions? excluded,
         string[] parent, string reason)
     {
         if (hosts.Length == 0)
@@ -343,8 +409,10 @@ internal sealed partial class PipelineRun(
                 case ScopeNode scope:
                     var selected = _selection.Resolve(scope);
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
-                    DeferBlock(scope.Body, selectedHosts, ExcludeOtherHosts(excluded,
-                        selected.Select(target => target.Id), selectedHosts), path, reason);
+                    var scopeExcluded = selected.Count == selectedHosts.Length
+                        ? excluded
+                        : ExcludeOtherHosts(excluded, HostIds(selected), selectedHosts);
+                    DeferBlock(scope.Body, selectedHosts, scopeExcluded, path, reason);
                     break;
                 case SessionNode session:
                     DeferBlock(session.Init, hosts, excluded, [.. path, "Init"], reason);
@@ -371,6 +439,13 @@ internal sealed partial class PipelineRun(
                         RecordPlan(host, path, PlanDisposition.Deferred, $"{DescribeWait(wait)} {reason}");
                     }
                     break;
+                case ReadHostFactsNode facts:
+                    foreach (var host in hosts)
+                    {
+                        DeferHostFacts(facts, host);
+                        RecordPlan(host, path, PlanDisposition.Deferred, reason);
+                    }
+                    break;
                 default:
                     foreach (var host in hosts)
                     {
@@ -385,7 +460,7 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Rescue(FailurePolicy.Rescue rescue, BlockResult original, HostContext[] hosts,
-        HashSet<string> excluded, ScopeLimit[] limits, string[] path)
+        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
         string[] rescuePath = [.. path, "Rescue"];
         var result = await Block(rescue.Body, hosts.Select(host => host.Fork()).ToArray(),
@@ -407,11 +482,13 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Across<T>(T[] items, ScopeLimit[] limits, Func<T, string> targetId, string[] path,
-        FailurePolicy policy, Func<T, Task> action, string code = "STEP_FAILED", string message = "The step failed.")
+        FailurePolicy policy, Func<T, Task> action, string code = "STEP_FAILED", string message = "The step failed.",
+        int? maxConcurrency = null)
     {
         var failures = new ConcurrentQueue<Failure>();
         var failed = 0;
         var degree = limits.Length == 0 ? items.Length : limits.Min(limit => limit.Count);
+        degree = Math.Min(degree, maxConcurrency ?? degree);
         if (degree == 0)
             return new BlockResult();
 
@@ -450,10 +527,14 @@ internal sealed partial class PipelineRun(
                     else
                         RecordApply(target, path, StepOutcome.Failed, timed.Duration, reconcileKind: reconcileKind);
                 }
-                var stepError = reason as StepException;
-                failures.Enqueue(reason is TargetTransportUnavailableException
-                    ? UnavailableTransport(target, path, reconcileKind)
-                    : new Failure(target, path, stepError?.Code ?? code, stepError?.Message ?? message, reconcileKind));
+                failures.Enqueue(reason switch
+                {
+                    TargetTransportUnavailableException => UnavailableTransport(target, path, reconcileKind),
+                    SshTargetConnectionException ssh => new Failure(target, path,
+                        SshDiagnosticCode(ssh.Failure) ?? code, ssh.Message, reconcileKind),
+                    StepException step => new Failure(target, path, step.Code, step.Message, reconcileKind),
+                    _ => new Failure(target, path, code, message, reconcileKind)
+                });
             }
             finally
             {
@@ -468,6 +549,19 @@ internal sealed partial class PipelineRun(
     private static Failure UnavailableTransport(string target, string[] path, string? reconcileKind = null) =>
         new(target, path, "TARGET_TRANSPORT_UNAVAILABLE",
             "No matching target transport is registered. Register a matching selector with AddTargetTransport().", reconcileKind);
+
+    private static string? SshDiagnosticCode(SshConnectionFailure failure) => failure switch
+    {
+        SshConnectionFailure.IdentityMissing => "SSH_IDENTITY_MISSING",
+        SshConnectionFailure.IdentityUnreadable => "SSH_IDENTITY_UNREADABLE",
+        SshConnectionFailure.HostKeyPinMissing => "SSH_HOST_KEY_PIN_MISSING",
+        SshConnectionFailure.HostKeyMismatch => "SSH_HOST_KEY_MISMATCH",
+        SshConnectionFailure.HostKeyRejected => "SSH_HOST_KEY_REJECTED",
+        SshConnectionFailure.AuthenticationFailed => "SSH_AUTHENTICATION_FAILED",
+        SshConnectionFailure.Unreachable => "SSH_UNREACHABLE",
+        SshConnectionFailure.ElevationFailed => "SSH_ELEVATION_FAILED",
+        _ => null
+    };
 
     private async Task CloseSessions(IEnumerable<HostContext> hosts, string[] path)
     {
@@ -552,6 +646,23 @@ internal sealed partial class PipelineRun(
         public void Dispose() => Permit.Dispose();
     }
 
+    private sealed class HostExclusions(HostExclusions? inherited, HashSet<string> candidates, HashSet<string>? allowed = null)
+    {
+        private HostExclusions? Inherited { get; } = inherited;
+        private HashSet<string> Candidates { get; } = candidates;
+        private HashSet<string>? Allowed { get; } = allowed;
+
+        public bool Contains(string id)
+        {
+            for (HostExclusions? scope = this; scope is not null; scope = scope.Inherited)
+            {
+                if (scope.Candidates.Contains(id) && scope.Allowed?.Contains(id) != true)
+                    return true;
+            }
+            return false;
+        }
+    }
+
     private sealed record Failure(string Target, string[] Path, string Code, string Message, string? ReconcileKind = null,
         bool IsController = false);
 
@@ -609,10 +720,13 @@ internal sealed partial class PipelineRun(
         public int DeferredChecks { get; set; }
     }
 
-    private sealed class SessionHolder(ITargetSession session)
+    private sealed class SessionHolder(ITargetSession session, ShellKind? kind = null, bool isScopedElevation = false)
     {
         public ITargetSession Session { get; set; } = session;
+        public ShellKind Kind { get; } = kind ?? (session.Target.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh);
+        public bool IsScopedElevation { get; } = isScopedElevation;
         public ShellState State { get; } = new();
+        public Dictionary<HostFactKind, object?>? Facts { get; set; }
     }
 
     private sealed class HostContext(
@@ -648,8 +762,8 @@ internal sealed partial class PipelineRun(
             UncertainStops.Remove(name);
         }
 
-        public HostContext Fork(SessionHolder? child = null) =>
-            new(target, child ?? ActiveSession, RootSession, new Dictionary<ValueRef, object?>(values),
+        public HostContext Fork(SessionHolder? child = null, SessionHolder? control = null) =>
+            new(target, child ?? ActiveSession, control ?? RootSession, new Dictionary<ValueRef, object?>(values),
                 new Dictionary<ValueRef<ChangeResult>, PlanDisposition>(PlannedChanges), Stopped, UncertainStops, Plan, controller);
 
         public void Set(ValueRef reference, object? value) => values[reference] = value;

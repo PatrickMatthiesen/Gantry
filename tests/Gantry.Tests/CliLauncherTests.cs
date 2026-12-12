@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Xml.Linq;
 using Xunit;
@@ -34,8 +35,9 @@ public sealed class CliLauncherTests
         Assert.True(File.GetLastWriteTimeUtc(consumer.Assembly) > builtAt);
         Assert.Equal(2, File.ReadAllLines(consumer.BuildLog).Length);
 
-        var exit = await consumer.RunAsync(["list", "--solution", explicitManifest, "--test-exit"]);
+        var exit = await consumer.RunAsync(["list", "--json", "--solution", explicitManifest, "--test-exit"]);
         Assert.Equal(37, exit.ExitCode);
+        Assert.Equal("""{"source":"test-host"}""", exit.Output.Trim());
         Assert.Equal(2, File.ReadAllLines(consumer.BuildLog).Length);
 
         var guarded = await consumer.RunAsync(["list", "--json", "--solution", explicitManifest], delegated: true);
@@ -47,8 +49,132 @@ public sealed class CliLauncherTests
         var failedBuild = await consumer.RunAsync(["check", "renamed-pipeline", "--explain", "--json",
             "--solution", explicitManifest]);
         Assert.Equal(1, failedBuild.ExitCode);
-        Assert.Empty(failedBuild.Output);
+        AssertLauncherFailure(failedBuild, "check", "LAUNCHER_BUILD_FAILED");
+        Assert.DoesNotContain("LauncherTestBuildError", failedBuild.Output);
         Assert.Contains("LauncherTestBuildError", failedBuild.Error);
+    }
+
+    [Fact]
+    public async Task ReviewedPlansBindToTheActualLaunchedBuild()
+    {
+        using var consumer = new Consumer();
+        consumer.WriteEnvironment("first");
+        var artifact = Path.Combine(consumer.Root, "review.json");
+        var marker = Path.Combine(consumer.Root, "apply-wrote");
+        var source = $$"""
+            using Gantry.Core.Dsl;
+            using Gantry.Core.Ir;
+            using Gantry.Core.Model;
+            using Gantry.Engine.Testing;
+            using Gantry.Host;
+
+            var transport = new InMemoryTargetTransport();
+            var target = transport.AddHost(new TargetHost("linux", "linux.example", TargetOs.Linux));
+            target.BeforeFilePublication = (_, _) =>
+            {
+                File.WriteAllText({{JsonSerializer.Serialize(marker)}}, "published");
+                return ValueTask.CompletedTask;
+            };
+            return await GantryHost.CreateBuilder(args)
+                .DisableDefaultSshTransport()
+                .AddTargetTransport(_ => transport)
+                .AddPipeline("my-pipeline", () => PipelineBuilder.Build("my-pipeline", pipeline =>
+                    pipeline.Scope(new AllTargets(), scope =>
+                        scope.WriteFile(scope.Platform.Linux("/test.conf"), "desired\n"u8.ToArray(), name: "Write config"))))
+                .RunAsync();
+            """;
+        File.WriteAllText(consumer.ProgramPath, source);
+        var saved = await consumer.RunAsync(["plan", "my-pipeline", "--json", "--env", "dev", "--out", artifact]);
+        Assert.True(saved.ExitCode == 0, saved.Output + saved.Error);
+        Assert.False(File.Exists(marker));
+
+        string[] apply = ["apply", "my-pipeline", "--json", "--env", "dev", "--approved-plan", artifact, "--yes"];
+        var matching = await consumer.RunAsync(apply);
+        Assert.True(matching.ExitCode == 0, matching.Output + matching.Error);
+        Assert.Equal("published", File.ReadAllText(marker));
+        File.Delete(marker);
+
+        var timestamp = File.GetLastWriteTimeUtc(consumer.ProgramPath);
+        File.WriteAllText(consumer.ProgramPath, source.Replace("desired", "changed", StringComparison.Ordinal));
+        File.SetLastWriteTimeUtc(consumer.ProgramPath, timestamp);
+
+        var drift = await consumer.RunAsync(apply);
+        AssertLauncherFailure(drift, "apply", "PLAN_ARTIFACT_CONTEXT_MISMATCH");
+        Assert.False(File.Exists(marker));
+    }
+
+    [Theory]
+    [InlineData("--json")]
+    [InlineData("--json=true")]
+    public async Task ReportsMissingExplicitHostAsSafeJson(string jsonOption)
+    {
+        using var consumer = new Consumer();
+        const string missingHost = "LauncherTestMissingHost.csproj";
+        File.AppendAllText(consumer.ManifestPath, $"\nhost: {missingHost}\n");
+
+        var result = await consumer.RunAsync(["show", "my-pipeline", jsonOption]);
+
+        Assert.Equal(1, result.ExitCode);
+        AssertLauncherFailure(result, "show", "LAUNCHER_HOST_MISSING");
+        Assert.DoesNotContain(missingHost, result.Output);
+        Assert.Contains(missingHost, result.Error);
+    }
+
+    [Fact]
+    public async Task ReportsFailedSdkQueryAsSafeJson()
+    {
+        using var consumer = new Consumer();
+        const string sdkMarker = "LauncherTestSdkQueryError";
+        File.WriteAllText(consumer.ProjectPath, $"<Project><{sdkMarker}></Project>");
+
+        var result = await consumer.RunAsync(["list", "--json"]);
+
+        Assert.Equal(1, result.ExitCode);
+        AssertLauncherFailure(result, "list", "LAUNCHER_SDK_QUERY_FAILED");
+        Assert.DoesNotContain(sdkMarker, result.Output);
+        Assert.Contains(sdkMarker, result.Error);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReportsMissingDotnetForFileBasedHost(bool json)
+    {
+        using var consumer = new Consumer();
+        File.AppendAllText(consumer.ManifestPath, "\nhost: gantry.cs\n");
+        File.WriteAllText(Path.Combine(consumer.Root, "gantry.cs"), "return 0;");
+        var emptyPath = Directory.CreateDirectory(Path.Combine(consumer.Root, "empty-path")).FullName;
+
+        var result = await RunFromAsync(consumer.Root, json ? ["list", "--json"] : ["list"], isolatedPath: emptyPath);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("Install the .NET 11 SDK on the controller", result.Error);
+        Assert.Contains("build the generated C# host", result.Error);
+        Assert.Contains("PATH", result.Error);
+        if (json)
+        {
+            AssertLauncherFailure(result, "list", "LAUNCHER_DOTNET_NOT_FOUND");
+            Assert.Contains("Install the .NET 11 SDK on the controller", result.Output);
+            Assert.DoesNotContain("empty-path", result.Output);
+            Assert.DoesNotContain("gantry-launcher-", result.Output);
+        }
+        else
+        {
+            Assert.Empty(result.Output);
+        }
+    }
+
+    [Fact]
+    public async Task ReportsBuildDirectoryIoFailureAsSafeJson()
+    {
+        using var consumer = new Consumer();
+        File.WriteAllText(Path.Combine(consumer.Root, "obj"), "blocks build directory creation");
+
+        var result = await consumer.RunAsync(["list", "--json"]);
+
+        Assert.Equal(1, result.ExitCode);
+        AssertLauncherFailure(result, "list", "LAUNCHER_FAILED");
+        Assert.DoesNotContain("gantry-launcher-", result.Output);
     }
 
     [Fact]
@@ -244,6 +370,20 @@ public sealed class CliLauncherTests
     private static void AssertSuccess(CommandResult result) =>
         Assert.True(result.ExitCode == 0, $"Exit code {result.ExitCode}\n{result.Error}\n{result.Output}");
 
+    private static void AssertLauncherFailure(CommandResult result, string phase, string code)
+    {
+        var line = Assert.Single(result.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        using var document = JsonDocument.Parse(line);
+        var summary = document.RootElement;
+        Assert.Equal(1, summary.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal("summary", summary.GetProperty("type").GetString());
+        Assert.Equal(phase, summary.GetProperty("phase").GetString());
+        Assert.False(summary.GetProperty("succeeded").GetBoolean());
+        var diagnostic = Assert.Single(summary.GetProperty("diagnostics").EnumerateArray());
+        Assert.Equal("error", diagnostic.GetProperty("severity").GetString());
+        Assert.Equal(code, diagnostic.GetProperty("code").GetString());
+    }
+
     private static void AssertProvenance(CommandResult result, string expected)
     {
         AssertSuccess(result);
@@ -311,7 +451,10 @@ public sealed class CliLauncherTests
             if (Environment.GetEnvironmentVariable("GANTRY_CLI_DELEGATED") != "1")
                 return 41;
             if (args.Contains("--test-exit"))
+            {
+                Console.WriteLine("{\"source\":\"test-host\"}");
                 return 37;
+            }
 
             return await GantryHost.CreateBuilder(args)
                 .AddPipeline("{{pipeline}}", inputs => PipelineBuilder.Build("{{pipeline}}", pipeline =>
@@ -333,7 +476,8 @@ public sealed class CliLauncherTests
         public void Dispose() => _temporary.Delete(recursive: true);
     }
 
-    internal static async Task<CommandResult> RunFromAsync(string workingDirectory, string[] args, bool delegated = false)
+    internal static async Task<CommandResult> RunFromAsync(string workingDirectory, string[] args, bool delegated = false,
+        string? isolatedPath = null)
     {
         var launcher = Path.GetFullPath("gantry.dll", AppContext.BaseDirectory);
         Assert.True(File.Exists(launcher), $"Could not find {launcher}.");
@@ -350,7 +494,20 @@ public sealed class CliLauncherTests
         start.Environment["GITHUB_ACTIONS"] = "true";
         if (delegated)
             start.Environment["GANTRY_CLI_DELEGATED"] = "1";
-        start.ArgumentList.Add(launcher);
+        if (isolatedPath is null)
+        {
+            start.ArgumentList.Add(launcher);
+        }
+        else
+        {
+            // Start the apphost so dotnet is not in the child's executable directory or on its PATH.
+            start.FileName = Path.GetFullPath(OperatingSystem.IsWindows() ? "gantry.exe" : "gantry", AppContext.BaseDirectory);
+            start.Environment["PATH"] = isolatedPath;
+            start.Environment.Remove("DOTNET_HOST_PATH");
+            // The runtime directory is shared/Microsoft.NETCore.App/<version> under the .NET root.
+            var dotnetRoot = new DirectoryInfo(RuntimeEnvironment.GetRuntimeDirectory()).Parent!.Parent!.Parent!.FullName;
+            start.Environment["DOTNET_ROOT"] = dotnetRoot;
+        }
         foreach (var argument in args)
             start.ArgumentList.Add(argument);
         using var process = Process.Start(start)!;

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Secrets;
@@ -9,6 +10,8 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
 {
     private readonly PipelineChecker _checker = new(providerValidator);
 
+    public bool SupportsApplyApproval => true;
+
     public async Task<CheckResult> CheckAsync(EngineRequest request, CancellationToken cancellationToken = default) =>
         (await CheckTimedAsync(request, cancellationToken).ConfigureAwait(false)).Result;
 
@@ -16,8 +19,12 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
         EngineRequest request, CancellationToken cancellationToken = default) =>
         Task.FromResult(_checker.CheckTimed(request, cancellationToken));
 
-    public async Task<PlanResult> PlanAsync(
-        EngineRequest request, IProgress<ExecutionEvent>? events = null, CancellationToken cancellationToken = default)
+    public Task<PlanResult> PlanAsync(
+        EngineRequest request, IProgress<ExecutionEvent>? events = null, CancellationToken cancellationToken = default) =>
+        PlanCoreAsync(request, events, cancellationToken, null);
+
+    private async Task<PlanResult> PlanCoreAsync(EngineRequest request, IProgress<ExecutionEvent>? events,
+        CancellationToken cancellationToken, PreflightConnections? connections)
     {
         var (check, duration) = await CheckTimedAsync(request, cancellationToken).ConfigureAwait(false);
         if (!check.Succeeded)
@@ -26,9 +33,16 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
             return new PlanResult([], check.Diagnostics);
         }
 
-        using var run = new PipelineRun(request, transport, secrets, skipSecrets, ExecutionPhase.Plan, events, cancellationToken);
+        using var run = new PipelineRun(request, transport, secrets, skipSecrets, ExecutionPhase.Plan, events, cancellationToken,
+            connections is null ? null : connections.OpenPreflightSessionAsync);
         await run.ExecuteAsync().ConfigureAwait(false);
-        return new PlanResult(run.PlannedSteps.ToArray(), [.. check.Diagnostics, .. run.Diagnostics]);
+        // A recovered preflight failure can produce a warning and still allow apply.
+        if (connections is not null && run.Diagnostics.Count != 0)
+            await connections.DisposeAsync().ConfigureAwait(false);
+        return new PlanResult(run.PlannedSteps.ToArray(), [.. check.Diagnostics, .. run.Diagnostics])
+        {
+            TargetIds = run.TargetIds
+        };
     }
 
     public async Task<ApplyResult> ApplyAsync(
@@ -43,13 +57,61 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
             return new ApplyResult([], diagnostics);
         }
 
-        var plan = await PlanAsync(request, events, cancellationToken).ConfigureAwait(false);
+        await using var connections = request.ApproveApplyAsync is null && transport is IPreflightTargetTransport reusable
+            ? new PreflightConnections(reusable)
+            : null;
+        var plan = await PlanCoreAsync(request, events, cancellationToken, connections).ConfigureAwait(false);
         if (!plan.Succeeded)
             return new ApplyResult([], plan.Diagnostics);
 
-        using var run = new PipelineRun(request, transport, secrets, false, ExecutionPhase.Apply, events, cancellationToken);
+        if (request.ApproveApplyAsync is { } approve)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var approved = await approve(plan, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!approved)
+            {
+                var declined = new Diagnostic("APPLY_DECLINED", DiagnosticSeverity.Error, "Apply was declined.");
+                ReportRejected(request, events, ExecutionPhase.Apply, [declined], TimeSpan.Zero);
+                return new ApplyResult([], [.. plan.Diagnostics, declined]);
+            }
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        using var run = new PipelineRun(request, transport, secrets, false, ExecutionPhase.Apply, events, cancellationToken,
+            connections is null ? null : connections.OpenApplySessionAsync);
         await run.ExecuteAsync().ConfigureAwait(false);
         return new ApplyResult(run.AppliedSteps.ToArray(), [.. plan.Diagnostics, .. run.Diagnostics]);
+    }
+
+    private sealed class PreflightConnections(IPreflightTargetTransport transport) : IAsyncDisposable
+    {
+        private readonly ConcurrentDictionary<string, IAsyncDisposable> _connections = new(StringComparer.Ordinal);
+
+        public async ValueTask<ITargetSession> OpenPreflightSessionAsync(TargetHost target, CancellationToken cancellationToken)
+        {
+            var opened = await transport.OpenPreflightSessionAsync(target, cancellationToken).ConfigureAwait(false);
+            if (opened.Connection is { } connection && !_connections.TryAdd(target.Id, connection))
+                await connection.DisposeAsync().ConfigureAwait(false);
+            return opened.Session;
+        }
+
+        public async ValueTask<ITargetSession> OpenApplySessionAsync(TargetHost target, CancellationToken cancellationToken)
+        {
+            if (!_connections.TryRemove(target.Id, out var connection))
+                return await transport.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false);
+
+            await using var handoff = connection;
+            return await transport.OpenApplySessionAsync(target, connection, cancellationToken).ConfigureAwait(false);
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            var connections = _connections.Values;
+            _connections.Clear();
+            await Task.WhenAll(connections.Select(async connection => await connection.DisposeAsync().ConfigureAwait(false)))
+                .ConfigureAwait(false);
+        }
     }
 
     private static void ReportRejected(EngineRequest request, IProgress<ExecutionEvent>? events, ExecutionPhase phase,
