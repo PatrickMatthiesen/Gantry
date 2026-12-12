@@ -14,10 +14,10 @@ gantry init homelab --skills
 Run this command inside an existing solution.
 
 ```sh
-gantry add --skills
+gantry add skills
 ```
 
-Both commands accept `--skills` alongside `--template`. From another directory, use `gantry add --solution <path> --skills`.
+When creating a solution, you can combine `--skills` with `--template` on `gantry init`. For an existing solution, install templates with `gantry add template`. From another directory, use `gantry add skills --solution <path>` to install the skills.
 
 The standalone binary and .NET tool embed both skills and their references. Installation works offline and writes the files to `.agents/skills/` in the solution root. Commit that directory if you want to share the skills with your team.
 

@@ -2,7 +2,7 @@
 
 ## Register the pipeline
 
-Use the existing host when present. For a new file-based host, use .NET 11 and `gantry init <directory>` where supported. Check the installed CLI for `gantry new project web`, `gantry new module feature`, and `gantry add <packageId> --version <version>`. Otherwise follow the host's existing source layout and dependency conventions. Review scaffold edits, dependencies, and generated environment defaults before use.
+Use the existing host when present. For a new file-based host, use .NET 11 and `gantry init <directory>` where supported. Check the installed CLI for `gantry add project web`, `gantry add module feature`, and `gantry add package <packageId> --version <version>`. Otherwise follow the host's existing source layout and dependency conventions. Review scaffold edits, dependencies, and generated environment defaults before use.
 
 Use a manifest with `host: gantry.cs`, environment files, and `defaultEnvironment: dev` when appropriate. Keep the starter host's `Gantry.Host` package directive and `#:include modules/**/*.cs` and `#:include projects/**/*.cs` directives. Register a pipeline defined in `projects/web/` with its project folder name. The host can register a `Func<Pipeline>` or a factory that accepts the effective input dictionary:
 

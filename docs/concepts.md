@@ -51,15 +51,17 @@ Run `gantry init [directory]` to create the starter layout. The directory defaul
 
 `gantry init --force` replaces existing scaffold files. It resets the dev and prod files to `defaultElevate: false` and replaces any custom target entries in the example project's generated dev and prod inventory overlays. Back up or commit custom settings before using `--force`.
 
-Run `gantry new project billing` to put the pipeline and shared configuration in `projects/billing/`. Gantry creates a target overlay in `projects/billing/envs/` for every environment. The overlay uses the inventory filename stem, or the directory name for a folder inventory. A solution without environments gets `envs/dev.yaml` under the new project. Gantry adds the project to an explicit `projects` list and registers its pipeline in the file-based host when it can identify the builder call. For a custom host, copy the registration printed by the command.
+Run `gantry add project billing` to put the pipeline and shared configuration in `projects/billing/`. Gantry creates a target overlay in `projects/billing/envs/` for every environment. The overlay uses the inventory filename stem, or the directory name for a folder inventory. A solution without environments gets `envs/dev.yaml` under the new project. Gantry adds the project to an explicit `projects` list and registers its pipeline in the file-based host when it can identify the builder call. For a custom host, copy the registration printed by the command.
 
-Run `gantry new module nginx` to create `modules/Nginx.cs`. Use `--folder` for a module with several source files. For example, `gantry new module adguard --folder` writes `modules/adguard/AdguardModule.cs`. Project and module names must start with a letter and can contain letters, digits, hyphens, and underscores. Gantry derives lowercase folder names and PascalCase C# type names.
+Run `gantry add module nginx` to create `modules/Nginx.cs`. Use `--folder` for a module with several source files. For example, `gantry add module adguard --folder` writes `modules/adguard/AdguardModule.cs`. Project and module names must start with a letter and can contain letters, digits, hyphens, and underscores. Gantry derives lowercase folder names and PascalCase C# type names.
 
 Pipelines call module helpers from local C# files or NuGet packages. See [reusable modules](../README.md#find-reusable-modules) for the package examples.
 
-Run `gantry add <packageId>` to add or update a package directive in `gantry.cs`. It uses the latest stable version on NuGet.org, or the latest prerelease if there is no stable version. Pass `--version` to select a version without a lookup.
+Run `gantry add package <packageId>` to add or update a package directive in `gantry.cs`. It uses the latest stable version on NuGet.org, or the latest prerelease if there is no stable version. Pass `--version` to select a version without a lookup.
 
-Use `--solution` with `new` or `add` to select a manifest. Use `--json` for structured command results.
+Use `gantry add template nginx,docker` to add [project templates](templates.md) or `gantry add skills` to install the bundled [agent skills](skills.md). When creating a solution, use `gantry init` with `--template` and `--skills`.
+
+Use `--solution` with an `add` subcommand to select a manifest. Use `--json` for structured command results.
 
 ## File-based C# hosts
 
@@ -86,13 +88,13 @@ Adjust the project reference to your Gantry checkout. Use `dotnet build gantry.c
 
 ## Inspect a pipeline offline
 
-Run `list`, `show`, and `check` only in solutions you trust. When a solution has a C# host, the launcher executes it on your controller and builds it first if its assembly is missing or out of date.
+Run `list`, `show`, and `check` only in solutions you trust. When a solution has a C# host, the launcher executes it on your controller and builds it first if its assembly is missing or out of date. Run `gantry list` to see environments and pipelines grouped by project. Pipelines registered without a project appear under `Unassigned pipelines`.
 
 Run `gantry show example` in the starter solution to validate the pipeline and inspect the resolved environment, target inventory, and execution order. The tree lists each scope's dispatch policy and target IDs, each session's shell and init and body steps, both branches of `When`, and rescue blocks. Gantry does not connect to targets, fetch secrets, or evaluate conditions during `show`.
 
 Pass `--env`, `--target`, or `--solution` to select the configuration. Use `--json` for a single structured summary with the same tree. If the host registers one pipeline, `gantry show` selects it automatically.
 
-Follow the [first SSH plan](../README.md#run-your-first-ssh-plan) to connect the starter pipeline to a Linux target.
+Run `gantry check example --env dev --target example-01` to build the pipeline for the resolved inputs and validate its graph offline. The check validates schemas, scope selection, and operation dependencies without opening target sessions or running pipeline steps. Use `--explain` to see where resolved values came from or `--all` to validate the pipeline and environment matrix. Use [`gantry ping`](ssh.md#check-a-target-connection) for a live session check.
 
 ## SSH proxies and PAM jump hosts
 

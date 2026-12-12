@@ -45,17 +45,19 @@ public static class Program
         IGantryServiceFactory? factory = null,
         IAnsiConsole? console = null,
         TextWriter? jsonOutput = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<CancellationToken, Task<(int? ExitCode, Diagnostic? Diagnostic)>>? launchPing = null)
     {
         var terminal = console ?? AnsiConsole.Console;
         var output = jsonOutput ?? Console.Out;
-        var runtime = new CommandRuntime(factory ?? DefaultFactory, factory as GantryServiceFactory ?? DefaultFactory,
-            terminal, output);
-        return RunCommandAsync(args, runtime, terminal, output, cancellationToken, configure);
+        var hostFactory = factory as GantryServiceFactory ?? DefaultFactory;
+        var runtime = new CommandRuntime(factory ?? DefaultFactory, hostFactory, terminal, output);
+        return RunCommandAsync(args, runtime, hostFactory, terminal, output, cancellationToken, configure, launchPing);
     }
 
-    internal static Task<int> RunCommandAsync(string[] args, CommandRuntime runtime, IAnsiConsole terminal,
-        TextWriter output, CancellationToken cancellationToken, Action<IConfigurator>? configure = null)
+    internal static Task<int> RunCommandAsync(string[] args, CommandRuntime runtime, GantryServiceFactory hostFactory,
+        IAnsiConsole terminal, TextWriter output, CancellationToken cancellationToken, Action<IConfigurator>? configure = null,
+        Func<CancellationToken, Task<(int? ExitCode, Diagnostic? Diagnostic)>>? launchPing = null)
     {
         var app = new CommandApp();
         app.Configure(config =>
@@ -75,11 +77,12 @@ public static class Program
                     return 1;
                 });
             }
-            config.AddCommand<CheckCommand>("check").WithDescription("Validate a pipeline locally, or use --all to check every pipeline and environment.").WithData(runtime);
+            config.AddCommand<CheckCommand>("check").WithDescription("Run the trusted solution host locally and validate pipelines without connecting to targets. Use --all to check every pipeline and environment.").WithData(runtime);
             config.AddCommand<ShowCommand>("show").WithDescription("Show the resolved pipeline and its targets.").WithData(runtime);
             config.AddCommand<PlanCommand>("plan").WithDescription("Preview changes on live targets. Specify a pipeline by name or with --pipeline <NAME>.").WithData(runtime);
             config.AddCommand<ApplyCommand>("apply").WithDescription("Review and apply changes. Specify a pipeline by name or with --pipeline <NAME>.").WithData(runtime);
-            config.AddCommand<ListCommand>("list").WithDescription("List solution environments and pipelines.").WithData(runtime);
+            config.AddCommand<ListCommand>("list").WithDescription("List the solution, its environments, and registered pipelines by project.").WithData(runtime);
+            DiagnosticsCommands.ConfigurePing(config, args, terminal, output, hostFactory.CreateTargetTransport(), launchPing);
             configure?.Invoke(config);
         });
         return app.RunAsync(args, cancellationToken);

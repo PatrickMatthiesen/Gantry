@@ -79,15 +79,20 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
             step.Changed
         }));
 
-    public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) => Write(new
+    public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) =>
+        Render(SolutionListing.Create(solution, pipelines.Select(name => (name, (string?)null))));
+
+    internal void Render(SolutionListing listing) => Write(new
     {
         SchemaVersion,
         type = "summary",
         phase = "list",
         succeeded = true,
-        solution = solution.Name,
-        environments = solution.Environments.Select(environment => environment.Name),
-        pipelines
+        solution = listing.Solution.Name,
+        environments = listing.Solution.Environments.Select(environment => environment.Name),
+        listing.Pipelines,
+        listing.Projects,
+        listing.UnassignedPipelines
     });
 
     internal void Render(PipelineInspection inspection, IReadOnlyList<Diagnostic> diagnostics, TimeSpan elapsed) =>

@@ -27,6 +27,8 @@ public enum TargetOs
 public sealed record TargetHost(string Id, string Address, TargetOs Os)
 {
     public IReadOnlyList<string> Groups { get; init; } = [];
+    /// <summary>Protocol identifiers to check during an explicit ping.</summary>
+    public IReadOnlyList<string> RequiredProtocols { get; init; } = [];
     public string? User { get; init; }
     public int Port { get; init; } = 22;
     public bool Elevate { get; init; }

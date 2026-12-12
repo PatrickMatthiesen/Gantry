@@ -52,6 +52,93 @@ public sealed class HostTests : IDisposable
             result.Summary.GetProperty("pipelines").EnumerateArray().Select(item => item.GetString()));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ListGroupsRegistrationsWithDeclaredProjectsWithoutBuildingPipelines(bool useJson)
+    {
+        File.WriteAllText(_manifest, """
+            name: external
+            projects: [empty, nested/extra.csproj, external]
+            environments: [stage.yaml, home]
+            """);
+        File.WriteAllText(Path.Combine(_directory.FullName, "stage.yaml"), "{}");
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
+            Out = new AnsiConsoleOutput(terminal)
+        });
+        console.Profile.Capabilities.Unicode = true;
+        string[] args = ["list", "--solution", _manifest];
+        if (useJson)
+            args = [.. args, "--json"];
+
+        var exit = await GantryHost.CreateBuilder(args)
+            .AddPipeline("runtime-pipeline", FailIfBuilt, project: "runtime-[project]")
+            .AddPipeline("deploy-[example]", FailIfBuilt, project: "external")
+            .AddPipeline("empty", FailIfBuilt)
+            .AddPipeline("smoke", FailIfBuilt, project: "external")
+            .AddPipeline("loose", FailIfBuilt)
+            .RunAsync(console, output);
+
+        Assert.Equal(0, exit);
+        if (useJson)
+        {
+            Assert.Empty(terminal.ToString());
+            using var document = JsonDocument.Parse(output.ToString());
+            var summary = document.RootElement;
+            Assert.Equal(1, summary.GetProperty("schemaVersion").GetInt32());
+            Assert.Equal("list", summary.GetProperty("phase").GetString());
+            Assert.Equal("external", summary.GetProperty("solution").GetString());
+            Assert.Equal(["stage", "home"], Names(summary, "environments"));
+            Assert.Equal(["runtime-pipeline", "deploy-[example]", "empty", "smoke", "loose"], Names(summary, "pipelines"));
+            Assert.Equal(["empty", "loose"], Names(summary, "unassignedPipelines"));
+            Assert.Collection(summary.GetProperty("projects").EnumerateArray(),
+                project => AssertProject(project, "empty"),
+                project => AssertProject(project, "nested/extra.csproj"),
+                project => AssertProject(project, "external", "deploy-[example]", "smoke"),
+                project => AssertProject(project, "runtime-[project]", "runtime-pipeline"));
+        }
+        else
+        {
+            Assert.Empty(output.ToString());
+            Assert.Equal("""
+                external
+                ├── Environments
+                │   ├── stage
+                │   └── home
+                ├── Projects
+                │   ├── empty
+                │   │   └── no pipelines
+                │   ├── nested/extra.csproj
+                │   │   └── no pipelines
+                │   ├── external
+                │   │   ├── deploy-[example]
+                │   │   └── smoke
+                │   └── runtime-[project]
+                │       └── runtime-pipeline
+                └── Unassigned pipelines
+                    ├── empty
+                    └── loose
+                """, terminal.ToString().ReplaceLineEndings("\n").TrimEnd());
+        }
+
+        static Pipeline FailIfBuilt() => throw new InvalidOperationException("List must not build pipelines.");
+
+        static IEnumerable<string?> Names(JsonElement element, string property) =>
+            element.GetProperty(property).EnumerateArray().Select(item => item.GetString());
+
+        static void AssertProject(JsonElement project, string name, params string[] pipelines)
+        {
+            Assert.Equal(name, project.GetProperty("name").GetString());
+            Assert.Equal(pipelines, Names(project, "pipelines"));
+        }
+    }
+
     [Fact]
     public async Task CheckExplainsProjectInputsAndAcceptsTheCustomProviderKind()
     {

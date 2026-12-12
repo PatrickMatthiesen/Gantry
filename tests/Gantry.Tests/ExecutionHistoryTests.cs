@@ -44,7 +44,7 @@ public sealed class ExecutionHistoryTests : IDisposable
         Assert.True(baseline.ExitCode == 0, baseline.Output);
         Assert.Equal(filesBefore, Directory.GetFileSystemEntries(_directory.FullName));
 
-        var plan = await RunAsync(["plan", "--history-dir", _history]);
+        var plan = await RunAsync(["plan"], loggers: [ExecutionHistorySinks.Directory(_history)]);
         var planArtifact = Assert.Single(Directory.GetFiles(_history));
         var original = File.ReadAllText(planArtifact);
         Assert.Equal(baseline.ExitCode, plan.ExitCode);
@@ -53,7 +53,7 @@ public sealed class ExecutionHistoryTests : IDisposable
         Assert.Contains("old-config-private", plan.Output);
         Assert.Contains("private-input-value", plan.Output);
 
-        var apply = await RunAsync(["apply", "--yes", "--history-dir", _history]);
+        var apply = await RunAsync(["apply", "--yes"], loggers: [ExecutionHistorySinks.Directory(_history)]);
         Assert.True(apply.ExitCode == 0, apply.Output);
         Assert.Equal("new-config-private\n"u8.ToArray(), _first.Files[ConfigPath]);
         Assert.Equal(original, File.ReadAllText(planArtifact));
@@ -68,14 +68,29 @@ public sealed class ExecutionHistoryTests : IDisposable
     {
         const string existing = "{\"existing\":true}";
         var path = Path.Combine(_directory.FullName, "runs.jsonl");
+        var configuredPath = Path.Combine(_directory.FullName, "configured.jsonl");
         File.WriteAllText(path, existing);
+        var observed = new List<ExecutionHistoryRecord>();
 
-        var plan = await RunAsync(["plan", "--history-jsonl", path, "--history-dir", _history]);
+        var plan = await RunAsync(["plan", "--history", path], loggers:
+        [
+            ExecutionHistorySinks.Directory(_history),
+            ExecutionHistorySinks.Jsonl(configuredPath),
+            async record =>
+            {
+                await Task.Yield();
+                observed.Add(record);
+            }
+        ]);
         Assert.Equal(0, plan.ExitCode);
+        var observedPlan = Assert.Single(observed);
+        Assert.Equal("plan", observedPlan.Phase);
+        Assert.Equal("configure", observedPlan.Pipeline);
+        Assert.Equal(1, observedPlan.Targets[0].Changed);
         using var artifact = ReadArtifact();
         var firstWrite = File.ReadAllText(path);
 
-        var apply = await RunAsync(["apply", "--yes", "--history-jsonl", path]);
+        var apply = await RunAsync(["apply", "--yes", "--history", path]);
         Assert.Equal(0, apply.ExitCode);
         Assert.Equal("new-config-private\n"u8.ToArray(), _first.Files[ConfigPath]);
         Assert.StartsWith(firstWrite, File.ReadAllText(path));
@@ -84,6 +99,9 @@ public sealed class ExecutionHistoryTests : IDisposable
         Assert.Equal(existing, lines[0]);
         using var planRecord = JsonDocument.Parse(lines[1]);
         Assert.True(JsonElement.DeepEquals(artifact.RootElement, planRecord.RootElement));
+        Assert.Equal(lines[1], Assert.Single(File.ReadAllLines(configuredPath)));
+        Assert.True(JsonElement.DeepEquals(planRecord.RootElement,
+            JsonSerializer.SerializeToElement(observedPlan, JsonSerializerOptions.Web)));
         using var applyRecord = JsonDocument.Parse(lines[2]);
         Assert.Equal("apply", applyRecord.RootElement.GetProperty("phase").GetString());
         Assert.DoesNotContain("private-input-value", lines[2]);
@@ -94,8 +112,8 @@ public sealed class ExecutionHistoryTests : IDisposable
     [Fact]
     public async Task FailedPlanCountsItsFailedStepAndOmitsDiagnosticText()
     {
-        var result = await RunAsync(["plan", "--target", "first", "--history-dir", _history],
-            pipeline => pipeline.Assert(false, name: "private-failed-step"));
+        var result = await RunAsync(["plan", "--target", "first"],
+            pipeline => pipeline.Assert(false, name: "private-failed-step"), loggers: [ExecutionHistorySinks.Directory(_history)]);
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("private-failed-step", result.Output);
@@ -116,8 +134,8 @@ public sealed class ExecutionHistoryTests : IDisposable
     {
         _first.WithCommandResponses(Mutate, new CommandResult(2, "private-failed-output", "private-error"));
 
-        var result = await RunAsync(["apply", "--yes", "--target", "first", "--history-dir", _history],
-            pipeline => pipeline.ExecWrite(new ShellCommand(Mutate)));
+        var result = await RunAsync(["apply", "--yes", "--target", "first"],
+            pipeline => pipeline.ExecWrite(new ShellCommand(Mutate)), loggers: [ExecutionHistorySinks.Directory(_history)]);
 
         Assert.Equal(1, result.ExitCode);
         Assert.Equal("new-config-private\n"u8.ToArray(), _first.Files[ConfigPath]);
@@ -144,8 +162,8 @@ public sealed class ExecutionHistoryTests : IDisposable
             return ValueTask.FromCanceled<CommandResult?>(cancellation.Token);
         };
 
-        var result = await RunAsync(["apply", "--yes", "--target", "first", "--history-dir", _history],
-            pipeline => pipeline.ExecWrite(new ShellCommand(Mutate)), cancellation.Token);
+        var result = await RunAsync(["apply", "--yes", "--target", "first"],
+            pipeline => pipeline.ExecWrite(new ShellCommand(Mutate)), cancellation.Token, [ExecutionHistorySinks.Directory(_history)]);
 
         Assert.True(result.ExitCode == 130, result.Output);
         using var document = ReadArtifact();
@@ -158,7 +176,7 @@ public sealed class ExecutionHistoryTests : IDisposable
     [Fact]
     public async Task ResolutionFailureWritesOneRecordWithoutUnresolvedNames()
     {
-        var result = await RunAsync(["plan", "--env", "private-unresolved-name", "--history-dir", _history]);
+        var result = await RunAsync(["plan", "--env", "private-unresolved-name"], loggers: [ExecutionHistorySinks.Directory(_history)]);
 
         Assert.Equal(1, result.ExitCode);
         using var document = ReadArtifact();
@@ -166,6 +184,27 @@ public sealed class ExecutionHistoryTests : IDisposable
         Assert.Equal(JsonValueKind.Null, document.RootElement.GetProperty("environment").ValueKind);
         Assert.Empty(document.RootElement.GetProperty("targets").EnumerateArray());
         Assert.DoesNotContain("private-unresolved-name", document.RootElement.GetRawText());
+    }
+
+    [Fact]
+    public async Task CustomLoggerReceivesSanitizedIdentifiers()
+    {
+        const string credentialLikeId = "ghp_fixture1234";
+        var envPath = Path.Combine(_directory.FullName, "dev.yaml");
+        File.WriteAllText(envPath, File.ReadAllText(envPath).Replace("id: first,", $"id: {credentialLikeId},"));
+        AddTarget(credentialLikeId, "old-config-private\n"u8.ToArray());
+        var observed = new List<ExecutionHistoryRecord>();
+
+        var result = await RunAsync(["plan", "--target", credentialLikeId], loggers: [record =>
+        {
+            observed.Add(record);
+            return Task.CompletedTask;
+        }]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        var target = Assert.Single(Assert.Single(observed).Targets);
+        Assert.Equal("[redacted]", target.TargetId);
+        Assert.Equal(1, target.Changed);
     }
 
     [Fact]
@@ -177,7 +216,7 @@ public sealed class ExecutionHistoryTests : IDisposable
         try
         {
             Console.SetError(error);
-            var result = await RunAsync(["apply", "--yes", "--history-dir", _history]);
+            var result = await RunAsync(["apply", "--yes"], loggers: [ExecutionHistorySinks.Directory(_history)]);
             Assert.True(result.ExitCode == 0, result.Output);
             Assert.True(result.Summary.GetProperty("succeeded").GetBoolean());
             Assert.DoesNotContain("execution history", result.Output);
@@ -202,9 +241,14 @@ public sealed class ExecutionHistoryTests : IDisposable
         try
         {
             Console.SetError(error);
-            var result = await RunAsync(["apply", "--yes", "--history-dir", _history, "--history-jsonl", path,
-                "--history-https", "http://private-endpoint.example/runs",
-                "--history-splunk", "https://splunk.example/services/collector/event?token=private-query"]);
+            var result = await RunAsync(["apply", "--yes", "--history", path], loggers:
+            [
+                _ => throw new ApplicationException("private-synchronous-error"),
+                _ => Task.FromException(new ApplicationException("private-asynchronous-error")),
+                ExecutionHistorySinks.Directory(_history),
+                ExecutionHistorySinks.Https("http://private-endpoint.example/runs"),
+                ExecutionHistorySinks.Splunk("https://splunk.example/services/collector/event?token=private-query")
+            ]);
             Assert.Equal(0, result.ExitCode);
             Assert.True(result.Summary.GetProperty("succeeded").GetBoolean());
             Assert.DoesNotContain("execution history", result.Output);
@@ -218,12 +262,15 @@ public sealed class ExecutionHistoryTests : IDisposable
         }
 
         var warnings = error.ToString();
+        Assert.Equal(2, warnings.Split('\n').Count(line => line.Contains("A Gantry execution history logger failed.")));
         Assert.Contains("append execution history to JSONL", warnings);
         Assert.Contains("send execution history to the HTTPS sink", warnings);
         Assert.Contains("send execution history to Splunk HEC", warnings);
         Assert.DoesNotContain("private-log-directory", warnings);
         Assert.DoesNotContain("private-endpoint", warnings);
         Assert.DoesNotContain("private-query", warnings);
+        Assert.DoesNotContain("private-synchronous-error", warnings);
+        Assert.DoesNotContain("private-asynchronous-error", warnings);
     }
 
     [Theory]
@@ -232,7 +279,34 @@ public sealed class ExecutionHistoryTests : IDisposable
     [InlineData("list")]
     public async Task HistoryOptionIsOnlyAvailableForPlanAndApply(string command)
     {
-        var result = await RunAsync([command, "--history-dir", _history]);
+        var result = await RunAsync([command, "--history", _history]);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Equal("CLI_ARGUMENTS_INVALID", result.Summary.GetProperty("diagnostics")[0].GetProperty("code").GetString());
+        Assert.False(Directory.Exists(_history));
+    }
+
+    [Theory]
+    [InlineData("check", "configure")]
+    [InlineData("show", "configure")]
+    [InlineData("list", null)]
+    public async Task ConfiguredHistoryRunsOnlyForPlanAndApply(string command, string? pipeline)
+    {
+        var args = pipeline is null ? new[] { command } : [command, pipeline];
+        var result = await RunAsync(args, loggers: [ExecutionHistorySinks.Directory(_history)]);
+
+        Assert.True(result.ExitCode == 0, result.Output);
+        Assert.False(Directory.Exists(_history));
+    }
+
+    [Theory]
+    [InlineData("--history-dir")]
+    [InlineData("--history-jsonl")]
+    [InlineData("--history-https")]
+    [InlineData("--history-splunk")]
+    public async Task FormerHistoryOptionsAreRejected(string option)
+    {
+        var result = await RunAsync(["plan", option, _history], loggers: [ExecutionHistorySinks.Directory(_history)]);
 
         Assert.Equal(1, result.ExitCode);
         Assert.Equal("CLI_ARGUMENTS_INVALID", result.Summary.GetProperty("diagnostics")[0].GetProperty("code").GetString());
@@ -251,7 +325,8 @@ public sealed class ExecutionHistoryTests : IDisposable
     }
 
     private async Task<(int ExitCode, string Output, JsonElement Summary)> RunAsync(string[] args,
-        Action<PipelineBuilder>? extra = null, CancellationToken cancellationToken = default)
+        Action<PipelineBuilder>? extra = null, CancellationToken cancellationToken = default,
+        Func<ExecutionHistoryRecord, Task>[]? loggers = null)
     {
         using var output = new StringWriter();
         using var terminal = new StringWriter();
@@ -262,7 +337,7 @@ public sealed class ExecutionHistoryTests : IDisposable
             Out = new AnsiConsoleOutput(terminal)
         });
         string[] command = args[0] is "plan" or "apply" ? [args[0], "configure", .. args[1..]] : args;
-        var exitCode = await GantryHost.CreateBuilder([.. command, "--solution", _manifest, "--json"])
+        var builder = GantryHost.CreateBuilder([.. command, "--solution", _manifest, "--json"])
             .DisableDefaultSshTransport()
             .AddTargetTransport(_ => _transport)
             .AddPipeline("configure", inputs => PipelineBuilder.Build("configure", pipeline =>
@@ -270,8 +345,10 @@ public sealed class ExecutionHistoryTests : IDisposable
                 pipeline.ReadExec(new ShellCommand(Probe), $"Probe {inputs["label"]}");
                 pipeline.WriteFile(pipeline.Platform.Linux(ConfigPath), "new-config-private\n"u8.ToArray());
                 extra?.Invoke(pipeline);
-            }))
-            .RunAsync(console, output, cancellationToken);
+            }));
+        foreach (var logger in loggers ?? [])
+            builder.AddHistory(logger);
+        var exitCode = await builder.RunAsync(console, output, cancellationToken);
 
         var stdout = output.ToString();
         using var summary = JsonDocument.Parse(stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries)[^1]);

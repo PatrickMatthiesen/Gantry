@@ -12,6 +12,16 @@ For `kind: pamProxy`, set `hostKeySha256` and, if needed, `identityKey` in the p
 
 Register a custom `SshTargetTransport` with `AddTargetTransport` to supply connection information and a host key trust callback for direct and forwarded targets. The callback receives the original inventory target. A forwarded connection's connection factory receives the local forwarded address and port and must use that endpoint. Gantry uses the configured proxy pin and identity for the jump host or PAM gateway.
 
+## Check a target connection
+
+Run `ping` from a trusted solution. Gantry builds and runs its C# host on the controller and uses the same transport selectors as `plan` and `apply`. SSH is the default when no selector matches. Pass the environment and target explicitly.
+
+```sh
+gantry ping --env dev --target web-01
+```
+
+Gantry opens and closes a session for each selected target without running pipeline steps. To require more protocols for the live check, set `requiredProtocols: [ssh, winrm]` on a target in the inventory. The built-in SSH transport can satisfy the `ssh` check. For `winrm`, register a named selector with `AddTargetTransport("winrm", selector)` that matches the target. Named selectors still participate in deployment selection in registration order. The inventory field adds checks to `ping` only. See the [WinRM registration example](../README.md#windows-winrm-transport).
+
 ## Troubleshooting
 
 | Diagnostic | Action |

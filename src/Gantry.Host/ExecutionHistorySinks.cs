@@ -1,10 +1,12 @@
+using System.Globalization;
 using System.Net.Http.Headers;
 using System.Security;
 using System.Text.Json;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
-internal static class ExecutionHistorySinks
+/// <summary>Creates reusable destinations for sanitized execution history records.</summary>
+public static class ExecutionHistorySinks
 {
     private const byte Newline = (byte)'\n';
     private const int AppendGateCount = 64;
@@ -13,22 +15,75 @@ internal static class ExecutionHistorySinks
     private const int LinuxWouldBlock = 11;
     private const int BsdWouldBlock = 35;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(5);
+    private static readonly JsonSerializerOptions DirectoryJsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true
+    };
     private static readonly StringComparer AppendPathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     // A fixed set of gates avoids retaining an entry for every path written by this process.
     private static readonly SemaphoreSlim[] AppendGates = Enumerable.Range(0, AppendGateCount)
         .Select(_ => new SemaphoreSlim(1, 1)).ToArray();
 
-    public static async Task AppendAsync(string path, object artifact)
+    /// <summary>Writes one JSON file per run to the specified directory.</summary>
+    public static Func<ExecutionHistoryRecord, Task> Directory(string path) => record => WriteDirectoryAsync(path, record);
+
+    /// <summary>Appends one JSON object per line to the specified file.</summary>
+    public static Func<ExecutionHistoryRecord, Task> Jsonl(string path) => record => AppendAsync(path, record);
+
+    /// <summary>Posts a JSON record to an HTTPS endpoint using the optional GANTRY_HISTORY_BEARER_TOKEN.</summary>
+    public static Func<ExecutionHistoryRecord, Task> Https(string url) => record => PostAsync(url, record, splunk: false);
+
+    /// <summary>Posts an event to a Splunk HEC HTTPS endpoint using GANTRY_HISTORY_SPLUNK_TOKEN.</summary>
+    public static Func<ExecutionHistoryRecord, Task> Splunk(string url) => record => PostAsync(url, record, splunk: true);
+
+    private static async Task WriteDirectoryAsync(string path, ExecutionHistoryRecord record)
+    {
+        string? temporary = null;
+        try
+        {
+            var destination = System.IO.Directory.CreateDirectory(path).FullName;
+            var stamp = record.Timestamp.ToString("yyyyMMdd'T'HHmmssfffffff'Z'", CultureInfo.InvariantCulture);
+            var name = $"{stamp}-{Guid.NewGuid():N}";
+            var stagingPath = Path.Combine(destination, $".{name}.tmp");
+            using (var stream = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                temporary = stagingPath;
+                await JsonSerializer.SerializeAsync(stream, record, DirectoryJsonOptions);
+            }
+            File.Move(temporary, Path.Combine(destination, $"{name}.json"), overwrite: false);
+            temporary = null;
+        }
+        catch (Exception exception) when (IsWriteFailure(exception))
+        {
+            Warn("Gantry could not save execution history.");
+        }
+        finally
+        {
+            if (temporary is not null)
+            {
+                try
+                {
+                    File.Delete(temporary);
+                }
+                catch (Exception exception) when (IsWriteFailure(exception))
+                {
+                    // The prior warning already reports the history failure.
+                }
+            }
+        }
+    }
+
+    private static async Task AppendAsync(string path, ExecutionHistoryRecord record)
     {
         try
         {
             var destination = Path.GetFullPath(path);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
 
             using var line = new MemoryStream();
             line.WriteByte(Newline);
-            JsonSerializer.Serialize(line, artifact, JsonSerializerOptions.Web);
+            JsonSerializer.Serialize(line, record, JsonSerializerOptions.Web);
             line.WriteByte(Newline);
 
             var gate = AppendGates[(uint)AppendPathComparer.GetHashCode(destination) % AppendGateCount];
@@ -56,11 +111,8 @@ internal static class ExecutionHistorySinks
         }
     }
 
-    public static async Task PostAsync(string? url, object artifact, bool splunk, HttpMessageHandler? handler = null)
+    internal static async Task PostAsync(string url, ExecutionHistoryRecord record, bool splunk, HttpMessageHandler? handler = null)
     {
-        if (url is null)
-            return;
-
         var warning = splunk ? "Gantry could not send execution history to Splunk HEC."
             : "Gantry could not send execution history to the HTTPS sink.";
         try
@@ -78,7 +130,7 @@ internal static class ExecutionHistorySinks
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
             if (token is not null)
                 request.Headers.Authorization = new AuthenticationHeaderValue(splunk ? "Splunk" : "Bearer", token);
-            var payload = splunk ? new { @event = artifact } : artifact;
+            object payload = splunk ? new { @event = record } : record;
             request.Content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(payload, JsonSerializerOptions.Web));
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
 
@@ -117,7 +169,7 @@ internal static class ExecutionHistorySinks
         }
     }
 
-    internal static bool IsWriteFailure(Exception exception) =>
+    private static bool IsWriteFailure(Exception exception) =>
         exception is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or
             NotSupportedException or InvalidOperationException;
 

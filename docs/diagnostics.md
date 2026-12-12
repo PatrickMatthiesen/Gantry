@@ -16,6 +16,8 @@ Inventory and doctor use `--env` first, then `GANTRY_ENV`. With a target filter 
 
 Inventory shows the shared environment and each merged project overlay for that environment. A target may occur in multiple views. The address, port and proxy can vary by view. Use `--project <name>` to select one project overlay. The project name is the overlay directory name.
 
+Each target in the JSON report includes its effective `requiredProtocols` list. The terminal shows the list for targets that require protocols.
+
 `--graph` groups target IDs by group within each inventory view. The target entries show the declared SSH route, including the proxy ID, kind and endpoint when configured. The JSON graph adds group names and target IDs to each inventory view.
 
 Pipeline selectors, code that registers a transport and credentials supplied by the solution host require runtime inspection. Diagnostics omit inputs, target variables, private key paths, fingerprints and secret provider settings from the report. Inventory still includes operational metadata such as target names and addresses.
@@ -30,17 +32,29 @@ A direct route needs a target pin. Set `sshHostKeySha256` in target variables or
 
 A successful doctor report confirms local prerequisites. Host key verification, authentication, reachability and shell startup require a live connection.
 
-## Verify explicitly selected targets with SSH
+## Verify explicitly selected targets
 
 ```sh
-gantry ping --env dev --target web01 --project web --default-ssh
-gantry ping --env dev --target 'web*' --project web --default-ssh --json
+gantry ping --env dev --target web01 --project web
+gantry ping --env dev --target 'web*' --project web --json
 ```
 
-Ping requires explicit `--env` and `--target`. It opens and closes a standard Gantry SSH session for each selected target. This checks SSH authentication, the configured host key pins and route, and the startup of the target shell. It also checks configured Linux elevation and opens SFTP where the default SSH transport requires it. Ping runs no pipeline steps.
+Ping requires explicit `--env` and `--target`. Gantry starts the solution's C# host and opens and closes a session for each selected target. This uses the same transport selectors, registration order and SSH fallback as deployment. The session checks reachability, authentication and startup. Built-in SSH also verifies host key pins and checks configured elevation and file transfer as part of session startup. Ping runs no pipeline steps.
 
-If the solution declares or has a discoverable host, pass `--default-ssh` to explicitly choose the built-in SSH transport. The solution host can register other transports or provide different credentials. Ping covers only the default SSH route and reports which mode it used.
+The host can register a transport with a protocol name. For example, `builder.AddTargetTransport("winrm", SelectWinRm)` registers a selector that returns a configured WinRM transport for targets it supports. Protocol names are case-insensitive. Call `DisableDefaultSshTransport()` in the host to require a matching selector. A solution with no declared or discoverable host uses built-in SSH.
 
-If the same selected target ID resolves to different SSH settings across views, ping stops before opening any sessions. Choose one project overlay or match a specific address. Each selected target with valid local SSH prerequisites gets a connection attempt, and ping returns a failure if any target fails.
+Set the optional `requiredProtocols` list on a target to test additional protocols during ping. This list inherits across inventory layers. Set it to `[]` to clear the inherited list.
 
-With `--json`, these commands emit one JSON object with the command, mode, success flag and check results. Inventory also includes the inventory views. Exit codes are `0` for success, `1` for a failed check or invalid selection, and `130` for cancellation.
+```yaml
+targets:
+  - id: windows01
+    address: windows01.example.com
+    os: windows
+    requiredProtocols: [ssh, winrm]
+```
+
+Ping checks the deployment transport and each required protocol. A required protocol needs a matching named selector. The built-in SSH transport can satisfy `ssh` when SSH fallback is enabled. If several checks use the same transport instance, Gantry opens one session and reports the result for each protocol. Ping fails if any session check fails or a required protocol has no matching transport.
+
+If the same selected target ID has different settings across inventory views, ping stops before opening sessions. Choose one project overlay or match a specific address.
+
+With `--json`, these commands emit one JSON object with the command, mode, success flag and check results. Ping uses the `transport` mode and includes the protocol name when available. Inventory also includes the inventory views. Exit codes are `0` for success, `1` for a failed check or invalid selection, and `130` for cancellation.

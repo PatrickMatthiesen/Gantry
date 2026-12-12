@@ -15,6 +15,89 @@ namespace Gantry.Tests;
 public sealed class EngineV02Tests
 {
     [Fact]
+    public void RequiredProtocolsAreNormalizedAndFollowTargetOverlayPrecedence()
+    {
+        using var files = new ConfigurationFiles();
+        files.Write(SolutionLoader.DefaultFileName, "name: test");
+        files.Write("environments/home.yaml", """
+            targets:
+              - { id: inherit, address: a.example.com, os: linux, requiredProtocols: [SSH, WinRM, Corp.Shell_V2] }
+              - { id: replace, address: b.example.com, os: linux, requiredProtocols: [ssh] }
+              - { id: clear, address: c.example.com, os: linux, requiredProtocols: [ssh] }
+              - { id: omitted, address: d.example.com, os: linux }
+            """);
+        files.Write("projects/app/config.yaml", """
+            targets:
+              - { id: inherit, user: app }
+              - { id: replace, requiredProtocols: [WinRM] }
+              - { id: clear, requiredProtocols: [Corp-Shell] }
+            """);
+        files.Write("projects/app/envs/home.yaml", """
+            targets:
+              - { id: replace, user: deploy }
+              - { id: clear, requiredProtocols: [] }
+            """);
+
+        var environment = Assert.Single(new SolutionLoader().Load(files.Root).Environments);
+        var targets = environment.Targets.ToDictionary(target => target.Id);
+        Assert.Equal(["ssh", "winrm", "corp.shell_v2"], targets["inherit"].RequiredProtocols);
+        Assert.Equal(["ssh"], targets["replace"].RequiredProtocols);
+        Assert.Equal(["ssh"], targets["clear"].RequiredProtocols);
+        Assert.Empty(targets["omitted"].RequiredProtocols);
+
+        var project = environment.ProjectConfigs["app"].Targets.ToDictionary(target => target.Id);
+        Assert.Equal(["ssh", "winrm", "corp.shell_v2"], project["inherit"].RequiredProtocols);
+        Assert.Equal(["winrm"], project["replace"].RequiredProtocols);
+        Assert.Empty(project["clear"].RequiredProtocols);
+        Assert.Empty(project["omitted"].RequiredProtocols);
+    }
+
+    [Fact]
+    public void LegacyHostFileAcceptsRequiredProtocolsAsATargetField()
+    {
+        using var files = new ConfigurationFiles();
+        files.Write("env.yaml", """
+            targets:
+              - { id: node, address: node.example.com, os: linux, requiredProtocols: [ssh] }
+            """);
+        files.Write("app/hosts/node.yaml", "requiredProtocols: [CUSTOM-SSH]");
+
+        var environment = new SolutionLoader().LoadEnvironment(files.Root);
+        var host = Assert.Single(environment.ProjectConfigs["app"].Targets);
+        Assert.Equal(["custom-ssh"], host.RequiredProtocols);
+    }
+
+    [Theory]
+    [InlineData("ssh", "YAML sequence")]
+    [InlineData("null", "YAML sequence")]
+    [InlineData("[ssh, ssh]", "Duplicate protocol 'ssh'")]
+    [InlineData("[ssh, SSH]", "Duplicate protocol 'ssh'")]
+    [InlineData("[true]", "ASCII letter")]
+    [InlineData("[123]", "ASCII letter")]
+    [InlineData("['']", "ASCII letter")]
+    [InlineData("[' ssh']", "ASCII letter")]
+    [InlineData("[\"ssh\\n\"]", "ASCII letter")]
+    [InlineData("[ssh/tcp]", "ASCII letter")]
+    [InlineData("[äther]", "ASCII letter")]
+    [InlineData("[{ ssh: true }]", "ASCII letter")]
+    public void RejectsMalformedOrRepeatedRequiredProtocols(string yaml, string message)
+    {
+        using var files = new ConfigurationFiles();
+        var file = files.Write("home.yaml", $"""
+            targets:
+              - id: node
+                address: node.example.com
+                os: linux
+                requiredProtocols: {yaml}
+            """);
+
+        var error = Assert.Throws<SolutionLoadException>(() => new SolutionLoader().LoadEnvironment(file));
+        Assert.Equal(("YAML_INVALID", file, 5), (error.Diagnostic.Code, error.Diagnostic.FilePath, error.Diagnostic.Line));
+        Assert.Contains("requiredProtocols", error.Diagnostic.Message);
+        Assert.Contains(message, error.Diagnostic.Message);
+    }
+
+    [Fact]
     public void FolderEnvironmentMergesEachProjectWithTheSharedLayers()
     {
         using var files = new ConfigurationFiles();

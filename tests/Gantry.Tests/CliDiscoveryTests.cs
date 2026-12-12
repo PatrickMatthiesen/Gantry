@@ -61,6 +61,12 @@ public sealed class CliDiscoveryTests
         Assert.Contains("ElevatedSession", coreOperations);
         Assert.Contains("RunAsSession", coreOperations);
 
+        var (exitCode, output, terminal) = await Run("modules");
+        Assert.Equal(0, exitCode);
+        Assert.Empty(output);
+        Assert.Contains("gantry add package Gantry.Modules.Dnf", terminal);
+        Assert.DoesNotContain("gantry add package Gantry.Core", terminal);
+
         var capabilities = await RunJson("capabilities");
         Assert.Equal(["linux", "windows"], Strings(capabilities.GetProperty("platforms")));
         Assert.Equal(["check", "plan", "apply"], Strings(capabilities.GetProperty("phases")));
@@ -147,6 +153,26 @@ public sealed class CliDiscoveryTests
     }
 
     [Theory]
+    [InlineData("environment", "environmentTarget")]
+    [InlineData("project", "targetOverlay")]
+    [InlineData("project-environment", "targetOverlay")]
+    public async Task DiscoverySchemasDescribeOptionalRequiredProtocols(string name, string targetDefinition)
+    {
+        var schema = (await RunJson("schema", name)).GetProperty("schema");
+        var target = schema.GetProperty("$defs").GetProperty(targetDefinition);
+        var protocols = target.GetProperty("properties").GetProperty("requiredProtocols");
+        Assert.DoesNotContain("requiredProtocols", Strings(target.GetProperty("required")));
+        Assert.Equal("array", protocols.GetProperty("type").GetString());
+        Assert.True(protocols.GetProperty("uniqueItems").GetBoolean());
+        Assert.False(protocols.TryGetProperty("minItems", out _));
+        var items = protocols.GetProperty("items");
+        Assert.Equal("string", items.GetProperty("type").GetString());
+        var pattern = items.GetProperty("pattern").GetString()!;
+        Assert.Matches(pattern, "Corp.Shell_V2");
+        Assert.DoesNotMatch(pattern, "ssh/tcp");
+    }
+
+    [Theory]
     [InlineData("bash", "bash", "complete -o filenames")]
     [InlineData("zsh", "zsh", "compdef _gantry_complete")]
     [InlineData("fish", "fish", "complete -c gantry")]
@@ -165,20 +191,61 @@ public sealed class CliDiscoveryTests
         Assert.Contains("ElevatedSession", script);
         Assert.Contains("RunAsSession", script);
         Assert.Contains("project-environment", script);
-        foreach (var command in new[] { "init", "add" })
+        foreach (var (command, value) in new[]
         {
-            if (shell == "fish")
-                Assert.Contains($"__gantry_completion_context '{command}'\" -l skills\n", script);
-            else
+            ("add", "module package project skills template"),
+            ("add template", "backups docker monitoring nginx")
+        })
+        {
+            var candidates = canonicalName switch
             {
-                var prefix = canonicalName == "powershell" ? $@"'{command}' = @\('" : $@"'{command}'\) candidates='";
-                Assert.Matches(prefix + "[^'\n]* --skills(?: |')", script);
-            }
+                "fish" => $"__gantry_completion_context '{command}' positional\" -a '{value}'",
+                "powershell" => $@"'{command}' = @\('[^'\n]*', '{value}'\)",
+                _ => $@"'{command}'\) candidates='[^'\n]*'; positional='{value}' ;;"
+            };
+            if (shell == "fish")
+                Assert.Contains(candidates, script);
+            else
+                Assert.Matches(candidates, script);
         }
+        Assert.Contains(shell == "fish" ? "-a 'add'" : "add apply capabilities", script);
+        Assert.DoesNotContain("'new'", script);
+        Assert.DoesNotContain("new project", script);
+        Assert.DoesNotContain("new module", script);
+        AssertFlag("init", "skills");
+        AssertFlag("init", "template");
+        AssertFlag("add", "skills", present: false);
+        AssertFlag("add", "template", present: false);
+        AssertFlag("add", "version", present: false);
+        AssertFlag("add module", "folder");
+        AssertFlag("add package", "version");
+        AssertFlag("add project", "force");
+        AssertFlag("add skills", "solution");
+        AssertFlag("add template", "solution");
+        AssertFlag("ping", "target");
+        Assert.DoesNotContain("default-ssh", script);
+        foreach (var command in new[] { "plan", "apply" })
+            AssertFlag(command, "history");
+        Assert.DoesNotContain("history-", script);
+
         var (exitCode, output, terminal) = await Run("completion", shell);
         Assert.Equal(0, exitCode);
         Assert.Empty(terminal);
         Assert.Equal(script, output);
+
+        void AssertFlag(string command, string flag, bool present = true)
+        {
+            var pattern = canonicalName switch
+            {
+                "fish" => $"__gantry_completion_context '{command}'\" -l {flag}(?: |\n)",
+                "powershell" => $@"'{command}' = @\('[^'\n]* --{flag}(?: |')",
+                _ => $@"'{command}'\) candidates='[^'\n]* --{flag}(?: |')"
+            };
+            if (present)
+                Assert.Matches(pattern, script);
+            else
+                Assert.DoesNotMatch(pattern, script);
+        }
     }
 
     [Fact]

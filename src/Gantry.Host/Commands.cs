@@ -7,6 +7,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -58,24 +59,9 @@ internal sealed class CheckOptions : PipelineOptions
 
 internal class ExecutionOptions : PipelineOptions
 {
-    [CommandOption("--history-dir <PATH>")]
-    [System.ComponentModel.Description("Save a sanitized JSON record of the run in this directory.")]
-    public string? HistoryDirectory { get; init; }
-
-    [CommandOption("--history-jsonl <PATH>")]
+    [CommandOption("--history <PATH>")]
     [System.ComponentModel.Description("Append a sanitized JSON record of the run to this file.")]
-    public string? HistoryJsonl { get; init; }
-
-    [CommandOption("--history-https <URL>")]
-    [System.ComponentModel.Description("POST a sanitized JSON record of the run to this HTTPS endpoint.")]
-    public string? HistoryHttps { get; init; }
-
-    [CommandOption("--history-splunk <URL>")]
-    [System.ComponentModel.Description("POST a sanitized record of the run to this HTTPS Splunk HEC event endpoint.")]
-    public string? HistorySplunk { get; init; }
-
-    internal bool HasHistoryDestination => HistoryDirectory is not null || HistoryJsonl is not null ||
-        HistoryHttps is not null || HistorySplunk is not null;
+    public string? HistoryPath { get; init; }
 }
 
 internal sealed class PlanOptions : ExecutionOptions
@@ -121,6 +107,23 @@ internal sealed class ListCommand : AsyncCommand<SolutionOptions>
         Task.FromResult(((CommandRuntime)context.Data!).List(settings));
 }
 
+internal sealed record ListedProject(string Name, IReadOnlyList<string> Pipelines);
+
+internal sealed record SolutionListing(SolutionManifest Solution, IReadOnlyList<string> Pipelines,
+    IReadOnlyList<ListedProject> Projects, IReadOnlyList<string> UnassignedPipelines)
+{
+    public static SolutionListing Create(SolutionManifest solution, IEnumerable<(string Name, string? Project)> registrations)
+    {
+        var entries = registrations.ToArray();
+        var pipelinesByProject = entries.ToLookup(entry => entry.Project, entry => entry.Name, StringComparer.Ordinal);
+        var projects = solution.PipelineProjects.Union(pipelinesByProject.Select(group => group.Key).OfType<string>(),
+            StringComparer.Ordinal);
+        return new SolutionListing(solution, entries.Select(entry => entry.Name).ToArray(),
+            projects.Select(name => new ListedProject(name, pipelinesByProject[name].ToArray())).ToArray(),
+            pipelinesByProject[null].ToArray());
+    }
+}
+
 internal sealed record PipelineRegistration(
     string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
 
@@ -128,7 +131,8 @@ internal sealed record CheckAllEntry(string Pipeline, string Environment, CheckR
 
 internal sealed class CommandRuntime(
     IGantryServiceFactory factory, GantryServiceFactory offlineFactory, IAnsiConsole console, TextWriter output,
-    IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null)
+    IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null,
+    IReadOnlyList<Func<ExecutionHistoryRecord, Task>>? historyLoggers = null)
 {
     private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
         new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal)
@@ -154,10 +158,11 @@ internal sealed class CommandRuntime(
         {
             var solution = _loader.Load(CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory()));
             var registry = PipelineFactories(solution);
+            var listing = SolutionListing.Create(solution, registry.Select(entry => (entry.Key, entry.Value.Project)));
             if (settings.Json)
-                json.Render(solution, registry.Keys.ToArray());
+                json.Render(listing);
             else
-                terminal.Render(solution, registry.Keys.ToArray());
+                terminal.Render(listing);
             return 0;
         }
         catch (Exception exception) when (exception is CliDiagnosticException or SolutionLoadException)
@@ -174,9 +179,15 @@ internal sealed class CommandRuntime(
     public async Task<int> RunAsync(ExecutionPhase phase, PipelineOptions settings, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
-        var history = settings is ExecutionOptions { HasHistoryDestination: true } execution
-            ? new ExecutionHistory(execution, phase)
-            : null;
+        ExecutionHistory? history = null;
+        if (settings is ExecutionOptions execution)
+        {
+            IReadOnlyList<Func<ExecutionHistoryRecord, Task>> loggers = historyLoggers ?? [];
+            if (execution.HistoryPath is { } path)
+                loggers = [.. loggers, ExecutionHistorySinks.Jsonl(path)];
+            if (loggers.Count > 0)
+                history = new ExecutionHistory(phase, loggers);
+        }
         var json = new JsonEventRenderer(output);
         var terminal = new SpectreRenderer(console);
         var progress = new ExecutionProgress(settings.Json ? json : terminal, history);

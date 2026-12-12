@@ -714,7 +714,7 @@ scope.Reboot(ifChanged: [required]);`,
 const previewGuides = {
   preview:['Preview overview','book','Find the guides and APIs that require an unreleased build.'],
   discovery:['CLI discovery','terminal','Look up modules, operation signatures, schemas and shell completion.'],
-  diagnostics:['Inventory and connection diagnostics','server','Inspect YAML inventory, check controller prerequisites and verify SSH access.'],
+  diagnostics:['Inventory and connection diagnostics','server','Inspect YAML inventory, check controller prerequisites and test target connections.'],
   selectors:['Target selectors','layers','Use intersections and exclusions to run canaries before the remaining hosts.'],
   dnf:['Manage RPM packages with DNF','box','Install, pin, upgrade or remove RPM packages with DNF 4 and DNF5.'],
   facts:['Host facts','server','Read the target architecture, memory and operating system as typed values.'],
@@ -916,7 +916,7 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>Import <code>Gantry.Core.Dsl</code> and <code>Gantry.Core.Ir</code>. Operations return references to results. Use <code>scope.Compute</code> to read them in a later step.</p>
       <h2>Resolve configuration</h2><p>Later layers override earlier values. Use <code>gantry check example --explain</code> to locate the source of each input.</p>
       ${table(['Layer','Example file'],[['Solution defaults','gantry.solution.yaml'],['Environment','environments/dev.yaml'],['Project','projects/example/config.yaml'],['Project environment','projects/example/envs/dev.yaml']])}
-      <h2>Check, plan and apply</h2><p>Check validates the pipeline and inventory locally. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. In v0.4.0, apply proceeds after a successful preflight without a prompt. Preview builds prompt on an interactive terminal when you omit <code>--yes</code>. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
+      <h2>Check, plan and apply</h2><p>Check builds and runs the trusted C# host locally and validates the resulting pipeline graph and resolved inventory without connecting to targets. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. In v0.4.0, apply proceeds after a successful preflight without a prompt. Preview builds prompt on an interactive terminal when you omit <code>--yes</code>. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
     compatibility: () => `<h2>Controllers and targets</h2><p>Standalone installers cover Linux x64, macOS arm64 and Windows x64 controllers. Building the generated host requires the .NET 11 SDK. Gantry targets Linux and Windows.</p>
       ${table(['Transport','Linux target','Windows target'],[['SSH','POSIX sh','pwsh and SFTP'],['WinRM','Unsupported','Windows PowerShell over HTTPS']])}
       <p>SSH is the default transport. Register <code>Gantry.Transport.WinRm</code> for direct Windows connections. WinRM requires an HTTPS listener and limits individual file transfers to 47 MiB.</p>
@@ -935,7 +935,7 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
     recipes: () => `<p>Each recipe runs inside a target scope. Select a group with the required operating system and permissions.</p>${links(Object.entries(recipes).map(([id,r])=>[id,r.name,'recipe',[r.unreleased?'Unreleased':'',r.platform,r.summary].filter(Boolean).join(' · ')]))}`,
     migration: () => `<h2>Map the playbook</h2><p>Start with a play that manages a single service. Keep the existing Ansible tasks paused on your test host while Gantry manages the same files.</p>
       ${table(['Ansible','Gantry'],[['Playbook','A named C# pipeline'],['Inventory and host_vars','Project environment targets and variables'],['hosts: web','A scope with <code>new GroupSelector("web")</code>'],['Role','A reusable C# module'],['copy','<a href="#WriteFile">WriteFile</a> for known content'],['notify and a handler','A change reference passed to <a href="#ServiceEnsure">ServiceEnsure</a>']])}
-      <h2>1. Create a test inventory</h2><p>In a <a href="#quickstart">starter solution</a>, run <code>gantry new project web</code>. Replace the inventory in <code>projects/web/envs/dev.yaml</code>. Use the address of a test host with systemd and an installed myapp service.</p>
+      <h2>1. Create a test inventory</h2><p>In a starter solution, run <code>gantry add project web</code> with a preview build. If you installed v0.4.0 via <a href="#quickstart">Quick start</a>, run <code>gantry new project web</code>. Replace the inventory in <code>projects/web/envs/dev.yaml</code>. Use the address of a test host with systemd and an installed myapp service.</p>
       ${code('targets:\n  - id: web-01\n    address: 192.0.2.20\n    os: linux\n    elevate: true\n    groups: [web]\n    variables:\n      ip: 192.0.2.20\n      fqdn: web-01.example.test\n      sshHostKeySha256: "SHA256:..."', 'YAML')}
       <h2>2. Replace the task and handler</h2><p>In <code>projects/web/pipeline.cs</code>, add <code>using Gantry.Core.Platform;</code>. Replace the generated scope callback with this lambda. The handler runs only if the file changes. It restarts a running service or starts a stopped one. Plan defers the condition until the write result is available.</p>
       ${code(`scope =>
@@ -964,6 +964,11 @@ gantry docs Dnf.EnsureDnfPackage
 gantry docs Facts.OsVersion
 gantry capabilities --json`)}
       <p><code>modules</code> lists packages and their operations. <code>docs</code> shows C# overloads, examples, plan behavior and what happens on repeat runs. Names are case-insensitive. Qualify an operation by module, namespace, or declaring type if needed. <code>capabilities</code> reports supported platforms, transports, secret provider kinds, and shell and schema names. Check your solution's package references and host registrations to see which capabilities it uses.</p>
+      <h2>Inspect and check a solution</h2>
+      ${shell(`gantry list
+gantry check web --env dev --target web-01
+gantry check --all`)}
+      <p><code>list</code> shows the solution, its environments and projects, and which pipelines belong to each project. It also shows pipelines with no project. <code>check</code> builds and runs the C# host, builds the pipeline with resolved inputs, and checks its graph and target selection offline. <code>--all</code> checks registered pipelines across loaded environments. Run these commands only in solutions you trust because the C# host executes on the controller.</p>
       <h2>Validate configuration files</h2>
       ${shell('gantry schema environment > environment.schema.json')}
       ${table(['Schema','File'],[
@@ -987,10 +992,16 @@ gantry inventory --env dev --target 'web-*' --project web --json
 gantry doctor --env dev --solution ./gantry.solution.yaml`)}
       <p><code>inventory</code> shows the environment and each merged project overlay. A target ID can occur in several views with a different address, port or proxy. Use <code>--project</code> with the overlay directory name to pick one view. <code>--graph</code> shows target IDs by group in each view.</p>
       <p><code>doctor</code> checks the host path, the selected .NET SDK, readability of the default SSH identity and syntax of required target or proxy pins. Both commands read YAML without building or running the C# host or connecting to targets. Their output includes target IDs and connection addresses and omits input values, identity paths and fingerprints.</p>
-      <h2>Open a default SSH session</h2>
-      ${shell("gantry ping --env dev --target 'web-*' --project web --default-ssh --json")}
-      <p><code>ping</code> requires explicit <code>--env</code> and <code>--target</code>. Use <code>--default-ssh</code> when the solution declares or has a discoverable host. Gantry opens and closes a default SSH session to check reachability, authentication, host key pins and startup, including configured elevation or SFTP. It runs no pipeline steps. To test custom credentials or a custom transport, use the actual pipeline and host.</p>
-      <p>If views disagree about a target ID's SSH settings, choose one project or match a specific address before connecting. All three commands accept <code>--solution</code> with a manifest or its directory and emit a single object with <code>--json</code>. Exit codes are 0 for success, 1 for a failed check or invalid selection, and 130 for cancellation.</p>
+      <h2>Test target connections</h2>
+      ${shell("gantry ping --env dev --target 'web-*' --project web --json")}
+      <p><code>ping</code> requires explicit <code>--env</code> and <code>--target</code>. It builds and runs the trusted solution's C# host and opens a session using the same transport selectors as deployment. When no selector matches, Gantry uses SSH by default if the host enables it. A session checks reachability, authentication and transport startup without running pipeline steps.</p>
+      <p>To require more connection checks, add an optional <code>requiredProtocols</code> list to a target in the inventory. These checks apply only to <code>ping</code>. In this example, <code>ping</code> also checks SSH and WinRM, with one check per transport instance. The built-in SSH transport can satisfy <code>ssh</code> when enabled. Register a selector for <code>winrm</code> using <code>builder.AddTargetTransport("winrm", selector)</code>.</p>
+      ${code(`targets:
+  - id: windows-01
+    address: 192.0.2.30
+    os: windows
+    requiredProtocols: [ssh, winrm]`, 'YAML')}
+      <p>If views disagree about a target ID's connection settings, choose one project or match a specific address before connecting. All three commands accept <code>--solution</code> with a manifest or its directory and emit a single object with <code>--json</code>. Exit codes are 0 for success, 1 for a failed check or invalid selection, and 130 for cancellation.</p>
       ${table(['SSH diagnostic','What to verify'],[
         ['<code>SSH_IDENTITY_MISSING</code>, <code>SSH_IDENTITY_UNREADABLE</code>','Check the controller identity for the reported hop. Default SSH needs a key it can open without a passphrase. A proxy can use its own <code>identityKey</code>.'],
         ['<code>SSH_HOST_KEY_PIN_MISSING</code>, <code>SSH_HOST_KEY_MISMATCH</code>, <code>SSH_HOST_KEY_REJECTED</code>','Verify the reported hop through a trusted channel. Set the target pin with <code>sshHostKeySha256</code> or <code>GANTRY_SSH_HOST_KEY_SHA256</code>. Use <code>hostKeySha256</code> in proxy definitions.'],
@@ -1120,18 +1131,25 @@ scope.WriteFile(scope.Platform.Linux("/etc/app/config.json"), content,
 gantry check deploy --explain --redact --json`)}
       <p>Use <code>sensitive: true</code> on environment input and target variable schema fields, or <code>Sensitive = true</code> on a C# <code>InputField</code>. <code>--redact</code> masks all input and target variable values in <code>show</code> and <code>check --explain</code>. Output can still include target IDs, addresses, groups, proxy information and source locations. Keep secrets in a secret provider and out of pipeline and step names.</p>
       ${guideLinks('history','diagnostics')}`,
-    history: () => `<h2>Choose where to keep completion records</h2>
-      <p>Set any of these options on <code>gantry plan</code> or <code>gantry apply</code>. You can use several in the same run. Gantry saves and sends no history by default.</p>
-      ${table(['Option','Destination'],[
-        ['<code>--history-dir &lt;PATH&gt;</code>','One complete JSON file per run with the UTC start time and a unique ID in its name.'],
-        ['<code>--history-jsonl &lt;PATH&gt;</code>','Append one JSON object per line to a shared file.'],
-        ['<code>--history-https &lt;URL&gt;</code>','POST the JSON record over HTTPS. Set <code>GANTRY_HISTORY_BEARER_TOKEN</code> on the controller if the endpoint needs bearer authentication.'],
-        ['<code>--history-splunk &lt;URL&gt;</code>','POST to the full HTTPS <code>/services/collector/event</code> endpoint. Set <code>GANTRY_HISTORY_SPLUNK_TOKEN</code> on the controller. Use a token with indexer acknowledgment disabled.']
+    history: () => `<h2>Configure automatic history in the C# host</h2>
+      <p>In your host, import <code>Gantry.Host</code> and call <code>builder.AddHistory</code> before <code>RunAsync</code>. Register one or more destinations to record every plan and apply run automatically.</p>
+      ${code(`using Gantry.Host;
+
+// Add these registrations to your existing host builder as needed.
+builder.AddHistory(ExecutionHistorySinks.Jsonl("runs.jsonl"));
+builder.AddHistory(ExecutionHistorySinks.Directory("./history"));
+builder.AddHistory(ExecutionHistorySinks.Https("https://logs.example.com/gantry/runs"));
+builder.AddHistory(ExecutionHistorySinks.Splunk("https://splunk.example.com:8088/services/collector/event"));`)}
+      ${table(['History sink','Destination'],[
+        ['<code>Jsonl(path)</code>','Append one JSON object per line to a shared file.'],
+        ['<code>Directory(path)</code>','Write one JSON file per run with the UTC start time and a unique ID in its name.'],
+        ['<code>Https(url)</code>','POST the JSON record over HTTPS. Set <code>GANTRY_HISTORY_BEARER_TOKEN</code> on the controller if the endpoint needs bearer authentication.'],
+        ['<code>Splunk(url)</code>','POST to the full HTTPS <code>/services/collector/event</code> endpoint. Set <code>GANTRY_HISTORY_SPLUNK_TOKEN</code> on the controller. Use a token with indexer acknowledgment disabled.']
       ])}
-      ${shell(`gantry plan deploy --env dev --history-dir ./history
-gantry apply deploy --env dev --yes --json --history-jsonl ./logs/runs.jsonl
-gantry plan deploy --env dev --history-https https://logs.example.com/gantry/runs
-gantry plan deploy --env dev --history-splunk https://splunk.example.com:8088/services/collector/event`)}
+      <h2>Add a local record for one run</h2>
+      <p>Use <code>--history &lt;PATH&gt;</code> on <code>plan</code> or <code>apply</code> to append a record to an extra local JSONL file. Gantry writes to the registered destinations as usual. History is off by default.</p>
+      ${shell(`gantry plan deploy --env dev --history ./logs/plan.jsonl
+gantry apply deploy --env dev --yes --json --history ./logs/apply.jsonl`)}
       <p>Relative paths use the controller's working directory. HTTPS destinations reject URL credentials, query strings and fragments. Gantry makes one POST per destination with a five-second timeout, validates TLS and follows no redirects. A failed delivery warns on stderr and preserves the plan or apply exit code. The normal <code>--json</code> event stream stays on stdout.</p>
       <h2>Read results after the run</h2>
       <p>Each sanitized completion record includes the phase, duration, exit code, outcome, and resolved pipeline, environment and target identifiers. It also counts changes, unchanged, deferred, skipped, failed and recovered steps. Plan counts describe proposals. Apply counts describe work completed before the run ended, including partial work on failure or cancellation. Declined runs get a record too.</p>
@@ -1157,22 +1175,25 @@ gantry plan deploy --env dev --history-splunk https://splunk.example.com:8088/se
       ${shell(`gantry templates
 gantry init homelab --template nginx,docker
 cd homelab
-gantry add --template monitoring --template backups
+gantry add template monitoring,backups
 gantry check --all`)}
-      <p><code>init</code> and <code>add</code> accept comma-separated names and repeated <code>--template</code> flags. Names are case-insensitive, and duplicate names in one command count once. Gantry checks template conflicts before writing the batch. Each generated project has a pipeline with the same name under <code>projects/&lt;name&gt;/</code>. Existing package pins stay in place. <code>gantry templates --json</code> lists the catalog in <code>result.templates</code>.</p>
+      <p>Pass one comma-separated list to <code>gantry add template</code>. For <code>gantry init</code>, use <code>--template</code> with comma-separated names or repeat the flag. Names are case-insensitive, and duplicate names in one command count once. Gantry checks template conflicts before writing the batch. Each generated project has a pipeline with the same name under <code>projects/&lt;name&gt;/</code>. Existing package pins stay in place. <code>gantry templates --json</code> lists the catalog in <code>result.templates</code>.</p>
       ${table(['Template','Generated pipeline'],[
         ['<code>nginx</code>','Install Nginx with APT on Debian or Ubuntu, configure port 8080, and reload after configuration changes.'],
         ['<code>docker</code>','Run a sample Compose v2 service at <code>127.0.0.1:8081</code> on the target. Install Docker and Compose first.'],
         ['<code>monitoring</code>','Check that Linux root filesystem usage stays below 85%.'],
         ['<code>backups</code>','Schedule a daily systemd timer that replaces a local archive of <code>/etc</code> at <code>/var/backups/gantry/etc.tar.gz</code>.']
       ])}
-      <p>Replace the sample targets and variables before planning. Give the login sufficient permission for package, system file or service changes. Use <code>gantry add --solution &lt;path&gt; --template &lt;name&gt;</code> from another directory. To add a NuGet package, use <code>gantry add &lt;package&gt; [--version &lt;version&gt;]</code>.</p>
+      <p>Replace the sample targets and variables before planning. Give the login sufficient permission for package, system file or service changes. Use <code>gantry add template nginx,docker --solution &lt;path&gt;</code> to add templates to another solution.</p>
+      <h2>Add projects, modules and packages</h2>
+      ${shell(`gantry add project web
+gantry add module provision
+gantry add package Gantry.Modules.Apt`)}
+      <p><code>add project</code> creates a project and registers its pipeline. <code>add module</code> creates a reusable local C# module. Add <code>--version &lt;VERSION&gt;</code> to <code>gantry add package NAME</code> to pin a NuGet package version.</p>
       <h2>Install the bundled agent skills</h2>
-      <p>Run <code>gantry init NAME --skills</code> when starting a solution, or <code>gantry add --skills</code> inside a solution you already have.</p>
-      ${shell(`gantry init homelab --skills
-cd homelab
-gantry add --skills`)}
-      <p>Both commands can combine <code>--skills</code> with <code>--template</code>. The CLI embeds the two skills and their references, so installation works offline. The files go in <code>.agents/skills/</code> at the solution root. <code>ansible-to-gantry</code> guides migration assessment and conversion. <code>gantry-testing</code> guides writing offline tests.</p>
+      <p>Run <code>gantry add skills</code> inside an existing solution. When starting a solution, use <code>gantry init NAME --skills</code>. You can combine that flag with <code>--template</code> on <code>init</code>.</p>
+      ${shell('gantry init homelab --template nginx,docker --skills')}
+      <p>The CLI embeds the two skills and their references, so installation works offline. The files go in <code>.agents/skills/</code> at the solution root. <code>ansible-to-gantry</code> guides migration assessment and conversion. <code>gantry-testing</code> guides writing offline tests.</p>
       <p>Gantry keeps identical files and installs missing ones. A modified bundled file or a symbolic link at the destination stops installation before any files change. These checks also apply when using <code>gantry init --force</code>.</p>
       ${guideLinks('migration','testing','discovery')}`
   };
@@ -1187,7 +1208,7 @@ function detail(item) {
   const pkg = modulePackage(item);
   const packageSetup = !pkg ? '' : item.unreleased
     ? `<p>Reference a preview build of <code>${pkg}</code> that matches the host packages and import <code>${pkg}</code>.</p>`
-    : `<p>Add the module to your host and import <code>${pkg}</code> in the pipeline.</p>${shell('gantry add '+pkg+' --version 0.4.0')}`;
+    : `<p>Add the module to your host and import <code>${pkg}</code> in the pipeline. On preview builds, use <code>gantry add package ${pkg}</code>.</p><p>For v0.4.0, use the versioned command below.</p>${shell('gantry add '+pkg+' --version 0.4.0')}`;
   const related = isRecipe ? item.related.map(byName) : operations.filter(op=>op.group===item.group && op!==item).slice(0,3);
   const title = isRecipe ? 'Guide' : groups[item.group][0];
   return `<article>${crumb(parent,title)}<h1>${item.name}</h1><p class="lead">${item.summary}</p>

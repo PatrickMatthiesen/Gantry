@@ -94,7 +94,7 @@ internal sealed partial class ScaffoldRuntime
         }
     }
 
-    public ScaffoldResult NewProject(NewProjectOptions settings, CancellationToken cancellationToken)
+    public ScaffoldResult AddProject(AddProjectOptions settings, CancellationToken cancellationToken)
     {
         var (name, type) = ParseName(settings.Name);
         var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
@@ -189,7 +189,7 @@ internal sealed partial class ScaffoldRuntime
         });
     }
 
-    public ScaffoldResult NewModule(NewModuleOptions settings, CancellationToken cancellationToken)
+    public ScaffoldResult AddModule(AddModuleOptions settings, CancellationToken cancellationToken)
     {
         var (name, type) = ParseName(settings.Name);
         var manifest = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
@@ -213,8 +213,9 @@ internal sealed partial class ScaffoldRuntime
         });
     }
 
-    private async Task<ScaffoldResult> AddPackageAsync(AddOptions settings, string package, CancellationToken cancellationToken)
+    public async Task<ScaffoldResult> AddPackageAsync(AddPackageOptions settings, CancellationToken cancellationToken)
     {
+        var package = settings.Name;
         if (package.Length > 100 || !PackageIdPattern().IsMatch(package))
             throw new ArgumentException("Specify a NuGet package ID containing letters, digits, dots, hyphens or underscores.");
 

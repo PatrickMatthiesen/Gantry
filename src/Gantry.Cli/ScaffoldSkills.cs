@@ -4,6 +4,25 @@ internal sealed partial class ScaffoldRuntime
 {
     private const string SkillResourcePrefix = "Gantry.Skills/";
 
+    public ScaffoldResult AddSkills(AddSkillsOptions settings, CancellationToken cancellationToken)
+    {
+        var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
+            "No Gantry solution was found. Run 'gantry init' or pass --solution <path>.");
+        var directory = Path.GetDirectoryName(manifestPath)!;
+        CheckSkillDirectory(new DirectoryInfo(directory));
+
+        return WithWriteLock(directory, cancellationToken, () =>
+        {
+            if (!File.Exists(manifestPath))
+                throw new FileNotFoundException($"Solution manifest '{manifestPath}' does not exist.", manifestPath);
+            var files = new List<FileEdit>();
+            AddSkillFiles(directory, files);
+            WriteFiles(directory, files);
+            var message = files.Count == 0 ? "Bundled agent skills are already installed." : "Installed bundled agent skills.";
+            return new ScaffoldResult(message, directory, RelativeFiles(directory, files));
+        });
+    }
+
     private static void AddSkillFiles(string directory, List<FileEdit> files)
     {
         var assembly = typeof(ScaffoldRuntime).Assembly;

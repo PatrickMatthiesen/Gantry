@@ -91,6 +91,13 @@ internal static class DiscoverySchemas
             user = NonEmptyText,
             elevate = Boolean,
             groups = ArrayOf(NonEmptyText),
+            requiredProtocols = new
+            {
+                type = "array",
+                items = new { type = "string", pattern = "^[A-Za-z][A-Za-z0-9._-]*$" },
+                uniqueItems = true,
+                description = "Case-insensitive protocol identifiers for explicit ping. Omit to inherit or use an empty array to clear inherited protocols."
+            },
             variables = Map,
             proxy = NonEmptyText
         };

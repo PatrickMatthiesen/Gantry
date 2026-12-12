@@ -7,6 +7,7 @@
     <ProjectReference Include="../Gantry.Engine/Gantry.Engine.csproj" />
     <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
+    <PackageReference Include="NuGet.Versioning" />
     <PackageReference Include="Spectre.Console" />
     <PackageReference Include="Spectre.Console.Cli" />
     <PackageReference Include="YamlDotNet" />

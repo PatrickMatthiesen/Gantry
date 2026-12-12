@@ -9,52 +9,20 @@ internal sealed partial class ScaffoldRuntime
     public static ScaffoldResult ListTemplates() => new("Available project templates", null, [],
         Templates: ScaffoldProjectTemplates.Catalog.Select(template => template.Info).ToArray());
 
-    public Task<ScaffoldResult> AddAsync(AddOptions settings, CancellationToken cancellationToken)
+    public ScaffoldResult AddTemplates(AddTemplateOptions settings, CancellationToken cancellationToken)
     {
-        if (settings.Templates.Length > 0 || settings.Skills)
-        {
-            if (settings.Package is not null || settings.Version is not null)
-            {
-                var option = settings.Templates.Length > 0 ? "--template" : "--skills";
-                throw new ArgumentException($"Use {option} separately from a NuGet package ID or --version.");
-            }
-            return Task.FromResult(AddScaffold(settings, cancellationToken));
-        }
-
-        if (settings.Package is null)
-            throw new ArgumentException("Specify a NuGet package ID or use --template <name> or --skills.");
-        return AddPackageAsync(settings, settings.Package, cancellationToken);
-    }
-
-    private static ScaffoldResult AddScaffold(AddOptions settings, CancellationToken cancellationToken)
-    {
-        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
+        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, [settings.Templates]);
         var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
             "No Gantry solution was found. Run 'gantry init' or pass --solution <path>.");
         var directory = Path.GetDirectoryName(manifestPath)!;
-        if (settings.Skills)
-            CheckSkillDirectory(new DirectoryInfo(directory));
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
             var files = new List<FileEdit>();
-            var messages = new List<string>();
-            if (settings.Skills)
-            {
-                if (!File.Exists(manifestPath))
-                    throw new FileNotFoundException($"Solution manifest '{manifestPath}' does not exist.", manifestPath);
-                AddSkillFiles(directory, files);
-                messages.Add(files.Count == 0 ? "Bundled agent skills are already installed." : "Installed bundled agent skills.");
-            }
-            if (templates.Length > 0)
-            {
-                AddTemplateEdits(directory, manifestPath, templates, files);
-                var names = string.Join(", ", templates.Select(template => template.Info.Name));
-                messages.Add($"Added project templates {names}.");
-            }
-
+            AddTemplateEdits(directory, manifestPath, templates, files);
             WriteFiles(directory, files);
-            return new ScaffoldResult(string.Join(" ", messages), directory, RelativeFiles(directory, files));
+            var names = string.Join(", ", templates.Select(template => template.Info.Name));
+            return new ScaffoldResult($"Added project templates {names}.", directory, RelativeFiles(directory, files));
         });
     }
 

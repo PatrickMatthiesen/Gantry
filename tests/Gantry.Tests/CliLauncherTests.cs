@@ -10,6 +10,45 @@ namespace Gantry.Tests;
 public sealed class CliLauncherTests
 {
     [Fact]
+    public async Task PingLaunchesTheSolutionHostAndSanitizesBuildFailures()
+    {
+        using var consumer = new Consumer();
+        consumer.WriteEnvironment("offline");
+        File.WriteAllText(consumer.ProgramPath, """
+            using Gantry.Engine.Testing;
+            using Gantry.Host;
+
+            return await GantryHost.CreateBuilder(args)
+                .DisableDefaultSshTransport()
+                .AddTargetTransport("winrm", target =>
+                {
+                    var transport = new InMemoryTargetTransport();
+                    transport.AddHost(target);
+                    return transport;
+                })
+                .RunAsync();
+            """);
+
+        string[] args = ["ping", "--env", "dev", "--target", "linux", "--json"];
+        var ping = await consumer.RunAsync(args);
+        Assert.Equal(0, ping.ExitCode);
+        Assert.Empty(ping.Error);
+        using var report = JsonDocument.Parse(ping.Output);
+        var check = Assert.Single(report.RootElement.GetProperty("checks").EnumerateArray());
+        Assert.Equal("PING_SESSION_OK", check.GetProperty("code").GetString());
+        Assert.Equal("winrm", check.GetProperty("protocol").GetString());
+
+        File.AppendAllText(consumer.ProgramPath, "\n#error LauncherPrivatePingBuildError\n");
+        var failed = await consumer.RunAsync(args);
+        Assert.Equal(1, failed.ExitCode);
+        Assert.Empty(failed.Error);
+        using var failure = JsonDocument.Parse(failed.Output);
+        Assert.Equal("LAUNCHER_BUILD_FAILED", Assert.Single(failure.RootElement.GetProperty("checks").EnumerateArray())
+            .GetProperty("code").GetString());
+        Assert.DoesNotContain("LauncherPrivatePingBuildError", failed.Output);
+    }
+
+    [Fact]
     public async Task LaunchesExternalPipelineAndRebuildsOnlyWhenNeeded()
     {
         using var consumer = new Consumer();
@@ -363,6 +402,9 @@ public sealed class CliLauncherTests
             AssertSuccess(renamed);
             using var registered = JsonDocument.Parse(renamed.Output);
             Assert.Equal("registered", registered.RootElement.GetProperty("pipelines")[0].GetString());
+            var registeredProject = Assert.Single(registered.RootElement.GetProperty("projects").EnumerateArray());
+            Assert.Equal("example", registeredProject.GetProperty("name").GetString());
+            Assert.Equal("registered", Assert.Single(registeredProject.GetProperty("pipelines").EnumerateArray()).GetString());
             Assert.Empty(Directory.EnumerateFiles(root, "*.csproj", SearchOption.AllDirectories));
 
             void WriteHome(string greeting) => File.WriteAllText(home, $$"""

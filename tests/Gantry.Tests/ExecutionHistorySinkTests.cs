@@ -1,6 +1,6 @@
 using System.Net;
 using System.Text.Json;
-using Gantry.Cli;
+using Gantry.Host;
 using Xunit;
 
 namespace Gantry.Tests;
@@ -31,17 +31,12 @@ public sealed class ExecutionHistorySinkTests : IDisposable
         {
             var path = Path.Combine(directory.FullName, "nested", "runs.jsonl");
             var indexes = Enumerable.Range(0, 8).ToArray();
-            var details = new string('a', 8192);
+            var targets = CreateTargets(32);
+            var append = ExecutionHistorySinks.Jsonl(path);
             await Task.WhenAll(indexes.Select(index => Task.Run(() =>
-                ExecutionHistorySinks.AppendAsync(path, new { Index = index, Details = details }))));
+                append(new ExecutionHistoryRecord("plan", "succeeded") { DurationMs = index, Targets = targets }))));
 
-            var logged = File.ReadLines(path).Select(line =>
-            {
-                using var record = JsonDocument.Parse(line);
-                Assert.Equal(details, record.RootElement.GetProperty("details").GetString());
-                return record.RootElement.GetProperty("index").GetInt32();
-            });
-            Assert.Equal(indexes, logged.Order());
+            Assert.Equal(indexes, ReadIndexes(path, targets));
             Assert.Empty(_error.ToString());
         }
         finally
@@ -59,24 +54,21 @@ public sealed class ExecutionHistorySinkTests : IDisposable
             var path = Path.Combine(directory.FullName, "runs.jsonl");
             var alias = Path.Combine(directory.FullName, ".", OperatingSystem.IsWindows() ? "RUNS.JSONL" : "runs.jsonl");
             var indexes = Enumerable.Range(0, 128).ToArray();
-            var details = new string('a', 65_536);
+            var targets = CreateTargets(256);
+            var append = ExecutionHistorySinks.Jsonl(path);
+            var appendAlias = ExecutionHistorySinks.Jsonl(alias);
             var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var appends = indexes.Select(async index =>
             {
                 await start.Task;
-                await ExecutionHistorySinks.AppendAsync(index % 2 == 0 ? path : alias, new { Index = index, Details = details });
+                var sink = index % 2 == 0 ? append : appendAlias;
+                await sink(new ExecutionHistoryRecord("plan", "succeeded") { DurationMs = index, Targets = targets });
             }).ToArray();
 
             start.SetResult();
             await Task.WhenAll(appends);
 
-            var logged = File.ReadLines(path).Select(line =>
-            {
-                using var record = JsonDocument.Parse(line);
-                Assert.Equal(details, record.RootElement.GetProperty("details").GetString());
-                return record.RootElement.GetProperty("index").GetInt32();
-            });
-            Assert.Equal(indexes, logged.Order());
+            Assert.Equal(indexes, ReadIndexes(path, targets));
             Assert.Empty(_error.ToString());
         }
         finally
@@ -94,18 +86,19 @@ public sealed class ExecutionHistorySinkTests : IDisposable
             var path = Path.Combine(directory.FullName, "runs.jsonl");
             const string existingRecord = """{"index":0}""";
             File.WriteAllText(path, existingRecord);
+            var record = new ExecutionHistoryRecord("plan", "succeeded") { DurationMs = 1 };
 
             Task append;
             using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
-                append = ExecutionHistorySinks.AppendAsync(path, new { Index = 1 });
+                append = ExecutionHistorySinks.Jsonl(path)(record);
                 Assert.False(append.IsCompleted);
                 // Hold the lock past the original five 20 ms retries.
                 await Task.Delay(TimeSpan.FromMilliseconds(250));
             }
             await append;
 
-            Assert.Equal([existingRecord, """{"index":1}"""], File.ReadAllLines(path));
+            Assert.Equal([existingRecord, JsonSerializer.Serialize(record, JsonSerializerOptions.Web)], File.ReadAllLines(path));
             Assert.Empty(_error.ToString());
         }
         finally
@@ -121,15 +114,17 @@ public sealed class ExecutionHistorySinkTests : IDisposable
         try
         {
             var path = Path.Combine(directory.FullName, "runs.jsonl");
+            var append = ExecutionHistorySinks.Jsonl(path);
             using (var lockedFile = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
             {
-                await ExecutionHistorySinks.AppendAsync(path, new { Index = 0 }).WaitAsync(TimeSpan.FromSeconds(10));
+                await append(new ExecutionHistoryRecord("plan", "succeeded")).WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.Equal(0, lockedFile.Length);
             }
 
-            await ExecutionHistorySinks.AppendAsync(path, new { Index = 1 }).WaitAsync(TimeSpan.FromSeconds(10));
+            var record = new ExecutionHistoryRecord("apply", "succeeded");
+            await append(record).WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal("""{"index":1}""", Assert.Single(File.ReadAllLines(path)));
+            Assert.Equal(JsonSerializer.Serialize(record, JsonSerializerOptions.Web), Assert.Single(File.ReadAllLines(path)));
             Assert.Equal("Gantry could not append execution history to JSONL. The exit code reflects the plan or apply result.",
                 _error.ToString().TrimEnd());
         }
@@ -163,7 +158,7 @@ public sealed class ExecutionHistorySinkTests : IDisposable
             return new HttpResponseMessage(HttpStatusCode.OK);
         });
 
-        await ExecutionHistorySinks.PostAsync(Endpoint, new { SchemaVersion = 1, Phase = "plan" }, splunk, handler);
+        await ExecutionHistorySinks.PostAsync(Endpoint, new ExecutionHistoryRecord("plan", "succeeded"), splunk, handler);
 
         Assert.Equal(1, handler.Requests);
         Assert.Empty(_error.ToString());
@@ -179,7 +174,7 @@ public sealed class ExecutionHistorySinkTests : IDisposable
     {
         using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
 
-        await ExecutionHistorySinks.PostAsync(url, new { Phase = "plan" }, splunk: false, handler);
+        await ExecutionHistorySinks.PostAsync(url, new ExecutionHistoryRecord("plan", "succeeded"), splunk: false, handler);
 
         Assert.Equal(0, handler.Requests);
         Assert.Contains("could not send execution history", _error.ToString());
@@ -190,11 +185,11 @@ public sealed class ExecutionHistorySinkTests : IDisposable
     public async Task MissingOrInvalidCredentialsDoNotTriggerRequests()
     {
         using var handler = new FakeHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)));
+        var record = new ExecutionHistoryRecord("plan", "succeeded");
 
-        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: true, handler);
+        await ExecutionHistorySinks.PostAsync(Endpoint, record, splunk: true, handler);
         Environment.SetEnvironmentVariable(BearerVariable, "invalid\r\nAuthorization: private-value");
-        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: false, handler);
-        await ExecutionHistorySinks.PostAsync(null, new { Phase = "plan" }, splunk: false, handler);
+        await ExecutionHistorySinks.PostAsync(Endpoint, record, splunk: false, handler);
 
         Assert.Equal(0, handler.Requests);
         Assert.Contains("could not send execution history to Splunk HEC", _error.ToString());
@@ -215,7 +210,7 @@ public sealed class ExecutionHistorySinkTests : IDisposable
             Content = new StringContent("private-response")
         }));
 
-        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "private-request" }, splunk: false, handler);
+        await ExecutionHistorySinks.PostAsync(Endpoint, new ExecutionHistoryRecord("plan", "succeeded"), splunk: false, handler);
 
         Assert.Equal(1, handler.Requests);
         Assert.Equal("Gantry could not send execution history to the HTTPS sink. The exit code reflects the plan or apply result.",
@@ -231,7 +226,7 @@ public sealed class ExecutionHistorySinkTests : IDisposable
             throw new InvalidOperationException("The request should have timed out.");
         });
 
-        await ExecutionHistorySinks.PostAsync(Endpoint, new { Phase = "plan" }, splunk: false, handler)
+        await ExecutionHistorySinks.PostAsync(Endpoint, new ExecutionHistoryRecord("plan", "succeeded"), splunk: false, handler)
             .WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal(1, handler.Requests);
@@ -244,6 +239,28 @@ public sealed class ExecutionHistorySinkTests : IDisposable
         Environment.SetEnvironmentVariable(SplunkVariable, _previousSplunk);
         Console.SetError(_previousError);
         _error.Dispose();
+    }
+
+    private static ExecutionHistoryTarget[] CreateTargets(int count)
+    {
+        var prefix = new string('a', 124);
+        return Enumerable.Range(0, count).Select(index => new ExecutionHistoryTarget
+        {
+            TargetId = $"{prefix}{index:D4}",
+            Steps = 1,
+            Changed = 1
+        }).ToArray();
+    }
+
+    private static IEnumerable<int> ReadIndexes(string path, ExecutionHistoryTarget[] targets)
+    {
+        var expectedTargets = JsonSerializer.SerializeToElement(targets, JsonSerializerOptions.Web);
+        return File.ReadLines(path).Select(line =>
+        {
+            using var record = JsonDocument.Parse(line);
+            Assert.True(JsonElement.DeepEquals(expectedTargets, record.RootElement.GetProperty("targets")));
+            return record.RootElement.GetProperty("durationMs").GetInt32();
+        }).Order();
     }
 
     private sealed class FakeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

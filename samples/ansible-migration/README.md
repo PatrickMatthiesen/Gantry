@@ -20,11 +20,12 @@ The [Ansible role](ansible/roles/nginx) and the [Gantry pipeline](gantry/NginxPi
 
 ## Verify locally
 
-Run these commands from the repository root with the .NET 11 SDK. The [file host](gantry/gantry.cs) registers `nginx` and builds against the local `Gantry.Host` project. `check` and `show` run that host locally without connecting to the inventory. The regression tests compile the same pipeline and run it against in-memory targets loaded from the sample inventory.
+Run these commands from the trusted repository checkout with the .NET 11 SDK. The [file host](gantry/gantry.cs) builds against the local `Gantry.Host` project and registers `nginx` without a project. `list` displays it under `Unassigned pipelines`. `check` runs the host and validates the pipeline graph and configuration offline. `show` displays the resolved targeting and execution order. The regression tests compile the same pipeline and run it against in-memory targets loaded from the sample inventory.
 
 ```sh
 (
   cd samples/ansible-migration/gantry
+  dotnet run --project ../../../src/Gantry.Cli -- list
   dotnet run --project ../../../src/Gantry.Cli -- check --all
   dotnet run --project ../../../src/Gantry.Cli -- show nginx --env demo --target web-01
 )

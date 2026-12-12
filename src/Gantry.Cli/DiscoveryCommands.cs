@@ -82,6 +82,8 @@ internal sealed class DiscoveryRuntime(IAnsiConsole console, TextWriter output)
             console.WriteLine($"{module.Id} ({module.Package}) [{string.Join(", ", module.Platforms)}]");
             console.WriteLine($"  {module.Summary}");
             console.WriteLine($"  {string.Join(", ", module.Operations.Select(operation => operation.Name))}");
+            if (module.InstallCommand is { } installCommand)
+                console.WriteLine($"  {installCommand}");
         }
         return 0;
     }

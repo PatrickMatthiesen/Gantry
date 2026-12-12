@@ -8,7 +8,7 @@ See the [Gantry documentation](https://patrickmatthiesen.github.io/Gantry/) for 
 
 ## Install
 
-Install the standalone Gantry binary on your controller. The self-contained CLI includes the .NET runtime, so `gantry --version` and `gantry init` work without a separate .NET installation. Install the .NET 11 SDK on the controller so Gantry can build and run the generated C# host for `list`, `show`, `check`, `plan`, and `apply`. Gantry requires no .NET installation on targets.
+Install the standalone Gantry binary on your controller. The self-contained CLI includes the .NET runtime, so `gantry --version` and `gantry init` work without a separate .NET installation. Install the .NET 11 SDK on the controller so Gantry can build and run the generated C# host for `list`, `show`, `check`, `ping`, `plan`, and `apply`. Gantry requires no .NET installation on targets.
 
 ### Linux x64 and macOS arm64
 
@@ -64,7 +64,7 @@ If your version lacks the `update` command, rerun the installer for your platfor
 
 ## Migrate an Ansible role
 
-The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible role with its Gantry pipeline and offline tests. Run `gantry init homelab --skills` for a new solution or `gantry add --skills` inside an existing one. Both commands install [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) offline into `.agents/skills/`. See [skill installation](docs/skills.md) and [Jinja2 migration](docs/jinja.md).
+The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible role with its Gantry pipeline and offline tests. Run `gantry init homelab --skills` for a new solution or `gantry add skills` inside an existing one. Both commands install [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) offline into `.agents/skills/`. See [skill installation](docs/skills.md) and [Jinja2 migration](docs/jinja.md).
 
 Start with one role. For example, ask your agent to "Use $ansible-to-gantry to assess the nginx role. Map each task and handler to its source line and flag unresolved behavior. Use $gantry-testing to test the converted role against in-memory targets. Do not contact live hosts."
 
@@ -75,7 +75,7 @@ Use [project templates](docs/templates.md) to create a solution with several pip
 ```sh
 gantry init homelab --template nginx,docker
 cd homelab
-gantry add --template monitoring,backups
+gantry add template monitoring,backups
 ```
 
 ### Start with the hostname example
@@ -88,7 +88,7 @@ cd my-automation
 gantry inventory --env dev --graph
 ```
 
-Install the .NET 11 SDK on your controller before inspecting the example pipeline. Run `list`, `show`, and `check` only in solutions you trust. Gantry can build and execute the solution's C# host on your controller even for these offline commands.
+Install the .NET 11 SDK on your controller before inspecting the example pipeline. Gantry builds and runs the solution's C# host on your controller as needed. Run these commands only in a solution you trust. `list` shows the environments and groups registered pipelines by project. `check` builds the selected pipeline and validates its configuration and operation graph without connecting to targets.
 
 ```sh
 gantry list
@@ -99,19 +99,19 @@ gantry check example --explain
 `gantry init` creates a file-based host, a starter project, a reusable module, and dev and prod environments with `defaultElevate: false`. The first pipeline command builds the host and restores its NuGet dependencies. Add your own project and module, or add a NuGet package to the host.
 
 ```sh
-gantry new project billing
-gantry new module nginx
-gantry new module adguard --folder
-gantry add Spectre.Console --version 0.57.2
+gantry add project billing
+gantry add module nginx
+gantry add module adguard --folder
+gantry add package Spectre.Console --version 0.57.2
 ```
 
-Omit `--version` to use the latest stable version on NuGet.org. If the package has only prereleases, Gantry uses the latest prerelease. `gantry new project` creates an inventory overlay for each environment under `projects/<project>/envs/`.
+Omit `--version` to use the latest stable version on NuGet.org. If the package has only prereleases, Gantry uses the latest prerelease. `gantry add project` creates an inventory overlay for each environment under `projects/<project>/envs/`.
 
 `gantry init --force` resets starter scaffold files, including the dev and prod environment files and the example project's inventory overlays. Back up or commit those files first if you need to keep custom settings. Gantry refuses the reset before changing any files if the manifest registers an additional project or `projects/` contains an additional project directory.
 
 ### Find reusable modules
 
-Call reusable helpers from your pipeline. Keep solution-specific helpers in `modules/` or install a package with `gantry add <packageId>`. See the examples for [APT](#apt-package-management), [DNF and RPM](docs/dnf.md), [Docker Compose](#docker-compose-stacks), [Linux accounts and jobs](#linux-accounts-and-scheduled-jobs), and [Windows packages and features](#windows-packages-and-features).
+Call reusable helpers from your pipeline. Keep solution-specific helpers in `modules/` or install a package with `gantry add package <packageId>`. See the examples for [APT](#apt-package-management), [DNF and RPM](docs/dnf.md), [Docker Compose](#docker-compose-stacks), [Linux accounts and jobs](#linux-accounts-and-scheduled-jobs), and [Windows packages and features](#windows-packages-and-features).
 
 ### Run your first SSH plan
 
@@ -132,15 +132,16 @@ targets:
       sshHostKeySha256: "SHA256:..."
 ```
 
-From the solution root, validate the inventory and run the plan. Replace the private key path with the path on your controller. The default SSH transport needs a key it can load without a passphrase.
+From the trusted solution root, validate the pipeline, verify the SSH session, and run the plan. Replace the private key path with the path on your controller. The default SSH transport needs a key it can load without a passphrase.
 
 ```sh
 gantry check example --env dev --target example-01
-GANTRY_SSH_PRIVATE_KEY="$HOME/.ssh/gantry_ed25519" \
-  gantry plan example --env dev --target example-01
+export GANTRY_SSH_PRIVATE_KEY="$HOME/.ssh/gantry_ed25519"
+gantry ping --env dev --target example-01
+gantry plan example --env dev --target example-01
 ```
 
-The plan connects over SSH, runs `hostname`, and displays `Check hostname ok` with the target's hostname.
+`ping` runs the trusted host and opens a session with the same transport selectors as deployment. Gantry defaults to SSH when no selector matches. The plan runs `hostname` over SSH and displays `Check hostname ok` with the target's hostname. See [connection checks](docs/ssh.md#check-a-target-connection).
 
 For a Linux target that needs elevated privileges, set `elevate: true` on its target entry. Set `defaultElevate: true` in the environment file to make elevation the default for its targets. A target can override that default with `elevate: false`. With Gantry's default SSH transport, elevation for a non-root login requires passwordless `sudo` to start the session shell.
 
@@ -160,7 +161,7 @@ dotnet run --project ../../src/Gantry.Cli -- check metrics-service --explain
 dotnet run --project ../../src/Gantry.Cli -- show metrics-service
 ```
 
-`check` validates the pipeline, custom environment/target schemas, and provenance locally. Configure reachable SSH targets, release artifacts, and credentials before running `plan` or `apply`. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
+`check --explain` also shows configuration provenance. Configure reachable SSH targets, release artifacts, and credentials before running `plan` or `apply`. `home` is marked `protected: true`, so `apply` requires an explicit `--env home` even with `--yes`. Add `--json` to any command for newline-delimited JSON. Use `--skip-secrets` with `plan` to defer secret operations.
 
 `plan` shows bounded unified diffs for ordinary UTF-8 file content changes. Gantry redacts resolved secrets and recognized token patterns before rendering the diff. Binary files show sizes instead. Use `WriteSecretFile` for sensitive files whose contents must never appear in a plan.
 
@@ -202,9 +203,21 @@ The `project` argument to `AddPipeline` selects overrides under the matching env
 
 Use `AddSecretProvider("my-custom", config => ...)` to register a factory for a `secretProviders` entry with `kind: my-custom`. The factory receives the manifest entry, including its ID and settings, and returns an `ISecretProvider` with the same ID.
 
-Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently.
+Use `AddTargetTransport(target => ...)` to register a transport selector. Return an `ITargetTransport` for targets that match your configuration, or `null` to try the next selector. Gantry uses the first match, or SSH if none matches. A connection failure does not trigger fallback. Gantry calls selectors only when opening sessions, and may call them concurrently. Use the named overload `AddTargetTransport("winrm", target => ...)` to make the selector available to a named protocol check in `ping`.
 
 For offline host tests, call `builder.DisableDefaultSshTransport()` alongside `AddTargetTransport`. If no selector matches a target when opening its session, Gantry reports an error instead of attempting an SSH connection.
+
+### Record execution history
+
+Register a history sink in the C# host before calling `RunAsync` to record each `plan` and `apply` automatically.
+
+```csharp
+using Gantry.Host;
+
+builder.AddHistory(ExecutionHistorySinks.Jsonl("runs.jsonl"));
+```
+
+For one invocation, use `gantry plan example --history ./logs/review.jsonl` to append a sanitized record to an extra local JSONL file. The same option works with `apply`. See [execution history](docs/history.md) for other C# sinks and record contents.
 
 ### Windows WinRM transport
 
@@ -220,7 +233,7 @@ var winrm = new WinRmTargetTransport(
     target => new UriBuilder("https", target.Address, 5986, "wsman").Uri,
     target => GetWinRmCredential(target));
 
-builder.AddTargetTransport(target => target.Os == TargetOs.Windows ? winrm : null);
+builder.AddTargetTransport("winrm", target => target.Os == TargetOs.Windows ? winrm : null);
 ```
 
 Supply your own `GetWinRmCredential` function that returns a `System.Net.NetworkCredential` from a trusted credential source. The default, `WinRmAuthentication.Integrated`, accepts NTLM and Negotiate HTTP challenges. Select `WinRmAuthentication.Ntlm` for bare NTLM challenges only or `WinRmAuthentication.Negotiate` for Negotiate challenges only. Negotiate can select NTLM or Kerberos. All three require an explicit nonblank password. Select `WinRmAuthentication.Basic` explicitly if your HTTPS listener requires Basic authentication. Certificate validation uses the controller's trust store by default. For an explicitly pinned server, supply `certificateSha256: target => GetWinRmCertificateSha256(target)` with the SHA-256 digest of the expected certificate obtained through a trusted channel. Each root session resolves the endpoint, credentials, and pin once, then retains those values across its child sessions and reboot replacements. Plain HTTP and disabling TLS certificate verification are not supported.
@@ -233,7 +246,7 @@ WinRM sends and receives file contents in chunks. Files are limited to 47 MiB fo
 
 ### APT package management
 
-Add `Gantry.Modules.Apt` to your host project with `gantry add Gantry.Modules.Apt` or `dotnet add package Gantry.Modules.Apt`. Use the module in pipelines scoped to Debian or Ubuntu targets with suitable privileges:
+Add `Gantry.Modules.Apt` to your host project with `gantry add package Gantry.Modules.Apt` or `dotnet add package Gantry.Modules.Apt`. Use the module in pipelines scoped to Debian or Ubuntu targets with suitable privileges:
 
 ```csharp
 using Gantry.Modules.Apt;
@@ -287,7 +300,7 @@ The probe compares service configuration, not the image digest currently assigne
 
 ### Linux accounts and scheduled jobs
 
-Add `Gantry.Modules.Linux` to your host project with `gantry add Gantry.Modules.Linux` or `dotnet add package Gantry.Modules.Linux`. Use these operations in scopes that select Linux targets, with an account authorized to manage the requested resources. They require a POSIX `sh` session, GNU coreutils (including `id -z` and `stat -c`), `getent`, and the shadow account tools for account management. Use the systemd, cron, and sudoers operations only on targets with the corresponding tools installed.
+Add `Gantry.Modules.Linux` to your host project with `gantry add package Gantry.Modules.Linux` or `dotnet add package Gantry.Modules.Linux`. Use these operations in scopes that select Linux targets, with an account authorized to manage the requested resources. They require a POSIX `sh` session, GNU coreutils (including `id -z` and `stat -c`), `getent`, and the shadow account tools for account management. Use the systemd, cron, and sudoers operations only on targets with the corresponding tools installed.
 
 The module provides `EnsureLinuxGroup`, `EnsureLinuxUser`, `EnsureAuthorizedKeys`, `EnsureSudoersRule`, `EnsureCronJob`, and `EnsureSystemdTimer`. Set `LinuxResourceState.Absent` to remove a managed resource. Plan probes the current state without making changes. Apply reconciles the desired state. Plan defers actions that depend on write results, including timer reload and activation.
 

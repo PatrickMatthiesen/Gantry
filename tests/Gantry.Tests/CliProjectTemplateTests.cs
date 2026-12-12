@@ -37,8 +37,9 @@ public sealed class CliProjectTemplateTests
             "--template", "NGINX");
         File.AppendAllText(solution.Host, "// Keep host comment\n");
         File.AppendAllText(solution.Manifest, "# Keep inventory comment\n");
-        using var add = await RunJsonAsync(solution.Parent, "add", "--solution", solution.Manifest,
-            "--template", "monitoring, backups", "--template", "monitoring");
+        using var add = await RunJsonAsync(solution.Parent, "add", "template", "monitoring, backups,monitoring",
+            "--solution", solution.Manifest);
+        Assert.Equal("add template", add.RootElement.GetProperty("command").GetString());
 
         var host = File.ReadAllText(solution.Host);
         Assert.Contains("// Keep host comment", host);
@@ -114,7 +115,7 @@ public sealed class CliProjectTemplateTests
         File.WriteAllText(userFile, "// User's backup pipeline\n");
         var before = solution.Snapshot();
 
-        var error = await RunErrorAsync(solution.Root, "add", "--template", "monitoring,backups");
+        var error = await RunErrorAsync(solution.Root, "add", "template", "monitoring,backups");
         Assert.Contains("backups", error);
         AssertSnapshot(solution, before);
 
@@ -132,7 +133,7 @@ public sealed class CliProjectTemplateTests
             """    .AddPipeline("docker", ExampleProject.Build, project: "example")""" + Environment.NewLine + "    .RunAsync()"));
         var before = solution.Snapshot();
 
-        var error = await RunErrorAsync(solution.Root, "add", "--template", "backups,docker");
+        var error = await RunErrorAsync(solution.Root, "add", "template", "backups,docker");
         Assert.Contains("Pipeline 'docker' is already registered", error);
         AssertSnapshot(solution, before);
     }
@@ -149,17 +150,17 @@ public sealed class CliProjectTemplateTests
     }
 
     [Fact]
-    public async Task TemplateAndPackageOptionsAreMutuallyExclusive()
+    public async Task TemplateAndPackageSubcommandsRejectEachOthersOptions()
     {
         using var solution = new TemplateSolution();
         using var init = await RunJsonAsync(solution.Parent, "init", solution.Root);
         var before = solution.Snapshot();
 
-        Assert.Contains("Use --template separately", await RunErrorAsync(solution.Root, "add", "Demo.Package", "--template", "nginx"));
-        Assert.Contains("Use --template separately", await RunErrorAsync(solution.Root, "add", "--template", "nginx", "--version", "1.2.3"));
+        Assert.Contains("Invalid command arguments", await RunErrorAsync(solution.Root, "add", "package", "Demo.Package", "--template", "nginx"));
+        Assert.Contains("Invalid command arguments", await RunErrorAsync(solution.Root, "add", "template", "nginx", "--version", "1.2.3"));
         AssertSnapshot(solution, before);
 
-        using var package = await RunJsonAsync(solution.Root, "add", "Demo.Package", "--version", "1.2.3");
+        using var package = await RunJsonAsync(solution.Root, "add", "package", "Demo.Package", "--version", "1.2.3");
         Assert.Equal("Demo.Package", package.RootElement.GetProperty("result").GetProperty("package").GetString());
         Assert.Contains("#:package Demo.Package@1.2.3", File.ReadAllLines(solution.Host));
     }
@@ -182,7 +183,7 @@ public sealed class CliProjectTemplateTests
             return await builder.RunAsync(); // keep comment
             """.ReplaceLineEndings("\r\n"));
 
-        using var added = await RunJsonAsync(solution.Root, "add", "--template", "nginx");
+        using var added = await RunJsonAsync(solution.Root, "add", "template", "nginx");
         var updated = File.ReadAllText(host);
         Assert.Contains("#:package gantry.modules.apt@0.3.1\r\n#:include projects/nginx/pipeline.cs\r\n", updated);
         Assert.Contains(""".AddPipeline("nginx", GantryProjectTemplates.Nginx.Build, project: "nginx").RunAsync(); // keep comment""", updated);

@@ -32,8 +32,8 @@ internal static class ProjectLauncher
                 return await WindowsUpdate.RunHelperAsync(args[1..], token);
 
             var output = jsonOutput ?? Console.Out;
-            // Only pipeline commands launch a solution host.
-            if (Environment.GetEnvironmentVariable(DelegatedVariable) != "1" &&
+            var canLaunchHost = Environment.GetEnvironmentVariable(DelegatedVariable) != "1";
+            if (canLaunchHost &&
                 args is [("check" or "list" or "plan" or "apply" or "show") and var command, ..])
             {
                 // Terminal Ctrl+C reaches both processes. Keep the launcher alive to return the child's exit code.
@@ -58,8 +58,15 @@ internal static class ProjectLauncher
                 config.AddCommand<UpdateCommand>("update").WithDescription("Update to the latest stable Gantry release.");
                 DiscoveryCommands.Configure(config, args, terminal, output);
                 ScaffoldCommands.Configure(config, args, terminal, output, nugetClient);
-                DiagnosticsCommands.Configure(config, args, terminal, output);
-            }, console: terminal, jsonOutput: output, cancellationToken: token);
+                DiagnosticsCommands.ConfigureStatic(config, args, terminal, output);
+            }, console: terminal, jsonOutput: output, cancellationToken: token, launchPing: canLaunchHost ? LaunchPingAsync : null);
+
+            async Task<(int? ExitCode, Diagnostic? Diagnostic)> LaunchPingAsync(CancellationToken cancellationToken)
+            {
+                var (exitCode, failure) = await TryLaunchAsync(args, cancellationToken,
+                    CliArguments.RequestsJson(args) ? output : terminal.Profile.Out.Writer);
+                return (failure?.ExitCode ?? exitCode, failure?.Diagnostic);
+            }
         });
 
     private static bool TryGetLaunchSolution(string[] args, out string? solution, out string? error)
@@ -104,7 +111,7 @@ internal static class ProjectLauncher
     }
 
     private static async Task<(int? ExitCode, LaunchFailure? Failure)> TryLaunchAsync(
-        string[] args, CancellationToken cancellationToken)
+        string[] args, CancellationToken cancellationToken, TextWriter? pingOutput = null)
     {
         if (!TryGetLaunchSolution(args, out var solution, out var error))
             return (null, error is null ? null : new LaunchFailure(
@@ -139,6 +146,9 @@ internal static class ProjectLauncher
                 host = projects.SingleOrDefault();
                 if (host is null && declared.Length == 0 && File.Exists(file))
                     host = new ProjectEntry("gantry.cs", file, manifest, null);
+                if (pingOutput is not null && host is null && declared.Any(project => !File.Exists(project.FullPath)))
+                    return (null, new LaunchFailure(new Diagnostic("LAUNCHER_HOST_MISSING", DiagnosticSeverity.Error,
+                        "A declared project host does not exist.")));
             }
 
             if (host is null)
@@ -151,17 +161,23 @@ internal static class ProjectLauncher
                 return (null, new LaunchFailure(new Diagnostic("LAUNCHER_HOST_MISSING", DiagnosticSeverity.Error,
                     "The declared solution host does not exist."), $"Host '{host.Declared}' does not exist."));
 
-            var (assembly, failure) = await PrepareAssemblyAsync(host.FullPath, solutionDirectory, cancellationToken);
+            var (assembly, failure) = await PrepareAssemblyAsync(host.FullPath, solutionDirectory, cancellationToken,
+                quiet: pingOutput is not null);
             if (assembly is null)
                 return (null, failure);
 
             cancellationToken.ThrowIfCancellationRequested();
             var start = Dotnet(workingDirectory, [assembly, .. args]);
             start.Environment[DelegatedVariable] = "1";
+            start.RedirectStandardOutput = start.RedirectStandardError = pingOutput is not null;
             child = StartDotnet(start);
         }
         catch (SolutionLoadException)
         {
+            if (pingOutput is not null)
+                return (null, new LaunchFailure(new Diagnostic("LAUNCHER_FAILED", DiagnosticSeverity.Error,
+                    "Gantry could not resolve the solution host.")));
+
             // The built-in command renders manifest errors in the requested output format.
             return (null, null);
         }
@@ -184,19 +200,57 @@ internal static class ProjectLauncher
         {
             try
             {
+                if (pingOutput is not null)
+                {
+                    var report = child.StandardOutput.ReadToEndAsync();
+                    var errors = child.StandardError.BaseStream.CopyToAsync(Stream.Null);
+                    await Task.WhenAll(child.WaitForExitAsync(), report, errors);
+                    if (string.IsNullOrWhiteSpace(report.Result) ||
+                        (CliArguments.RequestsJson(args) && !IsPingReport(report.Result)))
+                    {
+                        return child.ExitCode == 130
+                            ? (null, new LaunchFailure(new Diagnostic("RUN_CANCELLED", DiagnosticSeverity.Error,
+                                "Gantry cancelled the operation."), ExitCode: 130))
+                            : (null, new LaunchFailure(new Diagnostic("LAUNCHER_HOST_FAILED", DiagnosticSeverity.Error,
+                                "The solution host exited without a ping report. Check that it supports the ping command.")));
+                    }
+
+                    pingOutput.Write(report.Result);
+                    return (child.ExitCode, null);
+                }
+
                 await child.WaitForExitAsync();
                 return (child.ExitCode, null);
             }
             catch (Exception exception) when (IsLauncherException(exception))
             {
+                if (pingOutput is not null)
+                    return (null, new LaunchFailure(new Diagnostic("LAUNCHER_FAILED", DiagnosticSeverity.Error,
+                        "Gantry could not read the solution host's ping report.")));
+
                 Console.Error.WriteLine($"Gantry launcher: {exception.Message}");
                 return (1, null);
             }
         }
     }
 
+    private static bool IsPingReport(string output)
+    {
+        try
+        {
+            using var report = JsonDocument.Parse(output);
+            return report.RootElement.ValueKind == JsonValueKind.Object &&
+                report.RootElement.TryGetProperty("command", out var command) && command.ValueEquals("ping") &&
+                report.RootElement.TryGetProperty("mode", out var mode) && mode.ValueEquals("transport");
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
     private static async Task<(string? Assembly, LaunchFailure? Failure)> PrepareAssemblyAsync(
-        string project, string solutionDirectory, CancellationToken cancellationToken)
+        string project, string solutionDirectory, CancellationToken cancellationToken, bool quiet)
     {
         var directory = Path.GetDirectoryName(project)!;
         var fileBased = HasExtension(project, ".cs");
@@ -216,7 +270,7 @@ internal static class ProjectLauncher
         if (metadata is null)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var (target, failure) = await QueryAssemblyAsync(project, directory, fileBased);
+            var (target, failure) = await QueryAssemblyAsync(project, directory, fileBased, quiet);
             if (target is null)
                 return (null, failure);
             metadata = new BuildMetadata(project, target, inputs, NeedsBuild: false);
@@ -236,7 +290,7 @@ internal static class ProjectLauncher
             cancellationToken.ThrowIfCancellationRequested();
             // A failed build can leave a new DLL without all of its dependencies.
             WriteCache(cachePath, metadata with { NeedsBuild = true, Sources = sources });
-            if (await BuildAsync(project, directory, fileBased, cachedBuildInvalid) is { } failure)
+            if (await BuildAsync(project, directory, fileBased, cachedBuildInvalid, quiet) is { } failure)
                 return (null, failure);
             if (!File.Exists(assembly))
                 return (null, new LaunchFailure(BuildFailed,
@@ -249,7 +303,7 @@ internal static class ProjectLauncher
     }
 
     private static async Task<(string? Assembly, LaunchFailure? Failure)> QueryAssemblyAsync(
-        string project, string directory, bool fileBased)
+        string project, string directory, bool fileBased, bool quiet)
     {
         try
         {
@@ -259,16 +313,19 @@ internal static class ProjectLauncher
                 : ["msbuild", project, "-nologo", "-getProperty:TargetPath,OutputType"];
             var start = Dotnet(directory, queryArgs);
             start.RedirectStandardOutput = true;
+            start.RedirectStandardError = quiet;
             using var query = StartDotnet(start);
-            var output = await query.StandardOutput.ReadToEndAsync();
-            await query.WaitForExitAsync();
+            var output = query.StandardOutput.ReadToEndAsync();
+            var errors = quiet ? query.StandardError.BaseStream.CopyToAsync(Stream.Null) : Task.CompletedTask;
+            await Task.WhenAll(query.WaitForExitAsync(), output, errors);
             if (query.ExitCode != 0)
             {
-                Console.Error.Write(output);
+                if (!quiet)
+                    Console.Error.Write(output.Result);
                 return (null, new LaunchFailure(SdkQueryFailed, ExitCode: query.ExitCode));
             }
 
-            using var result = JsonDocument.Parse(output);
+            using var result = JsonDocument.Parse(output.Result);
             var root = result.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("Properties", out var properties) ||
                 properties.ValueKind != JsonValueKind.Object ||
@@ -292,7 +349,7 @@ internal static class ProjectLauncher
     }
 
     private static async Task<LaunchFailure?> BuildAsync(
-        string project, string directory, bool fileBased, bool noIncremental)
+        string project, string directory, bool fileBased, bool noIncremental, bool quiet)
     {
         try
         {
@@ -306,10 +363,12 @@ internal static class ProjectLauncher
                 buildArgs = [.. buildArgs, "-p:PublishAot=false", "-p:JsonSerializerIsReflectionEnabledByDefault=true"];
             var start = Dotnet(directory, buildArgs);
             start.RedirectStandardOutput = true;
+            start.RedirectStandardError = quiet;
             using var build = StartDotnet(start);
-            using var stderr = Console.OpenStandardError();
-            await build.StandardOutput.BaseStream.CopyToAsync(stderr);
-            await build.WaitForExitAsync();
+            using var stderr = quiet ? Stream.Null : Console.OpenStandardError();
+            var output = build.StandardOutput.BaseStream.CopyToAsync(stderr);
+            var errors = quiet ? build.StandardError.BaseStream.CopyToAsync(Stream.Null) : Task.CompletedTask;
+            await Task.WhenAll(build.WaitForExitAsync(), output, errors);
             return build.ExitCode == 0 ? null : new LaunchFailure(BuildFailed, ExitCode: build.ExitCode);
         }
         catch (Exception exception) when (IsLauncherException(exception))

@@ -354,7 +354,10 @@ internal static class DiscoveryCatalog
 }
 
 internal sealed record DiscoveryModule(string Id, string Package, string Namespace, string[] Platforms,
-    string Summary, DiscoveryOperation[] Operations);
+    string Summary, DiscoveryOperation[] Operations)
+{
+    public string? InstallCommand => Id == "core" ? null : $"gantry add package {Package}";
+}
 
 internal sealed record DiscoveryOperation(string Name, string DeclaringType, string Summary, string Idempotency,
     string Plan, string[] Examples, string[] Signatures, string[]? Platforms = null);

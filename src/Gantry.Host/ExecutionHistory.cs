@@ -1,20 +1,13 @@
 using System.Collections.Concurrent;
-using System.Globalization;
-using System.Text.Json;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Host;
 using Gantry.Secrets;
 
 namespace Gantry.Cli;
 
-internal sealed class ExecutionHistory(ExecutionOptions options, ExecutionPhase phase)
+internal sealed class ExecutionHistory(ExecutionPhase phase, IReadOnlyList<Func<ExecutionHistoryRecord, Task>> loggers)
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        WriteIndented = true
-    };
-
     private readonly DateTimeOffset _timestamp = DateTimeOffset.UtcNow;
     private readonly ConcurrentQueue<Entry> _observed = new();
     private readonly SecretRedactor _redactor = new();
@@ -61,52 +54,21 @@ internal sealed class ExecutionHistory(ExecutionOptions options, ExecutionPhase 
         _exitCode = 130;
     }
 
-    public async Task WriteAsync(TimeSpan duration)
+    public Task WriteAsync(TimeSpan duration)
     {
         var artifact = CreateArtifact(duration);
-        if (options.HistoryDirectory is { } directory)
-            WriteDirectory(directory, artifact);
-        if (options.HistoryJsonl is { } path)
-            await ExecutionHistorySinks.AppendAsync(path, artifact);
-        await Task.WhenAll(
-            ExecutionHistorySinks.PostAsync(options.HistoryHttps, artifact, splunk: false),
-            ExecutionHistorySinks.PostAsync(options.HistorySplunk, artifact, splunk: true));
+        return Task.WhenAll(loggers.Select(logger => WriteAsync(logger, artifact)));
     }
 
-    private void WriteDirectory(string directory, object artifact)
+    private static async Task WriteAsync(Func<ExecutionHistoryRecord, Task> logger, ExecutionHistoryRecord artifact)
     {
-        string? temporary = null;
         try
         {
-            var destination = Directory.CreateDirectory(directory).FullName;
-            var stamp = _timestamp.ToString("yyyyMMdd'T'HHmmssfffffff'Z'", CultureInfo.InvariantCulture);
-            var name = $"{stamp}-{Guid.NewGuid():N}";
-            var stagingPath = Path.Combine(destination, $".{name}.tmp");
-            using (var stream = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                temporary = stagingPath;
-                JsonSerializer.Serialize(stream, artifact, JsonOptions);
-            }
-            File.Move(temporary, Path.Combine(destination, $"{name}.json"), overwrite: false);
-            temporary = null;
+            await logger(artifact);
         }
-        catch (Exception exception) when (ExecutionHistorySinks.IsWriteFailure(exception))
+        catch (Exception)
         {
-            ExecutionHistorySinks.Warn("Gantry could not save execution history.");
-        }
-        finally
-        {
-            if (temporary is not null)
-            {
-                try
-                {
-                    File.Delete(temporary);
-                }
-                catch (Exception exception) when (ExecutionHistorySinks.IsWriteFailure(exception))
-                {
-                    // The prior warning already reports the history failure.
-                }
-            }
+            ExecutionHistorySinks.Warn("A Gantry execution history logger failed.");
         }
     }
 
@@ -120,19 +82,16 @@ internal sealed class ExecutionHistory(ExecutionOptions options, ExecutionPhase 
             : "failed";
     }
 
-    private object CreateArtifact(TimeSpan duration) => new
+    private ExecutionHistoryRecord CreateArtifact(TimeSpan duration) => new(phase == ExecutionPhase.Plan ? "plan" : "apply", _outcome)
     {
-        schemaVersion = 1,
-        timestamp = _timestamp,
-        phase = phase == ExecutionPhase.Plan ? "plan" : "apply",
-        pipeline = CleanIdentifier(PipelineName),
-        environment = CleanIdentifier(EnvironmentName),
-        outcome = _outcome,
-        exitCode = _exitCode,
-        durationMs = duration.TotalMilliseconds,
-        errors = _errors,
-        warnings = _warnings,
-        targets = _resultSteps
+        Timestamp = _timestamp,
+        Pipeline = CleanIdentifier(PipelineName),
+        Environment = CleanIdentifier(EnvironmentName),
+        ExitCode = _exitCode,
+        DurationMs = duration.TotalMilliseconds,
+        Errors = _errors,
+        Warnings = _warnings,
+        Targets = Array.AsReadOnly(_resultSteps
             .Concat(_selectedTargets.Select(targetId => new Entry(targetId, IsController: false)))
             // Plan failures have no disposition and therefore do not appear in PlanResult.Steps.
             // When a run is interrupted, the events can also be the only record of completed steps.
@@ -141,20 +100,20 @@ internal sealed class ExecutionHistory(ExecutionOptions options, ExecutionPhase 
             .GroupBy(entry => (entry.TargetId, entry.IsController))
             .OrderBy(group => group.Key.IsController)
             .ThenBy(group => group.Key.TargetId, StringComparer.Ordinal)
-            .Select(group => new
+            .Select(group => new ExecutionHistoryTarget
             {
-                targetId = group.Key.IsController ? null : CleanIdentifier(group.Key.TargetId),
-                group.Key.IsController,
-                steps = group.Count(entry => entry.Outcome.HasValue),
-                changed = group.Count(entry => entry.Outcome == StepKind.Changed),
-                unchanged = group.Count(entry => entry.Outcome == StepKind.Unchanged),
-                deferred = group.Count(entry => entry.Outcome == StepKind.Deferred),
-                skipped = group.Count(entry => entry.Outcome == StepKind.Skipped),
-                failed = group.Count(entry => entry.Outcome == StepKind.Failed),
-                recovered = group.Count(entry => entry.Outcome == StepKind.Recovered),
-                errors = group.Count(entry => entry.Severity == DiagnosticSeverity.Error),
-                warnings = group.Count(entry => entry.Severity == DiagnosticSeverity.Warning)
-            }).ToArray()
+                TargetId = group.Key.IsController ? null : CleanIdentifier(group.Key.TargetId),
+                IsController = group.Key.IsController,
+                Steps = group.Count(entry => entry.Outcome.HasValue),
+                Changed = group.Count(entry => entry.Outcome == StepKind.Changed),
+                Unchanged = group.Count(entry => entry.Outcome == StepKind.Unchanged),
+                Deferred = group.Count(entry => entry.Outcome == StepKind.Deferred),
+                Skipped = group.Count(entry => entry.Outcome == StepKind.Skipped),
+                Failed = group.Count(entry => entry.Outcome == StepKind.Failed),
+                Recovered = group.Count(entry => entry.Outcome == StepKind.Recovered),
+                Errors = group.Count(entry => entry.Severity == DiagnosticSeverity.Error),
+                Warnings = group.Count(entry => entry.Severity == DiagnosticSeverity.Warning)
+            }).ToArray())
     };
 
     private string? CleanIdentifier(string? value) => value switch

@@ -14,7 +14,7 @@ public interface IGantryServiceFactory
 public sealed class GantryServiceFactory : IGantryServiceFactory
 {
     private readonly IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> _providers;
-    private readonly IReadOnlyList<Func<TargetHost, ITargetTransport?>> _targetTransports;
+    private readonly IReadOnlyList<TargetTransportRegistration> _targetTransports;
     private readonly bool _useDefaultSshTransport;
 
     public GantryServiceFactory() : this(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>()) { }
@@ -23,7 +23,7 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
         : this(providers, []) { }
 
     internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers,
-        IReadOnlyList<Func<TargetHost, ITargetTransport?>> targetTransports, bool useDefaultSshTransport = true)
+        IReadOnlyList<TargetTransportRegistration> targetTransports, bool useDefaultSshTransport = true)
     {
         _providers = providers;
         _targetTransports = targetTransports;
@@ -31,9 +31,11 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
     }
 
     public IGantryEngine Create(EnvironmentConfig environment, bool skipSecrets) =>
-        new GantryEngine(new SelectingTargetTransport(_targetTransports, _useDefaultSshTransport ? new SshTargetTransport() : null),
-            new ConfiguredSecrets(environment.SecretProviders, _providers),
+        new GantryEngine(CreateTargetTransport(), new ConfiguredSecrets(environment.SecretProviders, _providers),
             skipSecrets, ValidateSecretProvider);
+
+    internal SelectingTargetTransport CreateTargetTransport() =>
+        new(_targetTransports, _useDefaultSshTransport ? new SshTargetTransport() : null);
 
     internal CheckResult Check(EngineRequest request, CancellationToken cancellationToken) =>
         new PipelineChecker(ValidateSecretProvider).Check(request, cancellationToken);

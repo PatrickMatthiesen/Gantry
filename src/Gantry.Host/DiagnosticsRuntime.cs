@@ -1,4 +1,4 @@
-using System.Net.Sockets;
+using System.Text.Json;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Engine;
@@ -8,13 +8,12 @@ using Spectre.Console;
 
 namespace Gantry.Cli;
 
-internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWriter output, ITargetTransport? transport = null)
+internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWriter output,
+    SelectingTargetTransport? transport = null,
+    Func<CancellationToken, Task<(int? ExitCode, Diagnostic? Diagnostic)>>? launchPing = null)
 {
     private const string StaticScope = "Static YAML inventory can show targets, project overlays and SSH routes. " +
         "Pipeline selectors, runtime transport registrations and secret providers require the solution host.";
-    private const string DefaultSshScope = "Ping uses the built-in SSH transport and the static inventory. " +
-        "The solution host can select other transports or supply different credentials.";
-
     public async Task<int> RunAsync(string command, DiagnosticsOptions options, CancellationToken cancellationToken)
     {
         string? path = null;
@@ -22,7 +21,7 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (options is PingOptions && (string.IsNullOrWhiteSpace(options.Environment) || string.IsNullOrWhiteSpace(options.Target)))
+            if (command == "ping" && (string.IsNullOrWhiteSpace(options.Environment) || string.IsNullOrWhiteSpace(options.Target)))
                 return Fail("PING_SELECTION_REQUIRED", "Ping requires explicit --env <name> and --target <glob>.");
 
             path = CliContextResolver.ResolveSolution(options.Solution, Directory.GetCurrentDirectory());
@@ -47,15 +46,10 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
                     () => WriteInventory(snapshots, inventory.Graph));
             }
 
-            var host = FindHost(path, solution, loader.ProjectEntries(solution));
-            if (options is PingOptions ping)
-            {
-                if (host.MayRunSolutionCode && !ping.DefaultSsh)
-                    return Fail("PING_TRANSPORT_REQUIRED",
-                        "The solution host can register custom transports. Pass --default-ssh to select the built-in SSH transport explicitly.");
+            if (command == "ping")
                 return await PingAsync(solution.Name, environment, options.Json, views, cancellationToken);
-            }
 
+            var host = FindHost(path, solution, loader.ProjectEntries(solution));
             var checks = new List<DiagnosticsCheck>
             {
                 new("STATIC_SCOPE", "info", StaticScope),
@@ -111,7 +105,7 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
     private async Task<int> PingAsync(string solution, EnvironmentConfig environment, bool json,
         InventoryView[] views, CancellationToken cancellationToken)
     {
-        var checks = new List<DiagnosticsCheck> { new("PING_SCOPE", "info", DefaultSshScope) };
+        var checks = new List<DiagnosticsCheck>();
         var selection = new List<InventoryConnection>();
         foreach (var group in views.SelectMany(view => view.Connections).GroupBy(connection => connection.Target.Id))
         {
@@ -119,7 +113,7 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
             if (group.Any(connection => !first.SameDestination(connection)))
             {
                 checks.Add(first.Check("PING_TARGET_AMBIGUOUS", "error",
-                    "This target has different SSH settings across inventory views. Use --project, or match one address if they differ."));
+                    "This target has different settings across inventory views. Use --project, or match one address if they differ."));
             }
             else
             {
@@ -130,47 +124,106 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
         if (ExitCode(checks) != 0)
             return Render("ping", json, 1, solution, environment.Name, null, checks);
 
-        var ssh = transport ?? new SshTargetTransport();
+        if (launchPing is not null)
+        {
+            var (exitCode, diagnostic) = await launchPing(cancellationToken);
+            if (diagnostic is not null)
+                return Render("ping", json, exitCode ?? 1, solution, environment.Name, null,
+                    [new(diagnostic.Code, "error", diagnostic.Message)]);
+            if (exitCode is { } childExitCode)
+                return childExitCode;
+        }
+
         var prerequisites = new SshPrerequisites();
         foreach (var connection in selection)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var localChecks = prerequisites.Check(connection);
-            if (ExitCode(localChecks) != 0)
-            {
-                checks.AddRange(localChecks.Where(check => check.Status == "error"));
-                continue;
-            }
+            var select = transport!.CreateProbeSelector(connection.Target, cancellationToken);
+            var probes = new Dictionary<ITargetTransport, IReadOnlyList<DiagnosticsCheck>>(ReferenceEqualityComparer.Instance);
+            var primary = await CheckProtocolAsync(null);
+            foreach (var protocol in connection.Target.RequiredProtocols.Distinct(StringComparer.OrdinalIgnoreCase))
+                if (!string.Equals(protocol, primary?.Protocol, StringComparison.OrdinalIgnoreCase))
+                    await CheckProtocolAsync(protocol);
 
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
-            try
+            async Task<SelectedTargetTransport?> CheckProtocolAsync(string? protocol)
             {
-                await using (await ssh.OpenSessionAsync(connection.Target, timeout.Token))
+                SelectedTargetTransport? selected;
+                try
                 {
-                    timeout.Token.ThrowIfCancellationRequested();
+                    selected = select(protocol);
                 }
-                checks.Add(connection.Check("SSH_SESSION_OK", "ok", "Opened and closed the default SSH session."));
-            }
-            catch (Exception exception) when (exception is
-                OperationCanceledException or SshException or SocketException or IOException or UnauthorizedAccessException or
-                InvalidOperationException or ArgumentException or NotSupportedException or TimeoutException)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var message = exception switch
+                catch (Exception)
                 {
-                    SshTargetConnectionException failure => failure.Message,
-                    OperationCanceledException or SshOperationTimeoutException or TimeoutException => "The SSH session timed out.",
-                    SshAuthenticationException => "SSH authentication failed. Check the login and private key.",
-                    UnauthorizedAccessException => "The SSH session could not get the configured privileges.",
-                    _ => "Could not open or close the SSH session. Check reachability, host key pins and shell startup."
-                };
-                checks.Add(connection.Check("SSH_SESSION_FAILED", "error", message));
+                    cancellationToken.ThrowIfCancellationRequested();
+                    checks.Add(connection.Check("PING_TRANSPORT_SELECTION_FAILED", "error",
+                        "A target transport selector failed.") with { Protocol = protocol, Selected = protocol is null });
+                    return null;
+                }
+
+                if (selected is null)
+                {
+                    var check = protocol is null
+                        ? connection.Check("PING_TRANSPORT_UNAVAILABLE", "error",
+                            "No matching target transport is registered. Register a matching selector with AddTargetTransport().")
+                        : connection.Check("PING_REQUIRED_PROTOCOL_UNAVAILABLE", "error",
+                            "No transport matches the required protocol. Register a matching named selector with AddTargetTransport().");
+                    checks.Add(check with { Protocol = protocol, Selected = protocol is null });
+                    return null;
+                }
+
+                if (!probes.TryGetValue(selected.Transport, out var results))
+                {
+                    results = await ProbeAsync(connection, selected, prerequisites, cancellationToken);
+                    probes.Add(selected.Transport, results);
+                }
+                checks.AddRange(results.Select(check => check with
+                {
+                    Protocol = protocol ?? selected.Protocol,
+                    Selected = protocol is null
+                }));
+                return selected;
             }
         }
 
         cancellationToken.ThrowIfCancellationRequested();
         return Render("ping", json, ExitCode(checks), solution, environment.Name, null, checks);
+    }
+
+    private static async Task<IReadOnlyList<DiagnosticsCheck>> ProbeAsync(InventoryConnection connection,
+        SelectedTargetTransport selected, SshPrerequisites prerequisites, CancellationToken cancellationToken)
+    {
+        if (selected.IsFallback)
+        {
+            var localErrors = prerequisites.Check(connection).Where(check => check.Status == "error").ToArray();
+            if (localErrors.Length != 0)
+                return localErrors;
+        }
+
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using (await selected.Transport.OpenSessionAsync(connection.Target, timeout.Token))
+            {
+                timeout.Token.ThrowIfCancellationRequested();
+            }
+            timeout.Token.ThrowIfCancellationRequested();
+            return [selected.IsFallback
+                ? connection.Check("SSH_SESSION_OK", "ok", "Opened and closed the built-in SSH session.")
+                : connection.Check("PING_SESSION_OK", "ok", "Opened and closed the transport session.")];
+        }
+        catch (Exception exception)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var message = exception switch
+            {
+                SshTargetConnectionException failure when selected.IsFallback => failure.Message,
+                OperationCanceledException or SshOperationTimeoutException or TimeoutException => "The session timed out.",
+                SshAuthenticationException when selected.IsFallback => "SSH authentication failed. Check the login and private key.",
+                _ => "Could not open or close the transport session."
+            };
+            return [connection.Check(selected.IsFallback ? "SSH_SESSION_FAILED" : "PING_SESSION_FAILED", "error", message)];
+        }
     }
 
     private static int ExitCode(IReadOnlyList<DiagnosticsCheck> checks) => checks.Any(check => check.Status == "error") ? 1 : 0;
@@ -217,12 +270,18 @@ internal sealed record InventoryConnection(string? Project, EnvironmentConfig En
             ? new InventoryProxy(resolved.Id, resolved.Kind == SshProxyKind.ProxyJump ? "proxyJump" : "pamProxy",
                 resolved.Host, resolved.Port) : null;
         return new(Target.Id, Target.Address, Target.Port, Target.Os.ToString().ToLowerInvariant(), Target.Elevate,
-            Target.Groups, proxy, proxy is null ? ProxyId : null);
+            Target.Groups, Target.RequiredProtocols, proxy, proxy is null ? ProxyId : null);
     }
 
     public bool SameDestination(InventoryConnection other) =>
         Target.Address == other.Target.Address && Target.Port == other.Target.Port && Target.Os == other.Target.Os &&
-        Target.User == other.Target.User && Target.Elevate == other.Target.Elevate && ProxyId == other.ProxyId &&
-        Target.ResolvedProxy == other.Target.ResolvedProxy &&
-        (Target.ResolvedProxy?.Kind == SshProxyKind.PamProxy || TargetPin == other.TargetPin);
+        Target.User == other.Target.User && Target.Elevate == other.Target.Elevate &&
+        Target.Proxy == other.Target.Proxy && ProxyId == other.ProxyId &&
+        Target.ResolvedProxy == other.Target.ResolvedProxy && Target.ProxyOrigin == other.Target.ProxyOrigin &&
+        Target.Groups.SequenceEqual(other.Target.Groups) &&
+        Target.RequiredProtocols.SequenceEqual(other.Target.RequiredProtocols, StringComparer.OrdinalIgnoreCase) &&
+        JsonElement.DeepEquals(JsonSerializer.SerializeToElement(Target.Variables),
+            JsonSerializer.SerializeToElement(other.Target.Variables)) &&
+        Target.VariableOrigins.Count == other.Target.VariableOrigins.Count &&
+        Target.VariableOrigins.All(pair => other.Target.VariableOrigins.TryGetValue(pair.Key, out var origin) && origin == pair.Value);
 }

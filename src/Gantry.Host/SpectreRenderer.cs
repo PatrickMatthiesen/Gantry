@@ -116,16 +116,36 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
             $"{result.Steps.Count(step => step.Outcome == StepOutcome.Skipped)} skipped", elapsed);
     }
 
-    public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines)
+    public void Render(SolutionManifest solution, IReadOnlyList<string> pipelines) =>
+        Render(SolutionListing.Create(solution, pipelines.Select(name => (name, (string?)null))));
+
+    internal void Render(SolutionListing listing)
     {
-        var tree = new Tree(Escape(solution.Name));
-        var environments = tree.AddNode("Environments");
-        foreach (var environment in solution.Environments)
-            environments.AddNode(Escape(environment.Name));
-        var names = tree.AddNode("Pipelines");
-        foreach (var pipeline in pipelines)
-            names.AddNode(Escape(pipeline));
+        var tree = new Tree(Escape(listing.Solution.Name));
+        AddNames(tree.AddNode("Environments"), listing.Solution.Environments.Select(environment => environment.Name));
+
+        var projects = tree.AddNode("Projects");
+        if (listing.Projects.Count == 0)
+            projects.AddNode("[grey]none[/]");
+        foreach (var project in listing.Projects)
+            AddNames(projects.AddNode(Escape(project.Name)), project.Pipelines, "no pipelines");
+
+        if (listing.UnassignedPipelines.Count > 0)
+            AddNames(tree.AddNode("Unassigned pipelines"), listing.UnassignedPipelines);
+
         console.Write(tree);
+
+        static void AddNames(TreeNode parent, IEnumerable<string> names, string emptyLabel = "none")
+        {
+            var hasNames = false;
+            foreach (var name in names)
+            {
+                parent.AddNode(Escape(name));
+                hasNames = true;
+            }
+            if (!hasNames)
+                parent.AddNode($"[grey]{emptyLabel}[/]");
+        }
     }
 
     internal void Render(PipelineInspection inspection, IReadOnlyList<Diagnostic> diagnostics)

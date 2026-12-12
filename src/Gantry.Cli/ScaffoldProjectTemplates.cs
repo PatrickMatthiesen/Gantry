@@ -27,7 +27,7 @@ internal static class ScaffoldProjectTemplates
         foreach (var name in options.SelectMany(option => option.Split(',', StringSplitOptions.TrimEntries)))
         {
             if (name.Length == 0)
-                throw new ArgumentException("Supply a template name for each entry in --template.");
+                throw new ArgumentException("Supply a template name for each comma-separated entry.");
             if (!seen.Add(name))
                 continue;
 

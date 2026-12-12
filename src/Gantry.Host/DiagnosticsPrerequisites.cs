@@ -23,7 +23,7 @@ internal sealed partial class DiagnosticsRuntime
             .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
             .ToArray();
         if (paths.Length > 1)
-            return new(directory, true, new("HOST_AMBIGUOUS", "error",
+            return new(directory, new("HOST_AMBIGUOUS", "error",
                 "Multiple project hosts were discovered. Declare the intended host in the solution manifest."));
         if (paths.Length == 1)
             return Describe(paths[0]);
@@ -32,17 +32,17 @@ internal sealed partial class DiagnosticsRuntime
         if (declaredProjects.Length == 0 && File.Exists(file))
             return Describe(file);
         if (declaredProjects.Any(project => !File.Exists(project.FullPath)))
-            return new(directory, true, new("HOST_MISSING", "error", "A declared project file does not exist."));
+            return new(directory, new("HOST_MISSING", "error", "A declared project file does not exist."));
 
-        return new(directory, false, new("HOST_UNDECLARED", "info", "No solution host was declared or discovered."));
+        return new(directory, new("HOST_UNDECLARED", "info", "No solution host was declared or discovered."));
 
         SolutionHost Describe(string host)
         {
             if (!IsExtension(host, ".cs") && !IsExtension(host, ".csproj"))
-                return new(directory, true, new("HOST_INVALID", "error", "The host must be a .cs or .csproj file."));
+                return new(directory, new("HOST_INVALID", "error", "The host must be a .cs or .csproj file."));
             if (!File.Exists(host))
-                return new(directory, true, new("HOST_MISSING", "error", "The declared host file does not exist."));
-            return new(Path.GetDirectoryName(host)!, true, new("HOST_FOUND", "ok", "The host file exists.", Source: host));
+                return new(directory, new("HOST_MISSING", "error", "The declared host file does not exist."));
+            return new(Path.GetDirectoryName(host)!, new("HOST_FOUND", "ok", "The host file exists.", Source: host));
         }
 
         static bool IsExtension(string path, string extension) =>
@@ -102,7 +102,7 @@ internal sealed partial class DiagnosticsRuntime
             "Could not select a .NET SDK. Check PATH, DOTNET_HOST_PATH and global.json.");
     }
 
-    private sealed record SolutionHost(string Directory, bool MayRunSolutionCode, DiagnosticsCheck Check);
+    private sealed record SolutionHost(string Directory, DiagnosticsCheck Check);
 }
 
 internal sealed class SshPrerequisites

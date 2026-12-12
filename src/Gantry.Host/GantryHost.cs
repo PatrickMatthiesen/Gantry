@@ -21,7 +21,8 @@ public sealed class GantryHostBuilder
     private readonly string[] _args;
     private readonly Dictionary<string, PipelineRegistration> _pipelines = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Func<SecretProviderConfig, ISecretProvider>> _secretProviders = new(StringComparer.Ordinal);
-    private readonly List<Func<TargetHost, ITargetTransport?>> _targetTransports = [];
+    private readonly List<TargetTransportRegistration> _targetTransports = [];
+    private readonly List<Func<ExecutionHistoryRecord, Task>> _historyLoggers = [];
     private bool _useDefaultSshTransport = true;
 
     internal GantryHostBuilder(string[] args) => _args = args;
@@ -61,7 +62,25 @@ public sealed class GantryHostBuilder
     public GantryHostBuilder AddTargetTransport(Func<TargetHost, ITargetTransport?> selector)
     {
         ArgumentNullException.ThrowIfNull(selector);
-        _targetTransports.Add(selector);
+        _targetTransports.Add(new(selector));
+        return this;
+    }
+
+    /// <summary>Registers a selector for deployment and for named protocol checks in ping.</summary>
+    /// <remarks>Protocol names are case-insensitive. Named and unnamed selectors share registration order.</remarks>
+    public GantryHostBuilder AddTargetTransport(string protocol, Func<TargetHost, ITargetTransport?> selector)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(protocol);
+        ArgumentNullException.ThrowIfNull(selector);
+        if (!char.IsAsciiLetter(protocol[0]) ||
+            !protocol.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-'))
+        {
+            throw new ArgumentException(
+                "A protocol must start with an ASCII letter and contain only ASCII letters, digits, dots, underscores or hyphens.",
+                nameof(protocol));
+        }
+
+        _targetTransports.Add(new(selector, protocol.ToLowerInvariant()));
         return this;
     }
 
@@ -70,6 +89,16 @@ public sealed class GantryHostBuilder
     public GantryHostBuilder DisableDefaultSshTransport()
     {
         _useDefaultSshTransport = false;
+        return this;
+    }
+
+    /// <summary>Registers a logger that receives a sanitized record after each plan or apply.</summary>
+    /// <remarks>Gantry awaits the logger even when the execution is cancelled. Logger failures are
+    /// reported to stderr and do not affect the exit code.</remarks>
+    public GantryHostBuilder AddHistory(Func<ExecutionHistoryRecord, Task> logger)
+    {
+        ArgumentNullException.ThrowIfNull(logger);
+        _historyLoggers.Add(logger);
         return this;
     }
 
@@ -83,7 +112,7 @@ public sealed class GantryHostBuilder
             new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders),
             [.. _targetTransports], _useDefaultSshTransport);
         var runtime = new CommandRuntime(serviceFactory ?? factory, factory, console, output,
-            new Dictionary<string, PipelineRegistration>(_pipelines));
-        return Program.RunCommandAsync(_args, runtime, console, output, cancellationToken);
+            new Dictionary<string, PipelineRegistration>(_pipelines), historyLoggers: [.. _historyLoggers]);
+        return Program.RunCommandAsync(_args, runtime, factory, console, output, cancellationToken);
     }
 }

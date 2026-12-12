@@ -29,19 +29,19 @@ public sealed class CliSkillTests
         Assert.False(Directory.Exists(solution.PathFor(".agents")));
 
         var nested = solution.PathFor("projects/example");
-        using var add = await RunAsync(nested, 0, "add", "--skills", "--template", "backups");
-        Assert.Contains("projects/backups/pipeline.cs", ResultFiles(add));
+        using var add = await RunAsync(nested, 0, "add", "skills");
+        Assert.Equal("add skills", add.RootElement.GetProperty("command").GetString());
         AssertBundledSkills(solution);
         Assert.False(Directory.Exists(Path.Combine(nested, ".agents")));
 
         var extra = solution.PathFor(SkillsDirectory + "/notes.md");
         File.WriteAllText(extra, "Keep my notes.");
         File.Delete(solution.PathFor(TestingReference));
-        using var repaired = await RunAsync(solution.Parent, 0, "add", "--solution", solution.Root, "--skills");
+        using var repaired = await RunAsync(solution.Parent, 0, "add", "skills", "--solution", solution.Root);
         Assert.Equal([TestingReference], ResultFiles(repaired));
         Assert.Equal("Keep my notes.", File.ReadAllText(extra));
 
-        using var repeat = await RunAsync(nested, 0, "add", "--skills");
+        using var repeat = await RunAsync(nested, 0, "add", "skills");
         Assert.Empty(ResultFiles(repeat));
     }
 
@@ -52,7 +52,7 @@ public sealed class CliSkillTests
         Directory.CreateDirectory(solution.Root);
         File.WriteAllText(solution.PathFor("gantry.solution.yml"), "name: compiled\nhost: App.csproj\n");
 
-        using var add = await RunAsync(solution.Root, 0, "add", "--skills");
+        using var add = await RunAsync(solution.Root, 0, "add", "skills");
         Assert.Equal(AssertBundledSkills(solution), ResultFiles(add).Order());
         Assert.Equal("name: compiled\nhost: App.csproj\n", File.ReadAllText(solution.PathFor("gantry.solution.yml")));
     }
@@ -75,7 +75,7 @@ public sealed class CliSkillTests
         var originalManifest = File.ReadAllText(manifest);
 
         using var force = await RunAsync(solution.Root, 1, "init", "--force", "--skills", "--template", "nginx");
-        using var add = await RunAsync(solution.Root, 1, "add", "--skills", "--template", "nginx");
+        using var add = await RunAsync(solution.Root, 1, "add", "skills");
 
         Assert.Contains("differs from the bundled copy", force.RootElement.GetProperty("error").GetString());
         Assert.Contains(modifiedPath, add.RootElement.GetProperty("error").GetString());
@@ -90,11 +90,12 @@ public sealed class CliSkillTests
     public async Task TemplateCollisionPreventsSkillInstallation()
     {
         using var solution = new SkillSolution();
-        using var init = await RunAsync(solution.Parent, 0, "init", solution.Root, "--template", "nginx");
+        Directory.CreateDirectory(solution.PathFor("projects/nginx"));
 
-        using var add = await RunAsync(solution.Root, 1, "add", "--skills", "--template", "nginx");
-        Assert.Contains("already declared", add.RootElement.GetProperty("error").GetString());
+        using var init = await RunAsync(solution.Parent, 1, "init", solution.Root, "--skills", "--template", "nginx");
+        Assert.Contains("already exists", init.RootElement.GetProperty("error").GetString());
         Assert.False(Directory.Exists(solution.PathFor(".agents")));
+        Assert.False(File.Exists(solution.PathFor("gantry.cs")));
     }
 
     [Theory]
@@ -126,14 +127,14 @@ public sealed class CliSkillTests
     public async Task AddRejectsMissingSolutionsAndPackageArguments()
     {
         using var solution = new SkillSolution();
-        using var missing = await RunAsync(solution.Parent, 1, "add", "--skills");
-        using var explicitMissing = await RunAsync(solution.Parent, 1, "add", "--skills", "--solution", solution.Root);
-        using var package = await RunAsync(solution.Parent, 1, "add", "Demo.Package", "--skills");
-        using var version = await RunAsync(solution.Parent, 1, "add", "--version", "1.2.3", "--skills");
+        using var missing = await RunAsync(solution.Parent, 1, "add", "skills");
+        using var explicitMissing = await RunAsync(solution.Parent, 1, "add", "skills", "--solution", solution.Root);
+        using var package = await RunAsync(solution.Parent, 1, "add", "package", "Demo.Package", "--skills");
+        using var version = await RunAsync(solution.Parent, 1, "add", "skills", "--version", "1.2.3");
         Assert.Contains("No Gantry solution", missing.RootElement.GetProperty("error").GetString());
         Assert.Contains("does not exist", explicitMissing.RootElement.GetProperty("error").GetString());
-        Assert.Contains("Use --skills separately", package.RootElement.GetProperty("error").GetString());
-        Assert.Contains("Use --skills separately", version.RootElement.GetProperty("error").GetString());
+        Assert.Contains("Invalid command arguments", package.RootElement.GetProperty("error").GetString());
+        Assert.Contains("Invalid command arguments", version.RootElement.GetProperty("error").GetString());
         Assert.Empty(Directory.GetFileSystemEntries(solution.Parent));
     }
 

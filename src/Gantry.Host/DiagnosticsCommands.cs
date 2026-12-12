@@ -1,7 +1,7 @@
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Gantry.Core.Abstractions;
+using Gantry.Core.Model;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -9,22 +9,29 @@ namespace Gantry.Cli;
 
 internal static class DiagnosticsCommands
 {
-    public static void Configure(IConfigurator config, string[] args, IAnsiConsole console, TextWriter output,
-        ITargetTransport? transport = null)
+    public static void ConfigureStatic(IConfigurator config, string[] args, IAnsiConsole console, TextWriter output)
     {
-        var runtime = new DiagnosticsRuntime(console, output, transport);
+        var runtime = new DiagnosticsRuntime(console, output);
         config.AddCommand<InventoryCommand>("inventory")
             .WithDescription("Show the static target inventory and project overlays.").WithData(runtime);
         config.AddCommand<DoctorCommand>("doctor")
             .WithDescription("Check the solution and local .NET SDK and SSH prerequisites.").WithData(runtime);
-        config.AddCommand<PingCommand>("ping")
-            .WithDescription("Open default SSH sessions for explicitly selected inventory targets.").WithData(runtime);
-
-        if (args is [("inventory" or "doctor" or "ping") and var command, ..] &&
+        if (args is [("inventory" or "doctor") and var command, ..] &&
             CliArguments.RequestsJson(args))
         {
             config.SetExceptionHandler((_, _) => runtime.ArgumentError(command));
         }
+    }
+
+    public static void ConfigurePing(IConfigurator config, string[] args, IAnsiConsole console, TextWriter output,
+        SelectingTargetTransport transport,
+        Func<CancellationToken, Task<(int? ExitCode, Diagnostic? Diagnostic)>>? launchPing)
+    {
+        var runtime = new DiagnosticsRuntime(console, output, transport, launchPing);
+        config.AddCommand<PingCommand>("ping")
+            .WithDescription("Test deployment transports for explicitly selected targets.").WithData(runtime);
+        if (args is ["ping", ..] && CliArguments.RequestsJson(args))
+            config.SetExceptionHandler((_, _) => runtime.ArgumentError("ping"));
     }
 }
 
@@ -48,13 +55,6 @@ internal sealed class InventoryOptions : DiagnosticsOptions
     public bool Graph { get; init; }
 }
 
-internal sealed class PingOptions : DiagnosticsOptions
-{
-    [CommandOption("--default-ssh")]
-    [Description("Explicitly select default SSH when a solution host could register custom transports.")]
-    public bool DefaultSsh { get; init; }
-}
-
 internal sealed class InventoryCommand : AsyncCommand<InventoryOptions>
 {
     public override Task<int> ExecuteAsync(CommandContext context, InventoryOptions settings, CancellationToken cancellationToken) =>
@@ -67,9 +67,9 @@ internal sealed class DoctorCommand : AsyncCommand<DiagnosticsOptions>
         ((DiagnosticsRuntime)context.Data!).RunAsync("doctor", settings, cancellationToken);
 }
 
-internal sealed class PingCommand : AsyncCommand<PingOptions>
+internal sealed class PingCommand : AsyncCommand<DiagnosticsOptions>
 {
-    public override Task<int> ExecuteAsync(CommandContext context, PingOptions settings, CancellationToken cancellationToken) =>
+    public override Task<int> ExecuteAsync(CommandContext context, DiagnosticsOptions settings, CancellationToken cancellationToken) =>
         ((DiagnosticsRuntime)context.Data!).RunAsync("ping", settings, cancellationToken);
 }
 
@@ -83,7 +83,7 @@ internal sealed partial class DiagnosticsRuntime
     private int Render(string command, bool json, int exitCode, string? solution, string? environment,
         object? result, IReadOnlyList<DiagnosticsCheck> checks, Action? writeResult = null)
     {
-        var mode = command == "ping" ? "default-ssh" : "static";
+        var mode = command == "ping" ? "transport" : "static";
         if (json)
         {
             output.WriteLine(JsonSerializer.Serialize(new
@@ -99,8 +99,9 @@ internal sealed partial class DiagnosticsRuntime
             foreach (var check in checks)
             {
                 var scope = check.Project is null ? check.Target : $"{check.Project}/{check.Target}";
+                var protocol = check.Protocol is null ? "" : $" [{check.Protocol}]";
                 var location = check.Source is null ? "" : $" ({check.Source}{(check.Line is { } line ? $":{line}" : "")})";
-                console.WriteLine($"  [{check.Status}] {check.Code}{(scope is null ? "" : $" {scope}")}: {check.Message}{location}");
+                console.WriteLine($"  [{check.Status}] {check.Code}{(scope is null ? "" : $" {scope}")}{protocol}: {check.Message}{location}");
             }
         }
         return exitCode;
@@ -117,6 +118,8 @@ internal sealed partial class DiagnosticsRuntime
             {
                 var groups = target.Groups.Count == 0 || graph ? "" : $" [{string.Join(", ", target.Groups)}]";
                 console.WriteLine($"    {target.Id}  {target.Address} port {target.Port}  {target.Os}{groups}");
+                if (target.RequiredProtocols.Count != 0)
+                    console.WriteLine($"      Required protocols: {string.Join(", ", target.RequiredProtocols)}");
                 if (target.Proxy is { } proxy)
                     console.WriteLine($"      SSH via {proxy.Id} [{proxy.Kind}, {proxy.Host} port {proxy.Port}]");
                 else if (target.UnresolvedProxy is { } unresolved)
@@ -132,10 +135,11 @@ internal sealed partial class DiagnosticsRuntime
 }
 
 internal sealed record DiagnosticsCheck(string Code, string Status, string Message,
-    string? Target = null, string? Project = null, string? Source = null, int? Line = null);
+    string? Target = null, string? Project = null, string? Source = null, int? Line = null,
+    string? Protocol = null, bool? Selected = null);
 
 internal sealed record InventorySnapshot(string? Project, InventoryTarget[] Targets, InventoryGroup[]? Groups);
 internal sealed record InventoryTarget(string Id, string Address, int Port, string Os, bool Elevate,
-    IReadOnlyList<string> Groups, InventoryProxy? Proxy, string? UnresolvedProxy);
+    IReadOnlyList<string> Groups, IReadOnlyList<string> RequiredProtocols, InventoryProxy? Proxy, string? UnresolvedProxy);
 internal sealed record InventoryGroup(string Name, string[] Targets);
 internal sealed record InventoryProxy(string Id, string Kind, string Host, int Port);

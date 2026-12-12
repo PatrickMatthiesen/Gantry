@@ -4,6 +4,7 @@ using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Engine.Testing;
+using Gantry.Host;
 using Spectre.Console;
 using Xunit;
 
@@ -49,6 +50,27 @@ public sealed class CliDiagnosticsTests
         Assert.Contains("via gateway [pamProxy, gateway.invalid port 22]", result.Terminal);
         Assert.Equal("", result.Output);
         solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task InventoryShowsRequiredProtocolsForEachViewWithoutExecutingHost()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, requiredProtocols: [ssh, winrm]}]");
+
+        var json = await solution.RunAsync("inventory", ["--target", "web"]);
+        Assert.Equal(0, json.ExitCode);
+        using var report = JsonDocument.Parse(json.Output);
+        var views = report.RootElement.GetProperty("result").GetProperty("inventories");
+        Assert.Empty(views[0].GetProperty("targets")[0].GetProperty("requiredProtocols").EnumerateArray());
+        Assert.Equal(new[] { "ssh", "winrm" }, views[1].GetProperty("targets")[0].GetProperty("requiredProtocols")
+            .EnumerateArray().Select(protocol => protocol.GetString()));
+        solution.AssertSafe(json);
+
+        var text = await solution.RunAsync("inventory", ["--project", "site", "--target", "web"], json: false);
+        Assert.Equal(0, text.ExitCode);
+        Assert.Contains("Required protocols: ssh, winrm", text.Terminal);
+        solution.AssertSafe(text);
     }
 
     [Theory]
@@ -163,7 +185,7 @@ public sealed class CliDiagnosticsTests
     public async Task PingRequiresExplicitEnvironmentAndTarget(string? environment, string? target)
     {
         using var solution = new DiagnosticSolution();
-        var args = new List<string> { "--default-ssh" };
+        var args = new List<string>();
         if (environment is not null)
             args.AddRange(["--env", environment]);
         if (target is not null)
@@ -177,16 +199,13 @@ public sealed class CliDiagnosticsTests
     }
 
     [Fact]
-    public async Task PingRequiresDefaultSshOptInAndDisambiguatedTargetBeforeOpeningSessions()
+    public async Task PingRequiresDisambiguatedTargetBeforeOpeningSessions()
     {
         using var solution = new DiagnosticSolution();
         var transport = new RecordingTransport();
 
-        var implicitTransport = await solution.RunAsync("ping", ["--target", "web"], transport: transport);
-        Assert.Equal(1, implicitTransport.ExitCode);
-        Assert.Contains("PING_TRANSPORT_REQUIRED", implicitTransport.Output);
-
-        var ambiguousTarget = await solution.RunAsync("ping", ["--target", "web", "--default-ssh"], transport: transport);
+        var ambiguousTarget = await solution.RunAsync("ping", ["--target", "web"],
+            configureHost: builder => builder.AddTargetTransport(_ => transport));
         Assert.Equal(1, ambiguousTarget.ExitCode);
         Assert.Contains("PING_TARGET_AMBIGUOUS", ambiguousTarget.Output);
 
@@ -198,15 +217,14 @@ public sealed class CliDiagnosticsTests
     public async Task PingOpensAndDisposesOnlyTheExplicitMergedTarget()
     {
         using var solution = new DiagnosticSolution();
-        solution.WriteIdentity();
         var transport = new RecordingTransport();
-        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site", "--default-ssh"],
-            transport: transport);
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: builder => builder.AddTargetTransport(_ => transport));
 
         Assert.Equal(0, result.ExitCode);
         using var json = JsonDocument.Parse(result.Output);
-        Assert.Equal("default-ssh", json.RootElement.GetProperty("mode").GetString());
-        Assert.Contains("SSH_SESSION_OK", result.Output);
+        Assert.Equal("transport", json.RootElement.GetProperty("mode").GetString());
+        Assert.Contains("PING_SESSION_OK", result.Output);
         var target = Assert.Single(transport.Opened);
         Assert.Equal("site.invalid", target.Address);
         Assert.Equal("gateway", target.ResolvedProxy?.Id);
@@ -219,14 +237,11 @@ public sealed class CliDiagnosticsTests
     {
         using var solution = new DiagnosticSolution();
         solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, proxy: absent-gateway}]");
-        var transport = new RecordingTransport();
-
-        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site", "--default-ssh"],
-            transport: transport);
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: _ => { });
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("SSH_PROXY_UNKNOWN", result.Output);
-        Assert.Empty(transport.Opened);
         solution.AssertSafe(result);
     }
 
@@ -234,15 +249,122 @@ public sealed class CliDiagnosticsTests
     public async Task PingDoesNotExposeRawTransportErrors()
     {
         using var solution = new DiagnosticSolution();
-        solution.WriteIdentity();
         var transport = new RecordingTransport(new IOException("server-supplied-secret"));
-        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site", "--default-ssh"],
-            transport: transport);
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: builder => builder.AddTargetTransport(_ => transport));
 
         Assert.Equal(1, result.ExitCode);
         Assert.Single(transport.Opened);
-        Assert.Contains("SSH_SESSION_FAILED", result.Output);
+        Assert.Contains("PING_SESSION_FAILED", result.Output);
         Assert.DoesNotContain("server-supplied-secret", result.Output);
+        solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task PingChecksPrimaryAndNamedProtocolsWithoutOpeningTheSameTransportTwice()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, requiredProtocols: [winrm, ssh, alias]}]");
+        var primarySelections = new List<RecordingTransport>();
+        var ssh = new RecordingTransport();
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: builder => builder
+                .DisableDefaultSshTransport()
+                .AddTargetTransport("WinRM", _ =>
+                {
+                    var transport = new RecordingTransport();
+                    primarySelections.Add(transport);
+                    return transport;
+                })
+                .AddTargetTransport("ssh", _ => ssh)
+                .AddTargetTransport("alias", _ => ssh));
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.Single(Assert.Single(primarySelections).Opened);
+        Assert.Single(ssh.Opened);
+        using var json = JsonDocument.Parse(result.Output);
+        var checks = json.RootElement.GetProperty("checks").EnumerateArray().ToArray();
+        Assert.Equal(new[] { "winrm", "ssh", "alias" }, checks.Select(check => check.GetProperty("protocol").GetString()));
+        Assert.True(checks[0].GetProperty("selected").GetBoolean());
+        solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task PingReportsMissingRequiredSshWhenFallbackIsDisabledAndStillChecksOtherProtocols()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, requiredProtocols: [ssh, winrm]}]");
+        var primary = new RecordingTransport(new Exception("primary-secret"));
+        var winrm = new RecordingTransport();
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: builder => builder.DisableDefaultSshTransport()
+                .AddTargetTransport(_ => primary)
+                .AddTargetTransport("ssh", _ => null)
+                .AddTargetTransport("winrm", _ => winrm));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Single(primary.Opened);
+        Assert.Single(winrm.Opened);
+        Assert.Contains("PING_REQUIRED_PROTOCOL_UNAVAILABLE", result.Output);
+        Assert.DoesNotContain("primary-secret", result.Output);
+        Assert.DoesNotContain("SSH_IDENTITY", result.Output);
+        solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task PingCanUseBuiltInSshForARequiredProtocol()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, requiredProtocols: [ssh]}]");
+        var primary = new RecordingTransport();
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"],
+            configureHost: builder => builder.AddTargetTransport(_ => primary));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Single(primary.Opened);
+        Assert.Contains("SSH_IDENTITY_UNREADABLE", result.Output);
+        Assert.DoesNotContain("PING_REQUIRED_PROTOCOL_UNAVAILABLE", result.Output);
+        solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task PingUsesBuiltInSshWhenNoSolutionHostExists()
+    {
+        using var solution = new DiagnosticSolution();
+        var manifest = Path.Combine(solution.Root, "gantry.solution.yaml");
+        File.WriteAllLines(manifest, File.ReadAllLines(manifest).Where(line => !line.StartsWith("host:", StringComparison.Ordinal)));
+
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site"]);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("SSH_IDENTITY_UNREADABLE", result.Output);
+        Assert.Contains("\"protocol\":\"ssh\"", result.Output);
+        solution.AssertSafe(result);
+    }
+
+    [Theory]
+    [InlineData("variables: { sensitive: different-secret }")]
+    [InlineData("requiredProtocols: [ssh]")]
+    public async Task PingRejectsAmbiguousOverlaysWithMatchingAddresses(string change)
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", $"targets: [{{id: web, {change}}}]");
+        var result = await solution.RunAsync("ping", ["--target", "web"],
+            configureHost: builder => builder.AddTargetTransport(_ => throw new Exception("Selector must stay offline.")));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("PING_TARGET_AMBIGUOUS", result.Output);
+        solution.AssertSafe(result);
+    }
+
+    [Fact]
+    public async Task PingRejectsRemovedDefaultSshSwitchBeforeBuildingHost()
+    {
+        using var solution = new DiagnosticSolution();
+        var result = await solution.RunAsync("ping", ["--target", "web", "--project", "site", "--default-ssh"]);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("CLI_ARGUMENTS_INVALID", result.Output);
         solution.AssertSafe(result);
     }
 
@@ -340,7 +462,7 @@ public sealed class CliDiagnosticsTests
         }
 
         public async Task<CommandResult> RunAsync(string command, string[] options, bool json = true, bool env = true,
-            ITargetTransport? transport = null, string? environmentVariable = null)
+            Action<GantryHostBuilder>? configureHost = null, string? environmentVariable = null)
         {
             using var terminal = new StringWriter();
             using var output = new StringWriter();
@@ -360,11 +482,17 @@ public sealed class CliDiagnosticsTests
             try
             {
                 Environment.SetEnvironmentVariable("GANTRY_ENV", environmentVariable);
-                var exitCode = transport is not null
-                    ? await Program.RunWithConfigurationAsync([.. args],
-                        config => DiagnosticsCommands.Configure(config, [.. args], console, output, transport),
-                        console: console, jsonOutput: output)
-                    : await ProjectLauncher.RunAsync([.. args], console: console, jsonOutput: output);
+                int exitCode;
+                if (configureHost is not null)
+                {
+                    var builder = GantryHost.CreateBuilder([.. args]);
+                    configureHost(builder);
+                    exitCode = await builder.RunAsync(console, output);
+                }
+                else
+                {
+                    exitCode = await ProjectLauncher.RunAsync([.. args], console: console, jsonOutput: output);
+                }
                 return new(exitCode, terminal.ToString(), output.ToString());
             }
             finally

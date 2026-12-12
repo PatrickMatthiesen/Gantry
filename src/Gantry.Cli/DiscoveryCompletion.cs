@@ -9,7 +9,13 @@ internal static class DiscoveryCompletion
 
     private static readonly CompletionCommand[] Commands =
     [
-        new("add", typeof(AddOptions)),
+        new("add", null, () => ["module", "package", "project", "skills", "template"]),
+        new("add module", typeof(AddModuleOptions)),
+        new("add package", typeof(AddPackageOptions)),
+        new("add project", typeof(AddProjectOptions)),
+        new("add skills", typeof(AddSkillsOptions)),
+        new("add template", typeof(AddTemplateOptions), () =>
+            ScaffoldProjectTemplates.Catalog.Select(template => template.Info.Name).ToArray()),
         new("apply", typeof(ApplyOptions)),
         new("capabilities", typeof(DiscoveryOptions)),
         new("check", typeof(CheckOptions)),
@@ -21,10 +27,7 @@ internal static class DiscoveryCompletion
         new("inventory", typeof(InventoryOptions)),
         new("list", typeof(SolutionOptions)),
         new("modules", typeof(DiscoveryOptions)),
-        new("new", null, () => ["module", "project"]),
-        new("new module", typeof(NewModuleOptions)),
-        new("new project", typeof(NewProjectOptions)),
-        new("ping", typeof(PingOptions)),
+        new("ping", typeof(DiagnosticsOptions)),
         new("plan", typeof(PlanOptions)),
         new("schema", typeof(DiscoverySchemaOptions), () => [.. DiscoverySchemas.Names]),
         new("show", typeof(ShowOptions)),
@@ -73,8 +76,8 @@ internal static class DiscoveryCompletion
             if (( COMP_CWORD <= 1 )); then
                 candidates='{{root}} --help --version -h -v'
             else
-                if [[ $command == new && $COMP_CWORD -gt 2 && ${COMP_WORDS[2]} != -* ]]; then
-                    command="new ${COMP_WORDS[2]}"
+                if [[ $command == add && $COMP_CWORD -gt 2 && ${COMP_WORDS[2]} != -* ]]; then
+                    command="add ${COMP_WORDS[2]}"
                     start=3
                 fi
                 previous="${COMP_WORDS[COMP_CWORD-1]}"
@@ -104,8 +107,8 @@ internal static class DiscoveryCompletion
             if (( CURRENT <= 2 )); then
                 candidates='{{root}} --help --version -h -v'
             else
-                if [[ $command == new && $CURRENT -gt 3 && ${words[3]} != -* ]]; then
-                    command="new ${words[3]}"
+                if [[ $command == add && $CURRENT -gt 3 && ${words[3]} != -* ]]; then
+                    command="add ${words[3]}"
                     start=4
                 fi
                 previous="${words[CURRENT-1]}"
@@ -134,12 +137,14 @@ internal static class DiscoveryCompletion
             "function __gantry_completion_context",
             "    set -l words (commandline -opc)",
             "    set -l path $words[2]",
-            "    if test \"$path\" = new; and set -q words[3]; and not string match -q -- '-*' $words[3]",
-            "        set path \"new $words[3]\"",
+            "    set -l start 3",
+            "    if test \"$path\" = add; and set -q words[3]; and not string match -q -- '-*' $words[3]",
+            "        set path \"add $words[3]\"",
+            "        set start 4",
             "    end",
             "    test \"$path\" = \"$argv[1]\"; or return 1",
             "    if test \"$argv[2]\" = positional",
-            "        for word in $words[3..-1]",
+            "        for word in $words[$start..-1]",
             "            string match -q -- '-*' $word; or return 1",
             "        end",
             "    end",
@@ -186,8 +191,8 @@ internal static class DiscoveryCompletion
                 } else {
                     $command = $words[1]
                     $start = 2
-                    if ($command -eq 'new' -and $words.Count -gt 2 -and $words[2] -notlike '-*') {
-                        $command = "new $($words[2])"
+                    if ($command -eq 'add' -and $words.Count -gt 2 -and $words[2] -notlike '-*') {
+                        $command = "add $($words[2])"
                         $start = 3
                     }
                     if (!$commands.ContainsKey($command) -or

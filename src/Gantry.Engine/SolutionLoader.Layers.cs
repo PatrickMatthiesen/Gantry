@@ -222,7 +222,8 @@ public sealed partial class SolutionLoader
     private static void MergeTarget(Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins,
         YamlMappingNode map, string file, ConfigLayer layer, TargetDefaults defaults, string? fileId = null)
     {
-        string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy"];
+        string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy",
+            "requiredProtocols"];
         var bareVariables = fileId is not null && !known.Any(key => Optional(map, key) is not null);
         if (!bareVariables)
             Keys(map, file, known);
@@ -264,12 +265,39 @@ public sealed partial class SolutionLoader
             Port = port,
             Elevate = Boolean(map, "elevate", file, previous?.Elevate ?? defaults.Elevate),
             Groups = previous is null ? groups : previous.Groups.Union(groups, StringComparer.Ordinal).ToArray(),
+            RequiredProtocols = Optional(map, "requiredProtocols") is { } protocolsNode
+                ? ReadRequiredProtocols(protocolsNode, file) : previous?.RequiredProtocols ?? [],
             Proxy = proxy ?? previous?.Proxy,
             ProxyOrigin = proxy is null ? previous?.ProxyOrigin : FieldOrigin(map, "proxy", file, layer),
             Variables = variables.Values,
             VariableOrigins = variables.Origins
         };
         targetOrigins.TryAdd(id, new ConfigOrigin(layer, file, Line(map.Start)));
+    }
+
+    private static IReadOnlyList<string> ReadRequiredProtocols(YamlNode node, string file)
+    {
+        if (node is not YamlSequenceNode sequence)
+            throw Invalid(file, Line(node.Start), "'requiredProtocols' must be a YAML sequence.");
+
+        var protocols = new List<string>(sequence.Children.Count);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var child in sequence.Children)
+        {
+            if (child is not YamlScalarNode || Value(child, file) is not string { Length: > 0 } protocol ||
+                !char.IsAsciiLetter(protocol[0]) ||
+                !protocol.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-'))
+            {
+                throw Invalid(file, Line(child.Start),
+                    "Each 'requiredProtocols' entry must start with an ASCII letter and contain only ASCII letters, digits, dots, underscores or hyphens.");
+            }
+
+            var normalized = protocol.ToLowerInvariant();
+            if (!seen.Add(normalized))
+                throw Invalid(file, Line(child.Start), $"Duplicate protocol '{normalized}' in 'requiredProtocols'.");
+            protocols.Add(normalized);
+        }
+        return protocols.ToArray();
     }
 
     internal static string? SelectedProxyId(TargetHost target, string? defaultProxy) =>
