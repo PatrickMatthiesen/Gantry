@@ -79,7 +79,8 @@ public sealed class CliDiagnosticsTests
         var result = await solution.RunAsync(command, ["--project", "only-left", "--target", "shared-marker"], json: json, env: false);
 
         Assert.Equal(1, result.ExitCode);
-        var report = json ? result.Output : result.Terminal;
+        var report = json ? result.Output : string.Join(' ',
+            result.Terminal.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         Assert.Contains("TARGET_AMBIGUOUS", report);
         Assert.Contains("matches multiple environments: dev, stage. Pass --env", report);
         Assert.DoesNotContain("shared-marker", report);
