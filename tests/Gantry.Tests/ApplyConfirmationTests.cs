@@ -214,6 +214,8 @@ public sealed class ApplyConfirmationTests : IDisposable
         {
             Ansi = AnsiSupport.No,
             Interactive = interactive ? InteractionSupport.Yes : InteractionSupport.No,
+            // Spectre's GitHub profile overrides interactivity when it sees the runner environment.
+            EnvironmentVariables = new Dictionary<string, string>(),
             Out = new AnsiConsoleOutput(output)
         });
 
