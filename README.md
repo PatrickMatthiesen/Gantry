@@ -59,7 +59,7 @@ If your version lacks the `update` command, rerun the installer for your platfor
 - Inspect [inventory and connectivity](docs/diagnostics.md), [select targets](docs/selectors.md) and [troubleshoot SSH](docs/ssh.md).
 - Configure [elevation](docs/elevation.md) and [redaction](docs/redaction.md).
 - Use [host facts](docs/facts.md) and [render configuration files](docs/rendering.md).
-- Review [apply confirmation](docs/apply.md), [saved plans](docs/saved-plans.md) and [execution history](docs/history.md).
+- Review [interactive apply confirmation and CI deployments](docs/apply.md) and [execution history](docs/history.md).
 - Tune [connection concurrency](docs/scaling.md) and review [SSH connection reuse](docs/connection-reuse.md) and [large file comparisons](docs/file-comparison.md).
 
 ## Migrate an Ansible role

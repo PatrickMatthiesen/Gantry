@@ -39,7 +39,7 @@ internal static class ProjectLauncher
             {
                 // Terminal Ctrl+C reaches both processes. Keep the launcher alive to return the child's exit code.
                 var stopwatch = Stopwatch.StartNew();
-                var (exitCode, failure) = await TryLaunchAsync(solution, args, UsesSavedPlan(args), token);
+                var (exitCode, failure) = await TryLaunchAsync(solution, args, token);
                 if (failure is not null)
                 {
                     if (failure.Error is { } error)
@@ -98,21 +98,8 @@ internal static class ProjectLauncher
         return solution is null || !string.IsNullOrWhiteSpace(solution);
     }
 
-    private static bool UsesSavedPlan(string[] args)
-    {
-        var option = args[0] switch
-        {
-            "plan" => "--out",
-            "apply" => "--approved-plan",
-            _ => null
-        };
-        return option is not null && args.Skip(1).TakeWhile(argument => argument != "--").Any(argument =>
-            argument == option || argument.StartsWith(option + "=", StringComparison.Ordinal) ||
-            argument.StartsWith(option + ":", StringComparison.Ordinal));
-    }
-
     private static async Task<(int? ExitCode, LaunchFailure? Failure)> TryLaunchAsync(
-        string? solution, string[] args, bool usesSavedPlan, CancellationToken cancellationToken)
+        string? solution, string[] args, CancellationToken cancellationToken)
     {
         Process child;
         try
@@ -155,7 +142,7 @@ internal static class ProjectLauncher
                 return (null, new LaunchFailure(new Diagnostic("LAUNCHER_HOST_MISSING", DiagnosticSeverity.Error,
                     "The declared solution host does not exist."), $"Host '{host.Declared}' does not exist."));
 
-            var (assembly, failure) = await PrepareAssemblyAsync(host.FullPath, solutionDirectory, usesSavedPlan, cancellationToken);
+            var (assembly, failure) = await PrepareAssemblyAsync(host.FullPath, solutionDirectory, cancellationToken);
             if (assembly is null)
                 return (null, failure);
 
@@ -200,7 +187,7 @@ internal static class ProjectLauncher
     }
 
     private static async Task<(string? Assembly, LaunchFailure? Failure)> PrepareAssemblyAsync(
-        string project, string solutionDirectory, bool usesSavedPlan, CancellationToken cancellationToken)
+        string project, string solutionDirectory, CancellationToken cancellationToken)
     {
         var directory = Path.GetDirectoryName(project)!;
         var fileBased = HasExtension(project, ".cs");
@@ -216,7 +203,7 @@ internal static class ProjectLauncher
         var cached = ReadCache(cachePath);
         var sameProject = cached is { Assembly.Length: > 0, Inputs: not null } &&
             PathComparer.Equals(cached.Project, project);
-        var metadata = !usesSavedPlan && sameProject && cached!.Inputs.SequenceEqual(inputs) ? cached : null;
+        var metadata = sameProject && cached!.Inputs.SequenceEqual(inputs) ? cached : null;
         if (metadata is null)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -229,8 +216,7 @@ internal static class ProjectLauncher
         var assembly = metadata.Assembly;
         var lastBuild = File.GetLastWriteTimeUtc(assembly);
         var cachedBuildInvalid = sameProject && (cached!.NeedsBuild || metadata != cached);
-        // A reviewed plan must use current compiled inputs, including custom imports and project references.
-        var needsBuild = usesSavedPlan || cachedBuildInvalid ||
+        var needsBuild = cachedBuildInvalid ||
             !File.Exists(assembly) ||
             inputs.Any(input => input.LastWriteTicks > lastBuild.Ticks) ||
             (fileBased
@@ -241,7 +227,7 @@ internal static class ProjectLauncher
             cancellationToken.ThrowIfCancellationRequested();
             // A failed build can leave a new DLL without all of its dependencies.
             WriteCache(cachePath, metadata with { NeedsBuild = true, Sources = sources });
-            if (await BuildAsync(project, directory, fileBased, usesSavedPlan || cachedBuildInvalid) is { } failure)
+            if (await BuildAsync(project, directory, fileBased, cachedBuildInvalid) is { } failure)
                 return (null, failure);
             if (!File.Exists(assembly))
                 return (null, new LaunchFailure(BuildFailed,

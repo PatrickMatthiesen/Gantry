@@ -720,7 +720,7 @@ const previewGuides = {
   facts:['Host facts','server','Read the target architecture, memory and operating system as typed values.'],
   rendering:['Render configuration','folder','Render with C#, Liquid or Jinja2 and pass the result to WriteFile.'],
   elevation:['Scoped Linux identity','users','Run a named session as root or as a specific Linux account.'],
-  review:['Review and approve deployments','check','Use interactive approval or review a saved plan in CI.'],
+  review:['Review and approve deployments','check','Confirm an interactive apply or require approval in CI.'],
   history:['Execution history','book','Write sanitized plan and apply records to local files or HTTPS log endpoints.'],
   performance:['Performance and scaling','layers','Tune connection and step concurrency and see when Gantry reuses connections.'],
   templates:['Project templates and agent skills','recipe','Compose project templates and opt in to bundled migration and testing skills.']
@@ -916,7 +916,7 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>Import <code>Gantry.Core.Dsl</code> and <code>Gantry.Core.Ir</code>. Operations return references to results. Use <code>scope.Compute</code> to read them in a later step.</p>
       <h2>Resolve configuration</h2><p>Later layers override earlier values. Use <code>gantry check example --explain</code> to locate the source of each input.</p>
       ${table(['Layer','Example file'],[['Solution defaults','gantry.solution.yaml'],['Environment','environments/dev.yaml'],['Project','projects/example/config.yaml'],['Project environment','projects/example/envs/dev.yaml']])}
-      <h2>Check, plan and apply</h2><p>Check validates the pipeline and inventory locally. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. In v0.4.0, apply proceeds after a successful preflight without a prompt. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
+      <h2>Check, plan and apply</h2><p>Check validates the pipeline and inventory locally. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. In v0.4.0, apply proceeds after a successful preflight without a prompt. Preview builds prompt on an interactive terminal when you omit <code>--yes</code>. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
     compatibility: () => `<h2>Controllers and targets</h2><p>Standalone installers cover Linux x64, macOS arm64 and Windows x64 controllers. Building the generated host requires the .NET 11 SDK. Gantry targets Linux and Windows.</p>
       ${table(['Transport','Linux target','Windows target'],[['SSH','POSIX sh','pwsh and SFTP'],['WinRM','Unsupported','Windows PowerShell over HTTPS']])}
       <p>SSH is the default transport. Register <code>Gantry.Transport.WinRm</code> for direct Windows connections. WinRM requires an HTTPS listener and limits individual file transfers to 47 MiB.</p>
@@ -951,7 +951,7 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
 }`)}
       <h2>3. Verify one host</h2><p>Set the address, IP, hostname and example JSON. Configure the SSH identity and pin the server fingerprint obtained through a trusted channel. Confirm the login account can use sudo for this deployment. Check the target group, file diff and service action before applying.</p>
       ${shell('gantry check web --env dev --explain\ngantry plan web --env dev --target web-01')}
-      <p>Review the target before running <code>gantry apply web --env dev --target web-01</code>. Version 0.4.0 starts applying after its preflight. The preview <a href="#review">prompts for approval</a>. Run a second plan to check the file and service before migrating more hosts.</p>
+      <p>Review the target before running <code>gantry apply web --env dev --target web-01</code>. Version 0.4.0 starts applying after its preflight. With a preview build, run this command in an interactive terminal to <a href="#review">confirm the apply</a>. Run a second plan to check the file and service before migrating more hosts.</p>
       ${guideLinks('recipes','templates','rendering')}`,
     preview: () => `<p>Build the CLI from source and reference matching Gantry packages in your controller host. The released installer in <a href="#quickstart">Quick start</a> installs v0.4.0. In preview-generated projects, the starter pipeline selects the project group, and new environments default to an unprivileged SSH login.</p>
       <p>The <a href="#operations">operation reference</a> labels APIs introduced after v0.4.0. Use the same search to find commands, flags, and C# operation names.</p>
@@ -1104,23 +1104,16 @@ scope.WriteFile(scope.Platform.Linux("/etc/app/config.json"), content,
       <p>Both blocks close their scoped connection and resume the previous session when they end. The optional <code>shell</code>, <code>init</code>, and <code>onFailure</code> control shell type, setup and recovery within that identity. <code>show</code> lists <code>elevatedSession</code> or <code>runAsSession</code> with <code>runAsUser</code> for the named account.</p>
       <p>Keep reboots outside these sessions. Validation rejects Windows, nested scopes beyond the enclosing cohort, explicit service stop and restore operations, and service ensures that stop a service or change its systemd user or working directory.</p>
       ${guideLinks('diagnostics','selectors')}`,
-    review: () => `<h2>Approve an interactive apply</h2>
+    review: () => `<h2>Interactive apply confirmation</h2>
       ${shell('gantry apply deploy --env prod --target web-01')}
-      <p>The preview apply displays the environment, selected hosts, proposed changes, deferred steps, and available file diffs. Enter <code>y</code> to proceed or press Enter to decline before writes. An unattended or JSON apply requires <code>--yes</code>. Protected environments require explicit <code>--env</code>.</p>
-      <h2>Review a saved plan in CI</h2>
-      ${shell(`gantry plan deploy --env prod --target 'web-*' --out reviewed-plan.json --json > preflight.ndjson`)}
-      <ol>
-        <li>Pin the checkout, SDK, dependencies and deployment settings. Use reproducible builds because the CLI rebuilds the host in both jobs.</li>
-        <li>Publish the artifact and displayed preflight only after plan succeeds. A failed plan can leave a previous artifact at the same path.</li>
-        <li>Require approval of the preflight and its associated commit and deployment environment. The protected apply job must download the artifact from that same plan run. Pass the same pipeline, explicit environment and target filter.</li>
-      </ol>
-      <p>Saving a plan requires secret resolution. <code>--out</code> rejects <code>--skip-secrets</code> and plans with deferred steps. Use interactive confirmation when the pipeline has to evaluate steps after mutation. Gantry requires readable host binaries and managed dependencies selected outside the shared framework. If those inputs are unavailable, including for a bundled host, the saved-plan command fails before preflight.</p>
-      <p>Run this command only in the approved job. The host can execute code before the comparison, so use a trusted checkout.</p>
-      ${shell(`gantry apply deploy --env prod --target 'web-*' --approved-plan reviewed-plan.json --yes --json`)}
-      <h2>What a matching artifact verifies</h2>
-      <p>Gantry compares the artifact with the current host build, loaded solution and inventory files, pipeline, explicit environment, effective target identities and filter. Gantry runs a fresh preflight and checks the ordered steps per target, dispositions and fingerprints of sanitized observations. A mismatch blocks apply even with <code>--yes</code>. Generate and approve a new plan on drift.</p>
-      <p>The artifact is unsigned and records no reviewer identity. It stores sanitized labels, dispositions, and fingerprints. It excludes executable instructions, command bodies, diffs, inventory values and resolved secrets. Protect both the artifact and the plan shown to the reviewer. Someone who can replace both can substitute a plan. The host still executes its current pipeline, so use a trusted checkout.</p>
-      <p>Preflight fingerprints cover what Gantry reports. Redacted or truncated diffs, binary contents, secret rotation and external dependencies can change without altering those observations. Approval does not lock the targets. Apply reevaluates state while it executes.</p>
+      <p>Preview builds display the environment, selected hosts, proposed changes, deferred steps and available file diffs before prompting. Enter <code>y</code> to proceed or press Enter to decline before writes. In v0.4.0, apply proceeds after a successful preflight without a prompt. Protected environments require an explicit <code>--env</code>.</p>
+      <h2>Approve deployments in CI</h2>
+      <p>Run both jobs against the same trusted commit because Gantry builds and runs the solution's C# host on the controller. Use the same pipeline, explicit environment and target filter. In the review job, run <code>plan</code> and give reviewers the successful plan output, commit SHA and deployment environment. <code>--json</code> emits newline-delimited JSON.</p>
+      ${shell(`gantry plan deploy --env prod --target 'web-*' --json`)}
+      <p>Require CI approval before the protected apply job runs. Check out the approved commit SHA in that job. Preview builds require <code>--yes</code> for noninteractive apply or apply with <code>--json</code>.</p>
+      ${shell(`gantry apply deploy --env prod --target 'web-*' --yes --json`)}
+      <p>Apply runs a fresh preflight and stops if it fails. Gantry does not compare the result with the earlier plan. If a target changes after review, <code>--yes</code> allows apply to proceed with the new changes.</p>
+      <h2>Engine integration</h2>
       <p>Embedded callers can set <code>EngineRequest.ApproveApplyAsync</code>. The built-in engine awaits it once after successful preflight and reports <code>APPLY_DECLINED</code> if it returns false. Custom engines can declare <code>IGantryEngine.SupportsApplyApproval</code> when they implement the contract.</p>
       <h2>Redact configuration before sharing</h2>
       ${shell(`gantry show deploy --redact
@@ -1150,7 +1143,7 @@ gantry plan deploy --env dev --history-splunk https://splunk.example.com:8088/se
       <h2>Reuse eligible connections during one apply</h2>
       <p>With <code>gantry apply --yes</code>, default SSH can reuse the connection authenticated during its internal preflight. It rechecks the login, route, host key pins and configured identity keys and starts a fresh shell. Globally elevated SSH targets and scoped identity sessions open separate connections for each phase. Windows SFTP opens a new connection.</p>
       <p>When the same registered <code>WinRmTargetTransport</code> instance handles a target in both phases, apply can reuse preflight's HTTP connection pool. WinRM checks the HTTPS endpoint, credentials, authentication scheme and certificate pin again. A change creates a new pool. Apply starts a new WSMan shell and PowerShell interpreter. Child sessions and file channels open their own connections.</p>
-      <p>A standalone plan closes its connections at completion. An apply that pauses for approval or validates a saved plan closes preflight connections before approval. An unsuccessful or cancelled preflight releases the retained connections. Reboot uses a fresh connection, and Gantry never replays apply writes after a transport failure.</p>
+      <p>A standalone plan closes its connections at completion. An apply that pauses for approval closes preflight connections before approval. An unsuccessful or cancelled preflight releases the retained connections. Reboot uses a fresh connection, and Gantry never replays apply writes after a transport failure.</p>
       <h2>Reduce transfer and target selection work</h2>
       <p>Linux SSH batches base64 upload lines. For ordinary writes of at least 512 KiB, Gantry can request a target-side SHA-256 digest when the transport supports it. A match avoids downloading the current file. A mismatch can require a full read for the plan diff. Transforms, secret comparison, and small files use their existing read paths.</p>
       ${table(['Controlled check','Before','After'],[

@@ -20,7 +20,7 @@ public sealed partial class SolutionLoader
 
     private static void LoadProjects(Dictionary<string, EnvironmentConfig> projects,
         IReadOnlyList<string> folders, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
-        ProxySettings environmentProxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
+        ProxySettings environmentProxies, TargetDefaults defaults)
     {
         // Use the inventory filename as a safe path segment, even when YAML provides a display name.
         var inventory = Path.GetFileName(source.File) == "env.yaml"
@@ -37,7 +37,7 @@ public sealed partial class SolutionLoader
             if (!hasConfig && !hasOverlay)
                 continue;
 
-            var project = new ProjectLayers(environment, source, environmentProxies, defaults, recordInputDigest);
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
             if (hasConfig)
                 project.LoadConfig(config, ConfigLayer.Project);
             if (hasOverlay)
@@ -48,7 +48,7 @@ public sealed partial class SolutionLoader
 
     private static void LoadLegacyProjects(Dictionary<string, EnvironmentConfig> projects,
         string directory, string realRoot, EnvironmentConfig environment, EnvironmentSource source,
-        ProxySettings environmentProxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
+        ProxySettings environmentProxies, TargetDefaults defaults)
     {
         foreach (var folder in Directory.GetDirectories(directory).Order(StringComparer.Ordinal))
         {
@@ -70,7 +70,7 @@ public sealed partial class SolutionLoader
             if (!hasConfig && !hasHosts && directFiles.Length == 0)
                 continue;
 
-            var project = new ProjectLayers(environment, source, environmentProxies, defaults, recordInputDigest);
+            var project = new ProjectLayers(environment, source, environmentProxies, defaults);
             if (hasConfig)
                 project.LoadConfig(config, ConfigLayer.Project);
             foreach (var file in directFiles)
@@ -96,15 +96,13 @@ public sealed partial class SolutionLoader
         private IReadOnlyList<TargetSchemaRule> _targetSchemas;
         private readonly Dictionary<string, TargetHost> _targets;
         private readonly Dictionary<string, ConfigOrigin> _targetOrigins;
-        private readonly Action<string, string>? _recordInputDigest;
 
         public ProjectLayers(EnvironmentConfig environment, EnvironmentSource source,
-            ProxySettings proxies, TargetDefaults defaults, Action<string, string>? recordInputDigest)
+            ProxySettings proxies, TargetDefaults defaults)
         {
             _environment = environment;
             _source = source;
             _defaults = defaults;
-            _recordInputDigest = recordInputDigest;
             _inputs.Merge(environment.Inputs, environment.InputOrigins);
             _proxies = new ProxySettings(proxies);
             _targetSchemas = environment.TargetSchemas;
@@ -131,7 +129,7 @@ public sealed partial class SolutionLoader
             foreach (var entry in entries)
                 MergeTarget(_targets, _targetOrigins, entry, file, layer, _defaults);
             return true;
-        }, _recordInputDigest);
+        });
 
         public void LoadHost(string path, string realRoot)
         {
@@ -141,7 +139,7 @@ public sealed partial class SolutionLoader
                 MergeTarget(_targets, _targetOrigins, root, file, ConfigLayer.Target, _defaults,
                     Path.GetFileNameWithoutExtension(file));
                 return true;
-            }, _recordInputDigest);
+            });
         }
 
         public EnvironmentConfig Resolve()

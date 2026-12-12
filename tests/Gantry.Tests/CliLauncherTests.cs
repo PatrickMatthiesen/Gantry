@@ -54,55 +54,6 @@ public sealed class CliLauncherTests
         Assert.Contains("LauncherTestBuildError", failedBuild.Error);
     }
 
-    [Fact]
-    public async Task ReviewedPlansBindToTheActualLaunchedBuild()
-    {
-        using var consumer = new Consumer();
-        consumer.WriteEnvironment("first");
-        var artifact = Path.Combine(consumer.Root, "review.json");
-        var marker = Path.Combine(consumer.Root, "apply-wrote");
-        var source = $$"""
-            using Gantry.Core.Dsl;
-            using Gantry.Core.Ir;
-            using Gantry.Core.Model;
-            using Gantry.Engine.Testing;
-            using Gantry.Host;
-
-            var transport = new InMemoryTargetTransport();
-            var target = transport.AddHost(new TargetHost("linux", "linux.example", TargetOs.Linux));
-            target.BeforeFilePublication = (_, _) =>
-            {
-                File.WriteAllText({{JsonSerializer.Serialize(marker)}}, "published");
-                return ValueTask.CompletedTask;
-            };
-            return await GantryHost.CreateBuilder(args)
-                .DisableDefaultSshTransport()
-                .AddTargetTransport(_ => transport)
-                .AddPipeline("my-pipeline", () => PipelineBuilder.Build("my-pipeline", pipeline =>
-                    pipeline.Scope(new AllTargets(), scope =>
-                        scope.WriteFile(scope.Platform.Linux("/test.conf"), "desired\n"u8.ToArray(), name: "Write config"))))
-                .RunAsync();
-            """;
-        File.WriteAllText(consumer.ProgramPath, source);
-        var saved = await consumer.RunAsync(["plan", "my-pipeline", "--json", "--env", "dev", "--out", artifact]);
-        Assert.True(saved.ExitCode == 0, saved.Output + saved.Error);
-        Assert.False(File.Exists(marker));
-
-        string[] apply = ["apply", "my-pipeline", "--json", "--env", "dev", "--approved-plan", artifact, "--yes"];
-        var matching = await consumer.RunAsync(apply);
-        Assert.True(matching.ExitCode == 0, matching.Output + matching.Error);
-        Assert.Equal("published", File.ReadAllText(marker));
-        File.Delete(marker);
-
-        var timestamp = File.GetLastWriteTimeUtc(consumer.ProgramPath);
-        File.WriteAllText(consumer.ProgramPath, source.Replace("desired", "changed", StringComparison.Ordinal));
-        File.SetLastWriteTimeUtc(consumer.ProgramPath, timestamp);
-
-        var drift = await consumer.RunAsync(apply);
-        AssertLauncherFailure(drift, "apply", "PLAN_ARTIFACT_CONTEXT_MISMATCH");
-        Assert.False(File.Exists(marker));
-    }
-
     [Theory]
     [InlineData("--json")]
     [InlineData("--json=true")]

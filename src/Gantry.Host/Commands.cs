@@ -82,10 +82,6 @@ internal sealed class PlanOptions : ExecutionOptions
 {
     [CommandOption("--skip-secrets")]
     public bool SkipSecrets { get; init; }
-
-    [CommandOption("--out <PATH>")]
-    [System.ComponentModel.Description("Save a redacted plan artifact for later approval. Requires --env.")]
-    public string? Out { get; init; }
 }
 
 internal sealed class ApplyOptions : ExecutionOptions
@@ -93,10 +89,6 @@ internal sealed class ApplyOptions : ExecutionOptions
     [CommandOption("--yes")]
     [System.ComponentModel.Description("Approve apply without an interactive prompt.")]
     public bool Yes { get; init; }
-
-    [CommandOption("--approved-plan <PATH>")]
-    [System.ComponentModel.Description("Require fresh preflight to match a saved plan. Requires --env and separate confirmation.")]
-    public string? ApprovedPlan { get; init; }
 }
 
 internal sealed class CheckCommand : AsyncCommand<CheckOptions>
@@ -206,19 +198,9 @@ internal sealed class CommandRuntime(
                 return RenderFailure(new Diagnostic("CHECK_REDACT_REQUIRES_EXPLAIN", DiagnosticSeverity.Error,
                     "--redact requires --explain when checking a pipeline."));
 
-            var planOutput = (settings as PlanOptions)?.Out;
-            var approvedPlanPath = (settings as ApplyOptions)?.ApprovedPlan;
-            var usesSavedPlan = planOutput is not null || approvedPlanPath is not null;
-            if (usesSavedPlan && string.IsNullOrWhiteSpace(settings.Environment))
-                throw SavedPlan.Error("PLAN_ARTIFACT_ENV_REQUIRED", "Saved plan commands require an explicit --env <name>.");
-            if (planOutput is not null && settings is PlanOptions { SkipSecrets: true })
-                throw SavedPlan.Error("PLAN_ARTIFACT_SKIP_SECRETS", "--out requires secret resolution. Omit --skip-secrets.");
-
-            var approvedPlan = approvedPlanPath is null ? null : SavedPlan.Read(approvedPlanPath);
             var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
             solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
-            var planInputs = usesSavedPlan ? new SavedPlanInputs(solutionPath) : null;
-            var solution = _loader.Load(solutionPath, planInputs is null ? null : planInputs.RecordYaml);
+            var solution = _loader.Load(solutionPath);
             if (settings is CheckOptions { All: true })
             {
                 var entries = await CheckAllAsync(solution, solutionPath, settings.Environment, cancellationToken);
@@ -279,34 +261,14 @@ internal sealed class CommandRuntime(
 
             var skipSecrets = settings is PlanOptions { SkipSecrets: true };
             var engine = factory.Create(request.Environment, skipSecrets);
-            if (approvedPlan is not null && !engine.SupportsApplyApproval)
-                throw SavedPlan.Error("PLAN_ARTIFACT_APPROVAL_UNSUPPORTED",
-                    "This engine cannot validate an approved plan before apply.");
-
-            var planContext = planInputs?.Bind(pipelineName, registration, request, engine, _loader.ProjectEntries(solution),
-                solution.Host, cancellationToken);
-            if (approvedPlan is not null)
-                approvedPlan.ValidateContext(planContext!);
 
             switch (phase)
             {
                 case ExecutionPhase.Check:
                     return Render(await engine.CheckAsync(request, cancellationToken));
                 case ExecutionPhase.Plan:
-                    var plan = await engine.PlanAsync(request, progress, cancellationToken);
-                    if (planOutput is not null && plan.Succeeded)
-                    {
-                        try
-                        {
-                            SavedPlan.Capture(planContext!, plan).Write(planOutput, cancellationToken);
-                        }
-                        catch (CliDiagnosticException exception)
-                        {
-                            plan = plan with { Diagnostics = [.. plan.Diagnostics, exception.Diagnostic] };
-                        }
-                    }
-                    return RenderPlan(plan);
-                case ExecutionPhase.Apply when settings is ApplyOptions apply && (!apply.Yes || approvedPlan is not null):
+                    return RenderPlan(await engine.PlanAsync(request, progress, cancellationToken));
+                case ExecutionPhase.Apply when settings is ApplyOptions { Yes: false }:
                     if (!engine.SupportsApplyApproval)
                         return RenderFailure(new Diagnostic("APPLY_CONFIRMATION_UNSUPPORTED", DiagnosticSeverity.Error,
                             "This engine requires --yes because it does not support interactive apply approval."));
@@ -318,9 +280,6 @@ internal sealed class CommandRuntime(
                         {
                             if (!plan.Succeeded)
                                 return false;
-                            approvedPlan?.ValidatePreflight(plan);
-                            if (apply.Yes)
-                                return approved = true;
                             terminal.RenderApplyPreflight(plan, stopwatch.Elapsed);
                             approved = await console.ConfirmAsync("Apply this plan?", defaultValue: false, token);
                             return approved;

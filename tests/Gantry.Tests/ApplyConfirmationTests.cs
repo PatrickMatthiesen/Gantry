@@ -67,36 +67,6 @@ public sealed class ApplyConfirmationTests : IDisposable
     }
 
     [Theory]
-    [InlineData("y", 0)]
-    [InlineData("n", 1)]
-    public async Task MatchingSavedPlanStillRequiresInteractiveConfirmation(string answer, int expectedExit)
-    {
-        var artifact = Path.Combine(_directory.FullName, "approved.json");
-        using var output = new StringWriter();
-        var console = new ScriptedConsole(output, interactive: true, answer, onFirstRead: () =>
-        {
-            Assert.Equal(2, _target.Sessions.Count);
-            Assert.Equal("old configuration\n"u8.ToArray(), _target.Files[ConfigPath]);
-        });
-
-        var planned = await Builder("plan", "--out", artifact).RunAsync(console, output);
-        Assert.True(planned == 0, output.ToString());
-        var applied = await Builder("apply", "--approved-plan", artifact).RunAsync(console, output);
-
-        Assert.Equal(expectedExit, applied);
-        Assert.True(console.ReadCount > 0);
-        Assert.Equal(expectedExit == 0 ? "new configuration\n"u8.ToArray() : "old configuration\n"u8.ToArray(),
-            _target.Files[ConfigPath]);
-
-        GantryHostBuilder Builder(string phase, string option, string path) =>
-            GantryHost.CreateBuilder([phase, "configure", "--solution", _manifest, "--env", "dev", "--target", "selected", option, path])
-                .DisableDefaultSshTransport()
-                .AddTargetTransport(_ => _transport)
-                .AddPipeline("configure", () => PipelineBuilder.Build("configure", pipeline =>
-                    pipeline.WriteFile(pipeline.Platform.Linux(ConfigPath), "new configuration\n"u8.ToArray(), name: "Write config")));
-    }
-
-    [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     public async Task ApplyRequiresYesForNoninteractiveAndJsonRuns(bool interactive, bool json)
