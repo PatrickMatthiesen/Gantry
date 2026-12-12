@@ -84,10 +84,14 @@ public sealed class PersistentShellChannel : IAsyncDisposable
             {
                 if (Shell == ShellKind.Sh && input is { } shPayload)
                 {
-                    var delimiter = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal) + 1;
-                    await WriteAsync(script[..delimiter], token).ConfigureAwait(false);
+                    var delimiterLine = script.IndexOf("\n" + ShellProtocol.PayloadDelimiter(nonce) + "\n", StringComparison.Ordinal);
+                    if (delimiterLine < 0)
+                        throw new InvalidDataException("The generated SSH shell script is missing its payload delimiter.");
+
+                    var payloadOffset = delimiterLine + 1;
+                    await WriteAsync(script[..payloadOffset], token).ConfigureAwait(false);
                     await WriteEncodedAsync(shPayload, chunkSize: 57, lineBreaks: true, token).ConfigureAwait(false);
-                    await WriteAsync(script[delimiter..], token).ConfigureAwait(false);
+                    await WriteAsync(script[payloadOffset..], token).ConfigureAwait(false);
                 }
                 else
                     await WriteAsync(script, token).ConfigureAwait(false);

@@ -112,6 +112,26 @@ public sealed class TransportSshTests
         Assert.Contains("eval 'printf", stream.LastCommand, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinuxShellFrameUsesLfAndPreservesCallerLineEndings(bool input)
+    {
+        const string nonce = "nonce";
+        var command = new ShellCommand("before\r\nafter", new Dictionary<string, string> { ["VALUE"] = "first\r\nsecond" });
+
+        var frame = ShellProtocol.Build(ShellKind.Sh, command, "/path\r\nname", nonce, input);
+
+        Assert.StartsWith("{\n", frame, StringComparison.Ordinal);
+        Assert.Contains("cd -- '/path\r\nname' || exit $?\n", frame, StringComparison.Ordinal);
+        Assert.Contains("export VALUE='first\r\nsecond' || exit $?\n", frame, StringComparison.Ordinal);
+        Assert.Contains("eval 'before\r\nafter'\n", frame, StringComparison.Ordinal);
+        Assert.Equal(3, frame.Count(character => character == '\r'));
+        Assert.EndsWith("}\n", frame, StringComparison.Ordinal);
+        if (input)
+            Assert.Contains($"\n{ShellProtocol.PayloadDelimiter(nonce)}\n", frame, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ShellQuotesPowerShellEnvironmentAndWorkingDirectory()
     {
