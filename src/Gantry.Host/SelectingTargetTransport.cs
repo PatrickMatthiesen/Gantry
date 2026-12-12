@@ -13,7 +13,7 @@ internal sealed class SelectingTargetTransport(
     public async ValueTask<PreflightTargetSession> OpenPreflightSessionAsync(TargetHost target, CancellationToken cancellationToken)
     {
         var selected = Select(target, cancellationToken, out var useFallback);
-        return useFallback && selected is IPreflightTargetTransport reusable
+        return selected is IPreflightTargetTransport reusable && (useFallback || reusable.SupportsReuseWhenSelected)
             ? await reusable.OpenPreflightSessionAsync(target, cancellationToken).ConfigureAwait(false)
             : new(await selected.OpenSessionAsync(target, cancellationToken).ConfigureAwait(false));
     }
@@ -22,7 +22,7 @@ internal sealed class SelectingTargetTransport(
         CancellationToken cancellationToken)
     {
         var selected = Select(target, cancellationToken, out var useFallback);
-        if (useFallback && selected is IPreflightTargetTransport reusable)
+        if (selected is IPreflightTargetTransport reusable && (useFallback || reusable.SupportsReuseWhenSelected))
             return await reusable.OpenApplySessionAsync(target, connection, cancellationToken).ConfigureAwait(false);
 
         await connection.DisposeAsync().ConfigureAwait(false);

@@ -21,10 +21,10 @@ public enum WinRmAuthentication
 }
 
 /// <summary>Direct Windows WinRM transport over HTTPS on port 5986.</summary>
-public sealed class WinRmTargetTransport : ITargetTransport
+public sealed partial class WinRmTargetTransport : IPreflightTargetTransport
 {
     private readonly Func<TargetHost, Uri> _endpoint;
-    private readonly Func<TargetHost, Uri, Func<HttpMessageHandler>> _resolveHandler;
+    private readonly Func<TargetHost, Uri, (Func<HttpMessageHandler> CreateHandler, ConnectionBinding? Binding)> _resolveHandler;
 
     /// <summary>The selectors run once per root session, and their values remain fixed across child sessions and reboot replacements.</summary>
     public WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
@@ -51,8 +51,9 @@ public sealed class WinRmTargetTransport : ITargetTransport
             // Every channel and reboot replacement retains the identity and TLS policy
             // selected when the root session opened. A new root resolves them again.
             var credential = SnapshotCredential(credentials(target), authentication);
-            var pin = certificateSha256?.Invoke(target);
-            return () => wrapHandler(CreateHandler(uri, credential, authentication, pin));
+            var pin = NormalizeCertificatePin(certificateSha256?.Invoke(target));
+            return (() => wrapHandler(CreateHandler(uri, credential, authentication, pin)),
+                new ConnectionBinding(uri, credential, authentication, pin));
         };
     }
 
@@ -61,7 +62,7 @@ public sealed class WinRmTargetTransport : ITargetTransport
         ArgumentNullException.ThrowIfNull(endpoint);
         ArgumentNullException.ThrowIfNull(handler);
         _endpoint = endpoint;
-        _resolveHandler = (target, _) => () => handler(target);
+        _resolveHandler = (target, _) => (() => handler(target), null);
     }
 
     private static NetworkCredential SnapshotCredential(NetworkCredential credentials, WinRmAuthentication authentication)
@@ -93,14 +94,8 @@ public sealed class WinRmTargetTransport : ITargetTransport
         if (OperatingSystem.IsLinux() && (authentication is WinRmAuthentication.Integrated or WinRmAuthentication.Ntlm or WinRmAuthentication.Negotiate))
             AppContext.SetSwitch("System.Net.Security.UseManagedNtlm", true);
 
-        byte[]? pin = null;
-        if (certificateSha256 is not null)
-        {
-            var hex = certificateSha256.Replace(":", "", StringComparison.Ordinal);
-            if (hex.Length != 64 || !hex.All(Uri.IsHexDigit))
-                throw new ArgumentException("WinRM certificate pin must be a SHA-256 hexadecimal digest.", nameof(certificateSha256));
-            pin = Convert.FromHexString(hex);
-        }
+        var normalizedPin = NormalizeCertificatePin(certificateSha256);
+        var pin = normalizedPin is null ? null : Convert.FromHexString(normalizedPin);
 
         var cache = new CredentialCache();
         cache.Add(endpoint, scheme, credential);
@@ -122,6 +117,16 @@ public sealed class WinRmTargetTransport : ITargetTransport
                 ValidatePinnedCertificate(certificate, chain, errors, pin);
 
         return handler;
+    }
+
+    private static string? NormalizeCertificatePin(string? certificateSha256)
+    {
+        if (certificateSha256 is null)
+            return null;
+        var hex = certificateSha256.Replace(":", "", StringComparison.Ordinal);
+        if (hex.Length != 64 || !hex.All(Uri.IsHexDigit))
+            throw new ArgumentException("WinRM certificate pin must be a SHA-256 hexadecimal digest.", nameof(certificateSha256));
+        return hex.ToUpperInvariant();
     }
 
     // CredentialCache alone matches URI directory prefixes. Restrict the
@@ -160,7 +165,11 @@ public sealed class WinRmTargetTransport : ITargetTransport
             throw new NotSupportedException("WinRM requires an HTTPS endpoint on port 5986 without URL credentials, query or fragment.");
     }
 
-    public async ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default)
+    public async ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default) =>
+        (await OpenSessionCoreAsync(target, cancellationToken).ConfigureAwait(false)).Session;
+
+    private async ValueTask<PreflightTargetSession> OpenSessionCoreAsync(TargetHost target, CancellationToken cancellationToken,
+        bool retainConnection = false, IAsyncDisposable? previous = null)
     {
         ArgumentNullException.ThrowIfNull(target);
         cancellationToken.ThrowIfCancellationRequested();
@@ -173,7 +182,8 @@ public sealed class WinRmTargetTransport : ITargetTransport
         ValidateEndpoint(endpoint);
 
         Func<HttpMessageHandler> createHandler;
-        try { createHandler = _resolveHandler(target, endpoint); }
+        ConnectionBinding? binding;
+        try { (createHandler, binding) = _resolveHandler(target, endpoint); }
         catch (Exception) { throw new IOException("Could not configure WinRM authentication or TLS."); }
 
         HttpClient CreateClient()
@@ -184,11 +194,19 @@ public sealed class WinRmTargetTransport : ITargetTransport
             return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
         }
 
-        // Reboot reconnects to this validated endpoint without resolving the target again.
-        async ValueTask<ITargetSession> OpenResolvedSessionAsync(CancellationToken token)
+        // Reboot always opens a new connection using the same resolved settings.
+        ValueTask<ITargetSession> ReopenAsync(CancellationToken token) => OpenResolvedSessionAsync(token);
+
+        async ValueTask<ITargetSession> OpenResolvedSessionAsync(CancellationToken token,
+            IAsyncDisposable? handoff = null, WinRmPreflightConnection? retain = null)
         {
             token.ThrowIfCancellationRequested();
-            var session = new WinRmTargetSession(target, endpoint, CreateClient, OpenResolvedSessionAsync);
+            var client = handoff is WinRmPreflightConnection winrm ? winrm.Take(this, binding) : null;
+            if (handoff is not null)
+                await handoff.DisposeAsync().ConfigureAwait(false);
+
+            var session = new WinRmTargetSession(target, endpoint, CreateClient, ReopenAsync,
+                rootClient: client, retainRootClient: retain is null ? null : retain.TryRetain);
             try
             {
                 await session.InitializeAsync(token).ConfigureAwait(false);
@@ -201,6 +219,8 @@ public sealed class WinRmTargetTransport : ITargetTransport
             }
         }
 
-        return await OpenResolvedSessionAsync(cancellationToken).ConfigureAwait(false);
+        var connection = retainConnection && binding is not null ? new WinRmPreflightConnection(this, binding) : null;
+        var session = await OpenResolvedSessionAsync(cancellationToken, previous, connection).ConfigureAwait(false);
+        return new(session, connection);
     }
 }
