@@ -87,7 +87,7 @@ internal sealed class PlanOptions : ExecutionOptions
 internal sealed class ApplyOptions : ExecutionOptions
 {
     [CommandOption("--yes")]
-    [System.ComponentModel.Description("Approve apply without an interactive prompt.")]
+    [System.ComponentModel.Description("Skip confirmation after preflight. Required with --json or without an interactive terminal.")]
     public bool Yes { get; init; }
 }
 
@@ -188,9 +188,9 @@ internal sealed class CommandRuntime(
             if (settings is CheckOptions { All: true } all)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                if (all.PipelineArgument is not null || all.Pipeline is not null || all.Target is not null || all.Explain)
+                if (all.PipelineArgument is not null || all.Pipeline is not null || all.Target is not null || all.Explain || all.Redact)
                     return RenderFailure(new Diagnostic("CHECK_ALL_CONFLICT", DiagnosticSeverity.Error,
-                        "--all cannot be combined with a pipeline argument, --pipeline, --target, or --explain.",
+                        "--all cannot be combined with a pipeline argument, --pipeline, --target, --explain, or --redact.",
                         Suggestion: "Remove those arguments to check all pipelines, or omit --all to check one pipeline."));
             }
 
