@@ -29,7 +29,7 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
             var loader = new SolutionLoader();
             var solution = loader.Load(path);
             var resolution = CliContextResolver.ResolveEnvironment(solution, path, options.Environment,
-                Environment.GetEnvironmentVariable("GANTRY_ENV"), options.Target);
+                Environment.GetEnvironmentVariable("GANTRY_ENV"), options.Target, options.Project, redactTargetFilter: true);
             var environment = resolution.Environment;
             environmentName = environment.Name;
 
@@ -92,13 +92,9 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
         catch (CliDiagnosticException exception)
         {
             var diagnostic = exception.Diagnostic;
-            var message = diagnostic.Code switch
-            {
-                "TARGET_NO_MATCH" => "The target filter matches no targets in any environment.",
-                "TARGET_AMBIGUOUS" => "The target filter matches multiple environments. Pass --env <name>.",
-                "ENVIRONMENT_REQUIRED" => "Pass --env <name> to select an environment.",
-                _ => diagnostic.Message
-            };
+            var message = diagnostic.Code == "ENVIRONMENT_REQUIRED"
+                ? "Pass --env <name> to select an environment."
+                : diagnostic.Message;
             return Fail(diagnostic.Code, message, diagnostic.FilePath, diagnostic.Line);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or

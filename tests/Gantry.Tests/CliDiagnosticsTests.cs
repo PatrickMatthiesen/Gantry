@@ -9,6 +9,7 @@ using Xunit;
 
 namespace Gantry.Tests;
 
+[Collection(nameof(CliV02Tests))]
 public sealed class CliDiagnosticsTests
 {
     [Fact]
@@ -48,6 +49,74 @@ public sealed class CliDiagnosticsTests
         Assert.Contains("via gateway [pamProxy, gateway.invalid port 22]", result.Terminal);
         Assert.Equal("", result.Output);
         solution.AssertSafe(result);
+    }
+
+    [Theory]
+    [InlineData("inventory")]
+    [InlineData("doctor")]
+    public async Task TargetInfersEnvironmentWithinSelectedProject(string command)
+    {
+        using var solution = CreateProjectSelectionSolution();
+        solution.WriteIdentity();
+
+        var result = await solution.RunAsync(command, ["--project", "only-left", "--target", "shared-marker"], env: false);
+
+        Assert.Equal(0, result.ExitCode);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert.Equal("dev", json.RootElement.GetProperty("environment").GetString());
+        solution.AssertSafe(result);
+    }
+
+    [Theory]
+    [InlineData("inventory", true)]
+    [InlineData("doctor", false)]
+    public async Task AmbiguousTargetListsOnlyEnvironmentsMatchingSelectedProject(string command, bool json)
+    {
+        using var solution = CreateProjectSelectionSolution();
+        solution.Write("environments/stage.yaml", "targets: []");
+        solution.Write("projects/only-left/envs/stage.yaml", "targets: [{id: shared-marker, address: stage.invalid, os: linux}]");
+
+        var result = await solution.RunAsync(command, ["--project", "only-left", "--target", "shared-marker"], json: json, env: false);
+
+        Assert.Equal(1, result.ExitCode);
+        var report = json ? result.Output : result.Terminal;
+        Assert.Contains("TARGET_AMBIGUOUS", report);
+        Assert.Contains("matches multiple environments: dev, stage. Pass --env", report);
+        Assert.DoesNotContain("shared-marker", report);
+    }
+
+    [Theory]
+    [InlineData("only-left", "right.invalid")]
+    [InlineData("site", "shared.invalid")]
+    public async Task ProjectTargetInferenceIgnoresOtherViews(string project, string target)
+    {
+        using var solution = CreateProjectSelectionSolution();
+
+        var result = await solution.RunAsync("inventory", ["--project", project, "--target", target], env: false);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("TARGET_NO_MATCH", result.Output);
+        Assert.Contains("the selected project", result.Output);
+        Assert.DoesNotContain(target, result.Output);
+    }
+
+    [Theory]
+    [InlineData(null, 1, "prod", "TARGET_NO_MATCH")]
+    [InlineData("dev", 0, "dev", "STATIC_SCOPE")]
+    public async Task NamedEnvironmentTakesPrecedenceOverProjectTargetInference(string? environment, int exitCode,
+        string expectedEnvironment, string expectedCheck)
+    {
+        using var solution = CreateProjectSelectionSolution();
+        solution.Write("projects/only-left/envs/prod.yaml", "targets: []");
+        string[] envOption = environment is null ? [] : ["--env", environment];
+
+        var result = await solution.RunAsync("inventory", ["--project", "only-left", "--target", "shared-marker", .. envOption],
+            env: false, environmentVariable: "prod");
+
+        Assert.Equal(exitCode, result.ExitCode);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert.Equal(expectedEnvironment, json.RootElement.GetProperty("environment").GetString());
+        Assert.Contains(expectedCheck, result.Output);
     }
 
     [Fact]
@@ -99,7 +168,7 @@ public sealed class CliDiagnosticsTests
         if (target is not null)
             args.AddRange(["--target", target]);
 
-        var result = await solution.RunAsync("ping", [.. args], env: false);
+        var result = await solution.RunAsync("ping", [.. args], env: false, environmentVariable: "test");
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("PING_SELECTION_REQUIRED", result.Output);
@@ -193,18 +262,29 @@ public sealed class CliDiagnosticsTests
         Assert.Equal("", badArgs.Terminal);
     }
 
+    private static DiagnosticSolution CreateProjectSelectionSolution()
+    {
+        var solution = new DiagnosticSolution(environment: "dev", defaultEnvironment: "prod");
+        solution.Write("environments/prod.yaml", "targets: []");
+        solution.Write("projects/only-left/envs/dev.yaml", "targets: [{id: shared-marker, address: left.invalid, os: linux}]");
+        solution.Write("projects/only-right/envs/prod.yaml", "targets: [{id: shared-marker, address: right.invalid, os: linux}]");
+        return solution;
+    }
+
     private sealed class DiagnosticSolution : IDisposable
     {
         private const string IdentityName = "private-identity-file";
         private const string Pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        private readonly string _environment;
 
-        public DiagnosticSolution(string proxyPin = Pin)
+        public DiagnosticSolution(string proxyPin = Pin, string environment = "test", string? defaultEnvironment = null)
         {
+            _environment = environment;
             Root = Directory.CreateTempSubdirectory("gantry-diagnostics-").FullName;
             Write("gantry.solution.yaml", $$"""
                 name: diagnostics
                 host: host/gantry.cs
-                defaultEnvironment: test
+                defaultEnvironment: {{defaultEnvironment ?? environment}}
                 defaults:
                   sensitiveInput: private-input-value
                 sshProxies:
@@ -216,8 +296,8 @@ public sealed class CliDiagnosticsTests
                     identityKey: '{{Path.Combine(Root, IdentityName).Replace("'", "''", StringComparison.Ordinal)}}'
                 """);
             Write("host/gantry.cs", "#error This solution host must never be built.");
-            Write("environments/dev.yaml", """
-                name: test
+            Write("environments/dev.yaml", $$"""
+                name: {{environment}}
                 defaultProxy: gateway
                 secretProviders:
                   - id: fixture
@@ -259,7 +339,7 @@ public sealed class CliDiagnosticsTests
         }
 
         public async Task<CommandResult> RunAsync(string command, string[] options, bool json = true, bool env = true,
-            ITargetTransport? transport = null)
+            ITargetTransport? transport = null, string? environmentVariable = null)
         {
             using var terminal = new StringWriter();
             using var output = new StringWriter();
@@ -273,13 +353,23 @@ public sealed class CliDiagnosticsTests
             if (json)
                 args.Add("--json");
             if (env)
-                args.AddRange(["--env", "test"]);
-            var exitCode = transport is not null
-                ? await Program.RunWithConfigurationAsync([.. args],
-                    config => DiagnosticsCommands.Configure(config, [.. args], console, output, transport),
-                    console: console, jsonOutput: output)
-                : await ProjectLauncher.RunAsync([.. args], console: console, jsonOutput: output);
-            return new(exitCode, terminal.ToString(), output.ToString());
+                args.AddRange(["--env", _environment]);
+
+            var previous = Environment.GetEnvironmentVariable("GANTRY_ENV");
+            try
+            {
+                Environment.SetEnvironmentVariable("GANTRY_ENV", environmentVariable);
+                var exitCode = transport is not null
+                    ? await Program.RunWithConfigurationAsync([.. args],
+                        config => DiagnosticsCommands.Configure(config, [.. args], console, output, transport),
+                        console: console, jsonOutput: output)
+                    : await ProjectLauncher.RunAsync([.. args], console: console, jsonOutput: output);
+                return new(exitCode, terminal.ToString(), output.ToString());
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("GANTRY_ENV", previous);
+            }
         }
 
         public void AssertSafe(CommandResult result)

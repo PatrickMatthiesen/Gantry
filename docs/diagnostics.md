@@ -10,7 +10,7 @@ gantry doctor --env dev --solution ./gantry.solution.yaml
 
 All three commands accept `--solution <path>`, `--env <name>`, `--target <glob>`, `--project <name>` and `--json`. Use a manifest file or its directory for `--solution`. If you omit it, Gantry searches the current directory and its parents. Target globs match IDs and addresses without case sensitivity. Quote globs so the shell passes them to Gantry.
 
-Inventory and doctor use the familiar environment selection order. Gantry uses `--env`, then `GANTRY_ENV`, then a unique environment matching the target filter, then the default or only environment if there is no target filter. If a target filter matches several environments, pass `--env`.
+Inventory and doctor use `--env` first, then `GANTRY_ENV`. With a target filter and neither set, Gantry looks for a unique matching environment. With `--project`, it checks only that project's merged inventory in each environment where the project has an overlay. If several environments match, Gantry lists them and asks for `--env`. Without a target filter, Gantry uses the default or only environment.
 
 ## Read the static inventory
 

@@ -53,7 +53,8 @@ internal static class CliContextResolver
     }
 
     public static ResolvedEnvironment ResolveEnvironment(SolutionManifest solution, string solutionPath,
-        string? explicitEnvironment, string? environmentVariable, string? targetFilter)
+        string? explicitEnvironment, string? environmentVariable, string? targetFilter, string? project = null,
+        bool redactTargetFilter = false)
     {
         if (targetFilter is not null && string.IsNullOrWhiteSpace(targetFilter))
             throw Error("TARGET_FILTER_EMPTY", "Pass a non-empty glob to --target.");
@@ -66,16 +67,22 @@ internal static class CliContextResolver
 
         if (targetFilter is not null)
         {
-            var matches = environments.Where(environment =>
-                Matches(environment) || environment.ProjectConfigs.Values.Any(Matches)).ToArray();
+            var matches = environments.Where(MatchesEnvironment).ToArray();
             if (matches.Length == 1)
                 return new ResolvedEnvironment(matches[0], $"inferred from '{targetFilter}'");
+
+            var filter = redactTargetFilter ? "The target filter" : $"Target filter '{targetFilter}'";
             if (matches.Length > 1)
                 throw Error("TARGET_AMBIGUOUS",
-                    $"Target filter '{targetFilter}' matches multiple environments: {Names(matches)}. Pass --env <name>.",
+                    $"{filter} matches multiple environments: {Names(matches)}. Pass --env <name>.",
                     solutionPath);
 
-            throw Error("TARGET_NO_MATCH", $"Target filter '{targetFilter}' matches no targets in any environment.", solutionPath);
+            var inventory = project is null ? "any environment" : "the selected project in any environment";
+            throw Error("TARGET_NO_MATCH", $"{filter} matches no targets in {inventory}.", solutionPath);
+
+            bool MatchesEnvironment(EnvironmentConfig environment) => project is null
+                ? Matches(environment) || environment.ProjectConfigs.Values.Any(Matches)
+                : environment.ProjectConfigs.TryGetValue(project, out var config) && Matches(config);
 
             bool Matches(EnvironmentConfig config) =>
                 config.Targets.Any(target => TargetGlobMatcher.Matches(target, targetFilter));
