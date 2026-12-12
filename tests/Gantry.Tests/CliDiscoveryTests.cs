@@ -55,6 +55,11 @@ public sealed class CliDiscoveryTests
         Assert.Equal("Gantry.Modules.Dnf", dnf.GetProperty("package").GetString());
         Assert.Equal(["linux"], Strings(dnf.GetProperty("platforms")));
         Assert.Contains("EnsureDnfPackages", Strings(dnf.GetProperty("operations")));
+        var core = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "core");
+        var coreOperations = Strings(core.GetProperty("operations"));
+        Assert.Contains("RenderJinja", coreOperations);
+        Assert.Contains("ElevatedSession", coreOperations);
+        Assert.Contains("RunAsSession", coreOperations);
 
         var capabilities = await RunJson("capabilities");
         Assert.Equal(["linux", "windows"], Strings(capabilities.GetProperty("platforms")));
@@ -85,6 +90,22 @@ public sealed class CliDiscoveryTests
         var signature = (await RunJson("docs", "EnsureDnfPackage")).GetProperty("signatures")[0].GetString();
         Assert.Contains($"  {signature}{Environment.NewLine}", terminal);
         Assert.Contains($"Plan{Environment.NewLine}", terminal);
+    }
+
+    [Theory]
+    [InlineData("RenderJinja", "linux,windows", "trusted controller Python 3.8 or later with Jinja2 3.1.6", "runs Python on the controller")]
+    [InlineData("ElevatedSession", "linux", "non-interactive sudo", "verifies root")]
+    [InlineData("RunAsSession", "linux", "non-interactive sudo as that account", "verifies the requested account")]
+    public async Task CoreDocsDescribeDependenciesAndPlanBehavior(
+        string operation, string platforms, string requirement, string plan)
+    {
+        var docs = await RunJson("docs", $"core.{operation}");
+        Assert.Equal("core", docs.GetProperty("module").GetString());
+        Assert.Equal(operation, docs.GetProperty("name").GetString());
+        Assert.Equal("StepBuilder", docs.GetProperty("declaringType").GetString());
+        Assert.Equal(platforms.Split(','), Strings(docs.GetProperty("platforms")));
+        Assert.Contains(requirement, docs.GetProperty("summary").GetString());
+        Assert.Contains(plan, docs.GetProperty("plan").GetString());
     }
 
     [Theory]
@@ -136,10 +157,24 @@ public sealed class CliDiscoveryTests
         var metadata = await RunJson("completion", shell);
         Assert.Equal(canonicalName, metadata.GetProperty("shell").GetString());
         var script = metadata.GetProperty("script").GetString();
+        Assert.NotNull(script);
         Assert.Contains(directive, script);
         Assert.Contains(shell == "fish" ? "-l skip-secrets" : "--skip-secrets", script);
         Assert.Contains("EnsureDnfPackages", script);
+        Assert.Contains("RenderJinja", script);
+        Assert.Contains("ElevatedSession", script);
+        Assert.Contains("RunAsSession", script);
         Assert.Contains("project-environment", script);
+        foreach (var command in new[] { "init", "add" })
+        {
+            if (shell == "fish")
+                Assert.Contains($"__gantry_completion_context '{command}'\" -l skills\n", script);
+            else
+            {
+                var prefix = canonicalName == "powershell" ? $@"'{command}' = @\('" : $@"'{command}'\) candidates='";
+                Assert.Matches(prefix + "[^'\n]* --skills(?: |')", script);
+            }
+        }
         var (exitCode, output, terminal) = await Run("completion", shell);
         Assert.Equal(0, exitCode);
         Assert.Empty(terminal);

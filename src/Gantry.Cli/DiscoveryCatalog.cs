@@ -8,6 +8,8 @@ internal static class DiscoveryCatalog
     private const string RenderPlan = "Plan evaluates the callback when its inputs are available and defers it when an input is pending.";
     private const string ReadOnly = "Read-only.";
     private const string Pure = "The callback must be pure.";
+    private const string SessionIdempotency = "The operations inside the session determine repeat behavior.";
+    private const string ScopedSessionLimits = "Keep nested scopes within the enclosing targets. Move reboots, service stops and restores, and systemd service reconciliation with a user or working directory outside the session.";
     private static readonly string[] Linux = ["linux"];
     private static readonly string[] Windows = ["windows"];
     private static readonly string[] Targets = ["linux", "windows"];
@@ -128,6 +130,16 @@ internal static class DiscoveryCatalog
                 "Plan defers the command and its result.",
                 ["session.Exec(\"mkdir -p /opt/example\");"],
                 ["ValueRef<CommandResult> Exec(string script, IReadOnlyDictionary<string, string>? env = null, string? name = null)"]),
+            new("ElevatedSession", "StepBuilder",
+                "Runs a block as root in a separate Linux session. With the default SSH transport, a non-root login needs permission to start the shell through non-interactive sudo. " + ScopedSessionLimits,
+                SessionIdempotency, "Plan opens the elevated session and verifies root before evaluating the block.",
+                ["scope.ElevatedSession(\"Configure system files\", root => root.WriteFile(root.Platform.Linux(\"/etc/example.conf\"), \"enabled=true\\n\"u8.ToArray()));"],
+                ["void ElevatedSession(string name, Action<SessionBuilder> body, ShellKind? shell = null, FailurePolicy? onFailure = null, Action<SessionBuilder>? init = null)"], Linux),
+            new("RunAsSession", "StepBuilder",
+                "Runs a block as an existing Linux account over SSH or a transport with named session support. SSH requires permission for non-interactive sudo as that account. Supply an account name. Sudo numeric IDs are unsupported. Only an explicit root request accepts user ID zero. " + ScopedSessionLimits,
+                SessionIdempotency, "Plan opens a separate session and verifies the requested account before evaluating the block.",
+                ["scope.RunAsSession(\"Configure application\", \"appuser\", app => app.WriteFile(app.Platform.Linux(\"/var/lib/myapp/settings.conf\"), \"enabled=true\\n\"u8.ToArray()));"],
+                ["void RunAsSession(string name, string user, Action<SessionBuilder> body, ShellKind? shell = null, FailurePolicy? onFailure = null, Action<SessionBuilder>? init = null)"], Linux),
             new("Compute", "StepBuilder", "Computes a value with a pure callback and optional input references.", Pure, RenderPlan,
                 ["var port = scope.Compute(() => 8080);"],
                 [
@@ -152,6 +164,22 @@ internal static class DiscoveryCatalog
                 [
                     "ValueRef<ReadOnlyMemory<byte>> RenderLiquid(LiquidTemplate template, IReadOnlyDictionary<string, object?>? variables = null, string? name = null)",
                     "ValueRef<ReadOnlyMemory<byte>> RenderLiquid<T>(LiquidTemplate template, ValueRef<T> input, Func<T, IReadOnlyDictionary<string, object?>> variables, string? name = null)"
+                ]),
+            new("RenderJinja", "StepBuilder",
+                "Renders a trusted Jinja template to UTF-8 bytes using explicit non-secret variables. Supply the absolute path to a trusted controller Python 3.8 or later with Jinja2 3.1.6 or a newer 3.x release.",
+                "The variable projection must be pure. Pass the rendered bytes to WriteFile to reconcile file content.",
+                "Plan runs Python on the controller when inputs are available and defers the render when an input is pending.",
+                [
+                    "var template = JinjaTemplate.FromSource(\"port={{ port }}\\n\", \"/opt/gantry-jinja/bin/python\");",
+                    "var content = scope.RenderJinja(template, new Dictionary<string, object?> { [\"port\"] = 8080 });",
+                    "scope.WriteFile(scope.Platform.Linux(\"/tmp/example.conf\"), content);",
+                    "var port = scope.TargetVar<long>(\"port\");",
+                    "var targetContent = scope.RenderJinja(template, port, value => new Dictionary<string, object?> { [\"port\"] = value });",
+                    "scope.WriteFile(scope.Platform.Linux(\"/tmp/target-example.conf\"), targetContent);"
+                ],
+                [
+                    "ValueRef<ReadOnlyMemory<byte>> RenderJinja(JinjaTemplate template, IReadOnlyDictionary<string, object?>? variables = null, string? name = null)",
+                    "ValueRef<ReadOnlyMemory<byte>> RenderJinja<T>(JinjaTemplate template, ValueRef<T> input, Func<T, IReadOnlyDictionary<string, object?>> variables, string? name = null)"
                 ]),
             new("LocalRead", "PipelineBuilder", "Reads a value on the controller using a read-only callback.", ReadOnly, RenderPlan,
                 ["var text = pipeline.LocalRead(async token => await File.ReadAllTextAsync(\"config.txt\", token));"],
