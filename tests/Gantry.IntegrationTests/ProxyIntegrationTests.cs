@@ -3,7 +3,6 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.IntegrationTests.Fixtures;
 using Gantry.Transport.Ssh;
-using Renci.SshNet.Common;
 using Xunit;
 
 namespace Gantry.IntegrationTests;
@@ -32,10 +31,29 @@ public sealed class ProxyIntegrationTests(SshFixture fixture)
         TargetHost? forwarded = null;
         var transport = fixture.Transport(connected: endpoint => forwarded = endpoint);
 
-        await Assert.ThrowsAsync<SshConnectionException>(async () => await transport.OpenSessionAsync(
+        var jumpError = await Assert.ThrowsAsync<SshTargetConnectionException>(async () => await transport.OpenSessionAsync(
             target with { ResolvedProxy = jump with { HostKeySha256 = remote.Pin } }));
-        await Assert.ThrowsAsync<SshConnectionException>(async () => await transport.OpenSessionAsync(
-            target with { Variables = new Dictionary<string, object?> { ["sshHostKeySha256"] = bastion.Pin } }));
+        Assert.Equal(SshConnectionFailure.HostKeyMismatch, jumpError.Failure);
+        Assert.Equal(SshConnectionHop.JumpHost, jumpError.Hop);
+
+        const string identityVariable = "GANTRY_SSH_PRIVATE_KEY";
+        var previousIdentity = Environment.GetEnvironmentVariable(identityVariable);
+        Environment.SetEnvironmentVariable(identityVariable, fixture.KeyPath);
+        try
+        {
+            var pinnedTransport = new SshTargetTransport();
+            var targetError = await Assert.ThrowsAsync<SshTargetConnectionException>(async () =>
+                await pinnedTransport.OpenSessionAsync(target with
+                {
+                    Variables = new Dictionary<string, object?> { ["sshHostKeySha256"] = bastion.Pin }
+                }));
+            Assert.Equal(SshConnectionFailure.HostKeyMismatch, targetError.Failure);
+            Assert.Equal(SshConnectionHop.ForwardedTarget, targetError.Hop);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(identityVariable, previousIdentity);
+        }
 
         await using (var session = await transport.OpenSessionAsync(target))
         {
@@ -68,8 +86,10 @@ public sealed class ProxyIntegrationTests(SshFixture fixture)
         var target = server.Target() with { Address = "target", ResolvedProxy = pam };
         var transport = new SshTargetTransport();
 
-        await Assert.ThrowsAsync<SshConnectionException>(async () => await transport.OpenSessionAsync(
+        var error = await Assert.ThrowsAsync<SshTargetConnectionException>(async () => await transport.OpenSessionAsync(
             target with { ResolvedProxy = pam with { HostKeySha256 = "SHA256:incorrect" } }));
+        Assert.Equal(SshConnectionFailure.HostKeyMismatch, error.Failure);
+        Assert.Equal(SshConnectionHop.PamProxy, error.Hop);
         var before = relay.ConnectionCount;
         await using var session = await transport.OpenSessionAsync(target);
         Assert.Equal("vaultuser@gantry@target",

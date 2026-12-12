@@ -4,7 +4,6 @@ using Gantry.Core.Ir;
 using Gantry.Core.Platform;
 using Gantry.IntegrationTests.Fixtures;
 using Gantry.Transport.Ssh;
-using Renci.SshNet.Common;
 using Xunit;
 
 namespace Gantry.IntegrationTests;
@@ -26,10 +25,13 @@ public sealed class LinuxSshIntegrationTests(SshFixture fixture)
             await using (var session = await transport.OpenSessionAsync(target))
                 Assert.Equal("gantry", (await SshFixture.RunAsync(session, "id -un")).StandardOutput.Trim());
 
-            await Assert.ThrowsAsync<SshConnectionException>(async () => await transport.OpenSessionAsync(target with
-            {
-                Variables = new Dictionary<string, object?> { ["sshHostKeySha256"] = "SHA256:incorrect" }
-            }));
+            var error = await Assert.ThrowsAsync<SshTargetConnectionException>(async () =>
+                await transport.OpenSessionAsync(target with
+                {
+                    Variables = new Dictionary<string, object?> { ["sshHostKeySha256"] = "SHA256:incorrect" }
+                }));
+            Assert.Equal(SshConnectionFailure.HostKeyMismatch, error.Failure);
+            Assert.Equal(SshConnectionHop.Target, error.Hop);
         }
         finally
         {
