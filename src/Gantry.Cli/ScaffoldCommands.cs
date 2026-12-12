@@ -25,7 +25,7 @@ internal static class ScaffoldCommands
         config.AddCommand<TemplatesCommand>("templates").WithDescription("List available project templates.")
             .WithData(runtime);
 
-        if (args is ["init" or "new" or "add" or "templates", ..] && args.Contains("--json", StringComparer.Ordinal))
+        if (args is ["init" or "new" or "add" or "templates", ..] && CliArguments.RequestsJson(args))
         {
             var command = args is ["new", "project" or "module", ..] ? $"new {args[1]}" : args[0];
             config.SetExceptionHandler((_, _) => runtime.Fail(command, true,

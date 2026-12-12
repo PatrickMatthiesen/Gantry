@@ -24,9 +24,7 @@ internal static class DiscoveryCommands
             .WithDescription("Generate shell completions for Gantry.");
 
         if (args is [("modules" or "docs" or "capabilities" or "schema" or "completion") and var command, ..] &&
-            args.Skip(1).TakeWhile(argument => argument != "--").Any(argument =>
-                argument == "--json" || argument.Equals("--json=true", StringComparison.OrdinalIgnoreCase) ||
-                argument.Equals("--json:true", StringComparison.OrdinalIgnoreCase)))
+            CliArguments.RequestsJson(args))
         {
             config.SetExceptionHandler((_, _) => runtime.Error(command, true, "CLI_ARGUMENTS_INVALID",
                 $"Invalid command arguments. Run 'gantry {command} --help'."));

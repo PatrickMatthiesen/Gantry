@@ -65,7 +65,7 @@ public static class Program
             config.Settings.Console = terminal;
             config.Settings.CancellationExitCode = 130;
             if (args is [("check" or "plan" or "apply" or "list" or "show") and var command, ..] &&
-                args.Contains("--json", StringComparer.Ordinal))
+                CliArguments.RequestsJson(args))
             {
                 config.SetExceptionHandler((_, _) =>
                 {

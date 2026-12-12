@@ -35,7 +35,7 @@ public sealed class CliLauncherTests
         Assert.True(File.GetLastWriteTimeUtc(consumer.Assembly) > builtAt);
         Assert.Equal(2, File.ReadAllLines(consumer.BuildLog).Length);
 
-        var exit = await consumer.RunAsync(["list", "--json", "--solution", explicitManifest, "--test-exit"]);
+        var exit = await consumer.RunAsync(["list", "--json", $"--solution:{explicitManifest}", "--test-exit"]);
         Assert.Equal(37, exit.ExitCode);
         Assert.Equal("""{"source":"test-host"}""", exit.Output.Trim());
         Assert.Equal(2, File.ReadAllLines(consumer.BuildLog).Length);
@@ -54,21 +54,149 @@ public sealed class CliLauncherTests
         Assert.Contains("LauncherTestBuildError", failedBuild.Error);
     }
 
+    [Fact]
+    public async Task ApplyUsesOnlyTheSelectedSolutionsPipelineAndInventory()
+    {
+        using var left = new Consumer();
+        using var right = new Consumer();
+        left.WriteEnvironment("left-inventory");
+        right.WriteEnvironment("right-inventory");
+        right.RenameManifest("gantry.solution.yaml");
+        left.WriteApplyProgram("left");
+        right.WriteApplyProgram("right");
+        var relativeRight = Path.GetRelativePath(left.Root, right.Root);
+        WriteSolutionAlias("-1", left);
+        WriteSolutionAlias("-1 name", right);
+
+        var wrongPipeline = await RunFromAsync(left.Root, ["apply", "left", $"--solution:{relativeRight}", "--yes", "--json"]);
+
+        Assert.Equal(1, wrongPipeline.ExitCode);
+        Assert.Contains("PIPELINE_UNKNOWN", wrongPipeline.Output);
+        Assert.False(File.Exists(left.ApplyMarker));
+        Assert.False(File.Exists(right.ApplyMarker));
+        Assert.False(File.Exists(left.BuildLog));
+
+        string[][] validOptions =
+        [
+            ["--solution", relativeRight],
+            [$"--solution={relativeRight}"],
+            [$"--solution:{relativeRight}"],
+            ["--solution", "./-1 name"],
+        ];
+        foreach (var options in validOptions)
+        {
+            var applied = await RunFromAsync(left.Root, ["apply", "right", .. options, "--yes", "--json"]);
+
+            AssertSuccess(applied);
+            Assert.Equal("right:right-inventory", File.ReadAllText(right.ApplyMarker));
+            Assert.False(File.Exists(left.ApplyMarker));
+            File.Delete(right.ApplyMarker);
+        }
+
+        string[][] invalidOptions =
+        [
+            ["--solution", ".", $"--solution:{relativeRight}"],
+            [$"--solution={relativeRight}", "--solution", "."],
+            ["--solution:"],
+            ["--solution"],
+            ["--solution", "-1 name"],
+        ];
+        foreach (var options in invalidOptions)
+        {
+            var rejected = await RunFromAsync(left.Root, ["apply", "left", "--yes", "--json", .. options]);
+
+            Assert.Equal(1, rejected.ExitCode);
+            AssertLauncherFailure(rejected, "apply", "CLI_ARGUMENTS_INVALID");
+            Assert.False(File.Exists(left.ApplyMarker));
+            Assert.False(File.Exists(right.ApplyMarker));
+        }
+        Assert.False(File.Exists(left.BuildLog));
+
+        var implicitSolution = await RunFromAsync(left.Root,
+            ["apply", "left", "--yes", "--json", "--", $"--solution:{relativeRight}"]);
+
+        AssertSuccess(implicitSolution);
+        Assert.Equal("left:left-inventory", File.ReadAllText(left.ApplyMarker));
+        Assert.False(File.Exists(right.ApplyMarker));
+
+        void WriteSolutionAlias(string name, Consumer consumer)
+        {
+            var directory = Directory.CreateDirectory(Path.Combine(left.Root, name)).FullName;
+            File.WriteAllText(Path.Combine(directory, "gantry.solution.yaml"), $"""
+                name: alias
+                host: {JsonSerializer.Serialize(consumer.ProjectPath)}
+                """);
+            File.Copy(Path.Combine(consumer.Root, "env.yaml"), Path.Combine(directory, "env.yaml"));
+        }
+    }
+
     [Theory]
-    [InlineData("--json")]
-    [InlineData("--json=true")]
-    public async Task ReportsMissingExplicitHostAsSafeJson(string jsonOption)
+    [InlineData("--json", null, true)]
+    [InlineData("--json", "TrUe", true)]
+    [InlineData("--json=TrUe", null, true)]
+    [InlineData("--json:TrUe", null, true)]
+    [InlineData("--json", "FaLsE", false)]
+    [InlineData("--json=FaLsE", null, false)]
+    [InlineData("--json:FaLsE", null, false)]
+    [InlineData("--", "--json", false)]
+    public async Task ReportsMissingExplicitHostInRequestedFormat(string jsonOption, string? value, bool json)
     {
         using var consumer = new Consumer();
         const string missingHost = "LauncherTestMissingHost.csproj";
         File.AppendAllText(consumer.ManifestPath, $"\nhost: {missingHost}\n");
 
-        var result = await consumer.RunAsync(["show", "my-pipeline", jsonOption]);
+        var result = await consumer.RunAsync(value is null
+            ? ["show", "my-pipeline", jsonOption]
+            : ["show", "my-pipeline", jsonOption, value]);
 
         Assert.Equal(1, result.ExitCode);
-        AssertLauncherFailure(result, "show", "LAUNCHER_HOST_MISSING");
+        if (json)
+            AssertLauncherFailure(result, "show", "LAUNCHER_HOST_MISSING");
+        else
+            Assert.Empty(result.Output);
         Assert.DoesNotContain(missingHost, result.Output);
         Assert.Contains(missingHost, result.Error);
+    }
+
+    [Theory]
+    [InlineData("list")]
+    [InlineData("templates")]
+    [InlineData("capabilities")]
+    [InlineData("doctor")]
+    public async Task ArgumentErrorsHonorJsonFlag(string command)
+    {
+        using var consumer = new Consumer();
+        (string[] Options, bool Json)[] cases =
+        [
+            (["--json"], true),
+            (["--json", "TrUe"], true),
+            (["--json=TrUe"], true),
+            (["--json:TrUe"], true),
+            (["--json", "FaLsE"], false),
+            (["--json=FaLsE"], false),
+            (["--json:FaLsE"], false),
+            (["--", "--json"], false),
+            (["--json", "--json:false"], false),
+            (["--json:false", "--json"], true),
+        ];
+        foreach (var (options, json) in cases)
+        {
+            var result = await consumer.RunAsync([command, "--invalid-option", .. options], delegated: true);
+
+            if (json)
+            {
+                Assert.Equal(1, result.ExitCode);
+                using var output = JsonDocument.Parse(result.Output);
+                Assert.Equal(JsonValueKind.Object, output.RootElement.ValueKind);
+                Assert.Contains("Invalid command arguments", result.Output);
+            }
+            else
+            {
+                Assert.NotEqual(0, result.ExitCode);
+                Assert.Contains("invalid-option", result.Output + result.Error);
+                Assert.DoesNotContain("{", result.Output);
+            }
+        }
     }
 
     [Fact]
@@ -358,6 +486,7 @@ public sealed class CliLauncherTests
         public string ProjectPath => Path.Combine(Root, "Consumer.csproj");
         public string Assembly => Path.Combine(Root, "bin", "Debug", "net11.0", "External.Pipelines.dll");
         public string BuildLog => Path.Combine(Root, "obj", "builds.log");
+        public string ApplyMarker => Path.Combine(Root, "applied.txt");
 
         public Consumer()
         {
@@ -411,6 +540,31 @@ public sealed class CliLauncherTests
                 .AddPipeline("{{pipeline}}", inputs => PipelineBuilder.Build("{{pipeline}}", pipeline =>
                     pipeline.Scope(new AllTargets(), scope =>
                         scope.ExecWrite(new ShellCommand($"echo {new PipelineInputs(inputs).Get("greeting", "default")}")))))
+                .RunAsync();
+            """);
+
+        public void WriteApplyProgram(string name) => File.WriteAllText(ProgramPath, $$"""
+            using Gantry.Core.Dsl;
+            using Gantry.Core.Ir;
+            using Gantry.Engine.Testing;
+            using Gantry.Host;
+
+            var marker = {{JsonSerializer.Serialize(ApplyMarker)}};
+            return await GantryHost.CreateBuilder(args)
+                .DisableDefaultSshTransport()
+                .AddTargetTransport(target =>
+                {
+                    var transport = new InMemoryTargetTransport();
+                    transport.AddHost(target).CommandHandler = (_, command, _) =>
+                    {
+                        File.WriteAllText(marker, command.Script);
+                        return ValueTask.FromResult<CommandResult?>(new(0, "", ""));
+                    };
+                    return transport;
+                })
+                .AddPipeline("{{name}}", inputs => PipelineBuilder.Build("{{name}}", pipeline =>
+                    pipeline.Scope(new AllTargets(), scope =>
+                        scope.ExecWrite(new ShellCommand($"{{name}}:{new PipelineInputs(inputs).Get("greeting", "default")}")))))
                 .RunAsync();
             """);
 

@@ -21,8 +21,7 @@ internal static class DiagnosticsCommands
             .WithDescription("Open default SSH sessions for explicitly selected inventory targets.").WithData(runtime);
 
         if (args is [("inventory" or "doctor" or "ping") and var command, ..] &&
-            args.Skip(1).TakeWhile(argument => argument != "--").Any(argument =>
-                argument is "--json" or "--json=true" or "--json:true"))
+            CliArguments.RequestsJson(args))
         {
             config.SetExceptionHandler((_, _) => runtime.ArgumentError(command));
         }

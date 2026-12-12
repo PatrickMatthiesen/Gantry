@@ -34,17 +34,16 @@ internal static class ProjectLauncher
             var output = jsonOutput ?? Console.Out;
             // Only pipeline commands launch a solution host.
             if (Environment.GetEnvironmentVariable(DelegatedVariable) != "1" &&
-                args is [("check" or "list" or "plan" or "apply" or "show") and var command, ..] &&
-                TryGetLaunchOptions(args, out var solution, out var json))
+                args is [("check" or "list" or "plan" or "apply" or "show") and var command, ..])
             {
                 // Terminal Ctrl+C reaches both processes. Keep the launcher alive to return the child's exit code.
                 var stopwatch = Stopwatch.StartNew();
-                var (exitCode, failure) = await TryLaunchAsync(solution, args, token);
+                var (exitCode, failure) = await TryLaunchAsync(args, token);
                 if (failure is not null)
                 {
                     if (failure.Error is { } error)
                         Console.Error.WriteLine($"Gantry launcher: {error}");
-                    if (json)
+                    if (CliArguments.RequestsJson(args))
                         new JsonEventRenderer(output).RenderFailure(command, failure.Diagnostic, stopwatch.Elapsed);
                     return failure.ExitCode;
                 }
@@ -63,44 +62,54 @@ internal static class ProjectLauncher
             }, console: terminal, jsonOutput: output, cancellationToken: token);
         });
 
-    private static bool TryGetLaunchOptions(string[] args, out string? solution, out bool json)
+    private static bool TryGetLaunchSolution(string[] args, out string? solution, out string? error)
     {
         solution = null;
-        json = false;
+        error = null;
         for (var index = 1; index < args.Length && args[index] != "--"; index++)
         {
             var argument = args[index];
             if (argument is "--help" or "-h" or "-?" or "--version")
                 return false;
-            if (argument == "--solution")
+
+            var inline = CliArguments.InlineValue(argument, "--solution");
+            if (argument != "--solution" && inline is null)
+                continue;
+
+            if (solution is not null)
             {
-                if (solution is not null || index + 1 == args.Length || args[index + 1].StartsWith('-'))
-                    return false;
-                solution = args[++index];
+                error = "Specify --solution only once.";
+                return false;
             }
-            else if (argument.StartsWith("--solution=", StringComparison.Ordinal))
+
+            solution = inline ?? (index + 1 < args.Length ? ReadSolutionValue(args[++index]) : null);
+            if (string.IsNullOrWhiteSpace(solution))
             {
-                if (solution is not null)
-                    return false;
-                solution = argument["--solution=".Length..];
-            }
-            else if (argument == "--json")
-            {
-                json = index + 1 == args.Length || !bool.TryParse(args[index + 1], out var enabled) || enabled;
-            }
-            else if ((argument.StartsWith("--json=", StringComparison.Ordinal) ||
-                      argument.StartsWith("--json:", StringComparison.Ordinal)) &&
-                     bool.TryParse(argument["--json=".Length..], out var jsonValue))
-            {
-                json = jsonValue;
+                error = "Pass a non-empty path to --solution. For relative paths that start with a dash, " +
+                    "prefix the path with './' or use --solution=<path>.";
+                return false;
             }
         }
-        return solution is null || !string.IsNullOrWhiteSpace(solution);
+        return true;
+    }
+
+    private static string? ReadSolutionValue(string argument)
+    {
+        if (!argument.StartsWith('-'))
+            return argument;
+        // Spectre accepts a leading minus sign before a digit and truncates the value at whitespace.
+        return argument.Length > 1 && char.IsDigit(argument[1]) && !argument.Any(char.IsWhiteSpace)
+            ? argument
+            : null;
     }
 
     private static async Task<(int? ExitCode, LaunchFailure? Failure)> TryLaunchAsync(
-        string? solution, string[] args, CancellationToken cancellationToken)
+        string[] args, CancellationToken cancellationToken)
     {
+        if (!TryGetLaunchSolution(args, out var solution, out var error))
+            return (null, error is null ? null : new LaunchFailure(
+                new Diagnostic("CLI_ARGUMENTS_INVALID", DiagnosticSeverity.Error, error), error));
+
         Process child;
         try
         {
