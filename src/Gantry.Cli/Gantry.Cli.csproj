@@ -11,6 +11,8 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
     <PackageReference Include="NuGet.Versioning" />
     <ProjectReference Include="../Gantry.Host/Gantry.Host.csproj" />
+    <EmbeddedResource Include="../../skills/**/*.md" WithCulture="false"
+                      LogicalName="Gantry.Skills/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
   <ItemGroup Condition="'$(GantryStandaloneRelease)' == 'true' And '$(PublishSingleFile)' == 'true'">
     <AssemblyMetadata Include="GantryStandaloneRelease" Value="true" />

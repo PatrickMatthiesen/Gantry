@@ -24,6 +24,8 @@ internal sealed partial class ScaffoldRuntime
 
         var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
         var version = ScaffoldVersion();
+        if (settings.Skills)
+            CheckSkillDirectory(new DirectoryInfo(directory));
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
@@ -53,6 +55,9 @@ internal sealed partial class ScaffoldRuntime
                 var separator = existing.Length == 0 || existing.EndsWith('\n') ? "" : newline;
                 files.Insert(2, new FileEdit(ignore, existing + separator + string.Join(newline, missing) + newline, true));
             }
+
+            if (settings.Skills)
+                AddSkillFiles(directory, files);
 
             WriteFiles(directory, files);
             return new ScaffoldResult($"Initialized '{name}' in '{directory}'.", directory, RelativeFiles(directory, files),
@@ -395,7 +400,7 @@ internal sealed partial class ScaffoldRuntime
                 var temporary = Path.Combine(parent, $".gantry-scaffold-{Guid.NewGuid():N}.tmp");
                 var backup = file.Overwrite && File.Exists(file.Path) ? temporary + ".bak" : null;
                 staged.Add((file, temporary, backup));
-                File.WriteAllText(temporary, file.Content, file.Encoding ?? Utf8WithoutBom);
+                File.WriteAllBytes(temporary, file.Content);
                 if (!OperatingSystem.IsWindows() && backup is not null)
                     File.SetUnixFileMode(temporary, File.GetUnixFileMode(file.Path));
             }
@@ -473,5 +478,14 @@ internal sealed partial class ScaffoldRuntime
         Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase);
 
     private sealed record HostResolution(string? HostPath, string Display, bool IsExplicit, string? NonFileHostPath);
-    private sealed record FileEdit(string Path, string Content, bool Overwrite, Encoding? Encoding = null);
+    private sealed record FileEdit(string Path, byte[] Content, bool Overwrite)
+    {
+        public FileEdit(string path, string content, bool overwrite, Encoding? encoding = null)
+            : this(path, Encode(content, encoding ?? Utf8WithoutBom), overwrite)
+        {
+        }
+
+        private static byte[] Encode(string content, Encoding encoding) =>
+            [.. encoding.GetPreamble(), .. encoding.GetBytes(content)];
+    }
 }

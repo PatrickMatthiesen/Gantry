@@ -20,7 +20,7 @@ internal static class ScaffoldCommands
             branch.AddCommand<NewProjectCommand>("project").WithDescription("Create and register a project.").WithData(runtime);
             branch.AddCommand<NewModuleCommand>("module").WithDescription("Create a reusable module.").WithData(runtime);
         });
-        config.AddCommand<AddCommand>("add").WithDescription("Add a project template or a NuGet package to the solution.")
+        config.AddCommand<AddCommand>("add").WithDescription("Add project templates, agent skills or a NuGet package to the solution.")
             .WithData(runtime);
         config.AddCommand<TemplatesCommand>("templates").WithDescription("List available project templates.")
             .WithData(runtime);
@@ -48,6 +48,10 @@ internal sealed class InitOptions : CommandSettings
     [CommandOption("--template <TEMPLATES>")]
     [System.ComponentModel.Description("Project template names, separated by commas or supplied with repeated options.")]
     public string[] Templates { get; init; } = [];
+
+    [CommandOption("--skills")]
+    [System.ComponentModel.Description("Install the bundled agent skills in .agents/skills.")]
+    public bool Skills { get; init; }
 
     [CommandOption("--json")]
     public bool Json { get; init; }
@@ -79,6 +83,10 @@ internal sealed class AddOptions : SolutionOptions
     [CommandOption("--template <TEMPLATES>")]
     [System.ComponentModel.Description("Project template names, separated by commas or supplied with repeated options.")]
     public string[] Templates { get; init; } = [];
+
+    [CommandOption("--skills")]
+    [System.ComponentModel.Description("Install the bundled agent skills in .agents/skills.")]
+    public bool Skills { get; init; }
 }
 
 internal sealed class TemplatesOptions : CommandSettings
