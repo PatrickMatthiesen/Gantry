@@ -58,7 +58,7 @@ internal static class HostFactProbe
             script.AppendLine("}");
             script.AppendLine("""' "$release" || exit $?""");
         }
-        return script.ToString();
+        return script.ToString().ReplaceLineEndings("\n");
     }
 
     private static string Windows(IReadOnlyCollection<HostFactKind> facts)

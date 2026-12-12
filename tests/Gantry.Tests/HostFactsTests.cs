@@ -74,6 +74,7 @@ public sealed class HostFactsTests
         Assert.Equal(2, windowsProbes.Count);
         Assert.All(linuxProbes, probe =>
         {
+            Assert.DoesNotContain('\r', probe.Script);
             Assert.Contains("uname -m", probe.Script);
             Assert.Contains("/proc/meminfo", probe.Script);
             Assert.Contains("/usr/lib/os-release", probe.Script);

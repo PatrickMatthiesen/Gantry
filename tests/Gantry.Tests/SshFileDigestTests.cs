@@ -20,7 +20,7 @@ public sealed class SshFileDigestTests
         try
         {
             await using var session = OpenSession(TargetOs.Linux);
-            var file = Path.Combine(directory.FullName, "file with 'quote'; $(false)");
+            var file = Path.Combine(directory.FullName, "file\u2028with\u2029'quote'; $(false)");
             var bytes = RandomNumberGenerator.GetBytes(2 * 1024 * 1024);
             await File.WriteAllBytesAsync(file, bytes);
             var result = await session.TryGetFileRevisionAsync(file);

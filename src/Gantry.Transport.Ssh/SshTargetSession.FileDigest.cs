@@ -30,9 +30,10 @@ public sealed partial class SshTargetSession : IRemoteFileDigestSession
             : null;
     }
 
-    private static ShellCommand LinuxFileDigestCommand(string path) => new($$"""
-        (
-            file={{LinuxPath(path)}}
+    private static ShellCommand LinuxFileProbe(string path, string body) =>
+        new($"(\nfile={LinuxPath(path)}\n{body.ReplaceLineEndings("\n")}\n)");
+
+    private static ShellCommand LinuxFileDigestCommand(string path) => LinuxFileProbe(path, """
             if [ -L "$file" ]; then exit 45; fi
             if [ ! -e "$file" ]; then exit 44; fi
             test -f "$file" || exit 45
@@ -42,6 +43,5 @@ public sealed partial class SshTargetSession : IRemoteFileDigestSession
             after=$(LC_ALL=C stat -c "$format" -- "$file") || exit 46
             test "$before" = "$after" && test ! -L "$file" && test -f "$file" || exit 46
             printf '%s' "${digest%% *}"
-        )
-        """);
+            """);
 }

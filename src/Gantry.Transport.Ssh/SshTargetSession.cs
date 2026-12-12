@@ -61,15 +61,12 @@ public sealed partial class SshTargetSession : ITargetSession
         ThrowIfDisposed();
         if (Target.Os == TargetOs.Linux)
         {
-            var command = new ShellCommand($$"""
-                (
-                    file={{LinuxPath(path)}}
+            var command = LinuxFileProbe(path, """
                     if [ -L "$file" ]; then exit 45; fi
                     if [ ! -e "$file" ]; then exit 44; fi
                     test -f "$file" || exit 45
                     exec bash -o pipefail -c 'dd if="$1" iflag=nofollow status=none | base64 -w0' sh "$file"
-                )
-                """);
+                    """);
             return await _fileShell.ReadFileAsync(command, cancellationToken).ConfigureAwait(false);
         }
 

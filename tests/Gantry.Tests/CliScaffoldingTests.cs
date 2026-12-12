@@ -14,28 +14,23 @@ public sealed class CliScaffoldingTests
     [Fact]
     public async Task AddHelpListsSubcommandsAndKeepsOptionsOnTheirOwners()
     {
-        using var solution = new ScaffoldedSolution();
-        var root = await RunFromAsync(solution.Parent, ["--help"]);
-        Assert.Equal(0, root.ExitCode);
-        Assert.DoesNotMatch(@"(?m)^\s+new\s", root.Output);
+        var root = await RunHelpAsync();
+        Assert.DoesNotMatch(@"(?m)^\s+new\s", root);
 
-        var add = await RunFromAsync(solution.Parent, ["add", "--help"]);
-        Assert.Equal(0, add.ExitCode);
+        var add = await RunHelpAsync("add");
         foreach (var command in new[] { "project", "module", "package", "template", "skills" })
-            Assert.Matches($@"(?m)^\s+{command}\s", add.Output);
+            Assert.Matches($@"(?m)^\s+{command}\s", add);
 
-        var package = await RunFromAsync(solution.Parent, ["add", "package", "--help"]);
-        Assert.Equal(0, package.ExitCode);
-        Assert.Contains("<NAME>", package.Output);
-        Assert.Contains("--version", package.Output);
-        Assert.Contains("--solution", package.Output);
-        Assert.Contains("--json", package.Output);
-        Assert.DoesNotContain("--template", package.Output);
+        var package = await RunHelpAsync("add", "package");
+        Assert.Contains("<NAME>", package);
+        Assert.Contains("--version", package);
+        Assert.Contains("--solution", package);
+        Assert.Contains("--json", package);
+        Assert.DoesNotContain("--template", package);
 
-        var init = await RunFromAsync(solution.Parent, ["init", "--help"]);
-        Assert.Equal(0, init.ExitCode);
-        Assert.Contains("--template", init.Output);
-        Assert.Contains("--skills", init.Output);
+        var init = await RunHelpAsync("init");
+        Assert.Contains("--template", init);
+        Assert.Contains("--skills", init);
     }
 
     [Theory]
@@ -535,12 +530,16 @@ public sealed class CliScaffoldingTests
         Assert.Contains($"dotnet add \"{expectedFromParent}\" package Demo.Package", parentJson.RootElement.GetProperty("error").GetString()!);
     }
 
-    private static async Task<JsonDocument> AddAsync(ScaffoldedSolution solution, HttpClient http, string package,
-        string? version = null, int expectedExitCode = 0)
+    private static async Task<string> RunHelpAsync(params string[] args)
     {
         using var terminal = new StringWriter();
-        using var output = new StringWriter();
-        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        var exitCode = await ProjectLauncher.RunAsync([.. args, "--help"], console: CreatePlainConsole(terminal));
+        Assert.Equal(0, exitCode);
+        return terminal.ToString();
+    }
+
+    private static IAnsiConsole CreatePlainConsole(TextWriter terminal) =>
+        AnsiConsole.Create(new AnsiConsoleSettings
         {
             Ansi = AnsiSupport.No,
             ColorSystem = ColorSystemSupport.NoColors,
@@ -548,11 +547,17 @@ public sealed class CliScaffoldingTests
             Interactive = InteractionSupport.No,
             Out = new AnsiConsoleOutput(terminal)
         });
+
+    private static async Task<JsonDocument> AddAsync(ScaffoldedSolution solution, HttpClient http, string package,
+        string? version = null, int expectedExitCode = 0)
+    {
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
         string[] args = ["add", "package", package, "--solution", solution.Manifest, "--json"];
         if (version is not null)
             args = [.. args, "--version", version];
 
-        var exitCode = await ProjectLauncher.RunAsync(args, http, console, output);
+        var exitCode = await ProjectLauncher.RunAsync(args, http, CreatePlainConsole(terminal), output);
         Assert.True(exitCode == expectedExitCode, $"{terminal}\n{output}");
         return JsonDocument.Parse(output.ToString());
     }

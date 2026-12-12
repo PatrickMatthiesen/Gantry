@@ -116,8 +116,9 @@ internal sealed record SolutionListing(SolutionManifest Solution, IReadOnlyList<
     {
         var entries = registrations.ToArray();
         var pipelinesByProject = entries.ToLookup(entry => entry.Project, entry => entry.Name, StringComparer.Ordinal);
-        var projects = solution.PipelineProjects.Union(pipelinesByProject.Select(group => group.Key).OfType<string>(),
-            StringComparer.Ordinal);
+        var registeredProjects = pipelinesByProject.Select(group => group.Key).OfType<string>();
+        var configuredProjects = solution.Environments.SelectMany(environment => environment.ProjectConfigs.Keys);
+        var projects = solution.PipelineProjects.Union(registeredProjects.Concat(configuredProjects), StringComparer.Ordinal);
         return new SolutionListing(solution, entries.Select(entry => entry.Name).ToArray(),
             projects.Select(name => new ListedProject(name, pipelinesByProject[name].ToArray())).ToArray(),
             pipelinesByProject[null].ToArray());

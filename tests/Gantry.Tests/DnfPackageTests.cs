@@ -30,6 +30,7 @@ public sealed class DnfPackageTests
         var after = Output(Before + Installed("curl", "0:1-1") + Installed("jq", "0:2-1", "noarch"));
         var fixture = Fixture(pipeline, before, before, before, after);
         var apply = ApplyScript(pipeline, before);
+        Assert.DoesNotContain('\r', apply);
         var target = fixture.Target("node")
             .WithCommandResponse(apply, Output(before.StandardOutput + After + after.StandardOutput[Before.Length..]))
             .WithService("agent", ServiceState.Running);
@@ -88,7 +89,9 @@ public sealed class DnfPackageTests
         var apply = await fixture.ApplyAsync(pipeline);
 
         Assert.False(apply.Succeeded);
-        Assert.Equal(Probe(pipeline), Assert.Single(fixture.Target("node").Commands).Script);
+        var probe = Assert.Single(fixture.Target("node").Commands).Script;
+        Assert.DoesNotContain('\r', probe);
+        Assert.Equal(Probe(pipeline), probe);
     }
 
     [Theory]

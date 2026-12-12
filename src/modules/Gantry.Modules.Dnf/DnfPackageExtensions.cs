@@ -331,7 +331,7 @@ public static class DnfPackageExtensions
         }).Select(package => package.Name).ToArray();
     }
 
-    private static ShellCommand Command(string script) => new(script) { PreserveShellState = false };
+    private static ShellCommand Command(string script) => new(script.ReplaceLineEndings("\n")) { PreserveShellState = false };
 
     private static void ValidatePackage(string package, string parameter)
     {

@@ -55,7 +55,7 @@ public sealed class HostTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task ListGroupsRegistrationsWithDeclaredProjectsWithoutBuildingPipelines(bool useJson)
+    public async Task ListCombinesDeclaredRegisteredAndConfiguredProjectsWithoutBuildingPipelines(bool useJson)
     {
         File.WriteAllText(_manifest, """
             name: external
@@ -63,6 +63,10 @@ public sealed class HostTests : IDisposable
             environments: [stage.yaml, home]
             """);
         File.WriteAllText(Path.Combine(_directory.FullName, "stage.yaml"), "{}");
+        var configured = _directory.CreateSubdirectory(Path.Combine("projects", "configured"));
+        File.WriteAllText(Path.Combine(configured.FullName, "config.yaml"), "inputs: {label: configured}");
+        var homeOnly = _directory.CreateSubdirectory(Path.Combine("home", "a-home-only"));
+        File.WriteAllText(Path.Combine(homeOnly.FullName, "config.yaml"), "inputs: {label: home-only}");
         using var terminal = new StringWriter();
         using var output = new StringWriter();
         var console = AnsiConsole.Create(new AnsiConsoleSettings
@@ -80,6 +84,7 @@ public sealed class HostTests : IDisposable
         var exit = await GantryHost.CreateBuilder(args)
             .AddPipeline("runtime-pipeline", FailIfBuilt, project: "runtime-[project]")
             .AddPipeline("deploy-[example]", FailIfBuilt, project: "external")
+            .AddPipeline("case-sensitive", FailIfBuilt, project: "Configured")
             .AddPipeline("empty", FailIfBuilt)
             .AddPipeline("smoke", FailIfBuilt, project: "external")
             .AddPipeline("loose", FailIfBuilt)
@@ -95,13 +100,17 @@ public sealed class HostTests : IDisposable
             Assert.Equal("list", summary.GetProperty("phase").GetString());
             Assert.Equal("external", summary.GetProperty("solution").GetString());
             Assert.Equal(["stage", "home"], Names(summary, "environments"));
-            Assert.Equal(["runtime-pipeline", "deploy-[example]", "empty", "smoke", "loose"], Names(summary, "pipelines"));
+            Assert.Equal(["runtime-pipeline", "deploy-[example]", "case-sensitive", "empty", "smoke", "loose"],
+                Names(summary, "pipelines"));
             Assert.Equal(["empty", "loose"], Names(summary, "unassignedPipelines"));
             Assert.Collection(summary.GetProperty("projects").EnumerateArray(),
                 project => AssertProject(project, "empty"),
                 project => AssertProject(project, "nested/extra.csproj"),
                 project => AssertProject(project, "external", "deploy-[example]", "smoke"),
-                project => AssertProject(project, "runtime-[project]", "runtime-pipeline"));
+                project => AssertProject(project, "runtime-[project]", "runtime-pipeline"),
+                project => AssertProject(project, "Configured", "case-sensitive"),
+                project => AssertProject(project, "configured"),
+                project => AssertProject(project, "a-home-only"));
         }
         else
         {
@@ -119,12 +128,18 @@ public sealed class HostTests : IDisposable
                 │   ├── external
                 │   │   ├── deploy-[example]
                 │   │   └── smoke
-                │   └── runtime-[project]
-                │       └── runtime-pipeline
+                │   ├── runtime-[project]
+                │   │   └── runtime-pipeline
+                │   ├── Configured
+                │   │   └── case-sensitive
+                │   ├── configured
+                │   │   └── no pipelines
+                │   └── a-home-only
+                │       └── no pipelines
                 └── Unassigned pipelines
                     ├── empty
                     └── loose
-                """, terminal.ToString().ReplaceLineEndings("\n").TrimEnd());
+                """, terminal.ToString().TrimEnd(), ignoreLineEndingDifferences: true);
         }
 
         static Pipeline FailIfBuilt() => throw new InvalidOperationException("List must not build pipelines.");
