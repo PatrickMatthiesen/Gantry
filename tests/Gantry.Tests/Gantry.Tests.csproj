@@ -10,6 +10,9 @@
     <ProjectReference Include="../../src/Gantry.Transport.WinRm/Gantry.Transport.WinRm.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Secrets.CyberArk/Gantry.Secrets.CyberArk.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Secrets.Infisical/Gantry.Secrets.Infisical.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Secrets.OpenBao/Gantry.Secrets.OpenBao.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Secrets.Passbolt/Gantry.Secrets.Passbolt.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Modules.Windows/Gantry.Modules.Windows.csproj" />
     <ProjectReference Include="../../src/Gantry.Engine/Gantry.Engine.csproj" />
     <ProjectReference Include="../../src/Gantry.Testing/Gantry.Testing.csproj" />

@@ -9,7 +9,7 @@ gantry add template monitoring,backups
 gantry check --all
 ```
 
-`gantry init` accepts comma-separated names and repeated `--template` options. `gantry add template` takes one argument with one or more comma-separated names. Names are case-insensitive and duplicates within one command count once. Use `gantry add template <names> --solution <path>` to target a solution from another directory. Use `gantry add package <package> [--version <version>]` to install a NuGet package.
+`gantry init` accepts comma-separated names and repeated `--template` options. `gantry add template` takes one argument with one or more comma-separated names. Names are case-insensitive and duplicates within one command count once. Use `gantry add template <names> --solution <path>` to target a solution from another directory. Use `gantry add package <package> [--version <version>]` to add or update a NuGet package reference in a file-based host.
 
 | Template | Generated pipeline |
 | --- | --- |
