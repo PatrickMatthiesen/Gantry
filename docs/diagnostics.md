@@ -39,7 +39,7 @@ gantry ping --env dev --target web01 --project web
 gantry ping --env dev --target 'web*' --project web --json
 ```
 
-Ping requires explicit `--env` and `--target`. Gantry starts the solution's C# host and opens and closes a session for each selected target. This uses the same transport selectors, registration order and SSH fallback as deployment. The session checks reachability, authentication and startup. Built-in SSH also verifies host key pins and checks configured elevation and file transfer as part of session startup. Ping runs no pipeline steps.
+Ping requires explicit `--env` and `--target`. When the solution has a C# host, Gantry builds and runs it as needed. Ping opens and closes a session for each selected target using the deployment transport selectors, registration order and SSH fallback. The session checks reachability, authentication and startup. Built-in SSH also verifies host key pins and checks configured elevation and file transfer during startup. Ping runs no pipeline steps. Existing solutions with a v0.4.0 host need the [host package update](../README.md#upgrade-from-v040-to-v050) to use `ping`.
 
 The host can register a transport with a protocol name. For example, `builder.AddTargetTransport("winrm", SelectWinRm)` registers a selector that returns a configured WinRM transport for targets it supports. Protocol names are case-insensitive. Call `DisableDefaultSshTransport()` in the host to require a matching selector. A solution with no declared or discoverable host uses built-in SSH.
 

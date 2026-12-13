@@ -332,6 +332,30 @@ internal static class DiscoveryCatalog
                 "Plan contacts the provider only if it resolves a secret from that provider. --skip-secrets defers secret resolution.",
                 ["builder.AddCyberArkSecretProvider();"],
                 ["GantryHostBuilder AddCyberArkSecretProvider(this GantryHostBuilder builder)"])
+        ]),
+        new("infisical", "Gantry.Secrets.Infisical", "Gantry.Secrets.Infisical", Controller, "Infisical secret provider integration.",
+        [
+            new("AddInfisicalSecretProvider", "InfisicalHostExtensions", "Registers the infisical secret provider kind on a custom Gantry host.",
+                "Registration configures the host. The provider reads secrets from Infisical on demand.",
+                "Plan contacts the provider only if it resolves a secret from that provider. --skip-secrets defers secret resolution.",
+                ["builder.AddInfisicalSecretProvider();"],
+                ["GantryHostBuilder AddInfisicalSecretProvider(this GantryHostBuilder builder)"])
+        ]),
+        new("openbao", "Gantry.Secrets.OpenBao", "Gantry.Secrets.OpenBao", Controller, "OpenBao secret provider integration.",
+        [
+            new("AddOpenBaoSecretProvider", "OpenBaoHostExtensions", "Registers the openbao secret provider kind on a custom Gantry host.",
+                "Registration configures the host. The provider reads secrets from OpenBao on demand.",
+                "Plan contacts the provider only if it resolves a secret from that provider. --skip-secrets defers secret resolution.",
+                ["builder.AddOpenBaoSecretProvider();"],
+                ["GantryHostBuilder AddOpenBaoSecretProvider(this GantryHostBuilder builder)"])
+        ]),
+        new("passbolt", "Gantry.Secrets.Passbolt", "Gantry.Secrets.Passbolt", Controller, "Passbolt secret provider integration.",
+        [
+            new("AddPassboltSecretProvider", "PassboltHostExtensions", "Registers the passbolt secret provider kind on a custom Gantry host.",
+                "Registration configures the host. The provider reads secrets from Passbolt on demand.",
+                "Plan contacts the provider only if it resolves a secret from that provider. --skip-secrets defers secret resolution.",
+                ["builder.AddPassboltSecretProvider();"],
+                ["GantryHostBuilder AddPassboltSecretProvider(this GantryHostBuilder builder)"])
         ])
     ];
 

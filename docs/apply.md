@@ -1,8 +1,8 @@
 # Apply confirmation
 
-Interactive apply confirmation requires a preview build. In v0.4.0, apply proceeds after a successful preflight without a prompt.
+Interactive apply confirmation is available in v0.5.0. With a v0.4.0 host, apply proceeds after a successful preflight without a prompt. Update the [standalone CLI and host packages](../README.md#upgrade-from-v040-to-v050) to use confirmation in an existing solution.
 
-Run `gantry apply <pipeline>` in a terminal to review the selected environment, affected targets, and preflight plan before Gantry applies changes. The preview includes planned change and deferred step counts, step summaries, and available file diffs. Deferred steps can run during apply. Enter `y` to continue or press Enter to decline. A declined apply exits with status `1` before any writes.
+Run `gantry apply <pipeline>` in a terminal to review the selected environment, affected targets, and preflight plan before Gantry applies changes. The plan includes planned change and deferred step counts, step summaries, and available file diffs. Deferred steps can run during apply. Enter `y` to continue or press Enter to decline. A declined apply exits with status `1` before the apply phase starts.
 
 A protected environment always requires `--env <name>`.
 
@@ -22,7 +22,7 @@ In the review job, run `plan` with `--json` for newline-delimited JSON. Give rev
 gantry plan deploy --env prod --target 'web-*' --json
 ```
 
-Require CI approval before the protected apply job runs. Check out the approved commit SHA in that job. Preview builds require `--yes` for noninteractive apply or apply with `--json`.
+Require CI approval before the protected apply job runs. Check out the approved commit SHA in that job. Pass `--yes` for noninteractive apply or apply with `--json`.
 
 ```bash
 gantry apply deploy --env prod --target 'web-*' --yes --json

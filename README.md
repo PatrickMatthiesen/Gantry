@@ -21,7 +21,7 @@ Review the installer before running it. [Read install.sh](install.sh)
 Set `GANTRY_VERSION` to install a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.1.1 bash
+curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.5.0 bash
 ```
 
 ### Windows x64
@@ -52,6 +52,17 @@ If your version lacks the `update` command, rerun the installer for your platfor
 | Custom tool path | `dotnet tool update Gantry.Cli --tool-path <directory>` |
 
 </details>
+
+### Upgrade from v0.4.0 to v0.5.0
+
+Run `gantry update` for an installer-managed standalone binary and confirm the version with `gantry --version`. Update your solution's `Gantry.Host` pin and any pinned Gantry module, transport, secret provider, and testing packages to `0.5.0` separately.
+
+For a file-based host, run `gantry add package Gantry.Host --version 0.5.0` to update its `#:package` directive and repeat for each Gantry package pinned in that host. For SDK-style projects, update the `PackageReference` versions in the `.csproj` files or the `PackageVersion` entries in `Directory.Packages.props` if you use central package management. Run `gantry check --all` from your solution root to validate the updated host and pipelines.
+
+- Replace `gantry new project` and `gantry new module` with `gantry add project` and `gantry add module`. Replace `gantry add <package>` with `gantry add package <package>`.
+- Interactive `apply` shows the preflight plan and asks for approval before applying changes. Pass `--yes` for noninteractive runs and `apply --json`. A protected environment still requires explicit `--env <name>`. See [apply confirmation](docs/apply.md).
+- Run `gantry ping --env dev --target web-01` to check a live connection with the solution's deployment transport. Use an explicit environment and target or quoted target glob. See [connection diagnostics](docs/diagnostics.md#verify-explicitly-selected-targets).
+- New dev and prod scaffolds set `defaultElevate: false` so SSH sessions use the login user's permissions. If you have `defaultElevate: true` from a v0.4.0 scaffold, set it to `false` where you want unprivileged sessions. Use `elevate: true` for targets that need an elevated session or `ElevatedSession` for Linux steps that need root. See [scoped elevation](docs/elevation.md).
 
 ## Guides
 
@@ -322,6 +333,17 @@ Unspecified account attributes are left unmanaged on existing accounts. A suppli
 `EnsureSudoersRule(id, rule)` manages a dedicated drop-in with one explicit user or group rule. Sudoers rules are validated by `visudo` before publication. Validation checks syntax, not whether the rule grants the intended permissions. Keep a separate administrative login available while changing sudoers or SSH access. Use only the access required by the managed account.
 
 The systemd timer owns both unit files with the specified ID. Supply a systemd `ExecStart` expression and calendar expression. The oneshot service uses the system manager's default execution identity. For custom units, call `EnsureSystemdTimer(id, units: (serviceContent, timerContent))` with complete unit text. The timer must target the paired service and use `WantedBy=timers.target`; the module manages only the direct timer installation links. Do not declare other installation targets, aliases, or `Also` directives. Removing the timer stops and disables it, but does not stop a oneshot service that is already running. A cron command uses normal cron syntax, including `%` handling.
+
+### Optional secret provider packages
+
+Install and register the provider your host uses. Each guide covers registration, environment settings, and secret references.
+
+| Package | Guide |
+| --- | --- |
+| `Gantry.Secrets.OpenBao` | [OpenBao](docs/openbao.md) |
+| `Gantry.Secrets.Infisical` | [Infisical](docs/infisical.md) |
+| `Gantry.Secrets.Passbolt` | [Passbolt](docs/passbolt.md) |
+| `Gantry.Secrets.CyberArk` | [CyberArk Central Credential Provider](#cyberark-central-credential-provider-ccp) |
 
 ### CyberArk Central Credential Provider (CCP)
 

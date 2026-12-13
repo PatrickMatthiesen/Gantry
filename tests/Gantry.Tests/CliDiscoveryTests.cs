@@ -8,6 +8,9 @@ using Gantry.Modules.Docker;
 using Gantry.Modules.Linux;
 using Gantry.Modules.Windows;
 using Gantry.Secrets.CyberArk;
+using Gantry.Secrets.Infisical;
+using Gantry.Secrets.OpenBao;
+using Gantry.Secrets.Passbolt;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Spectre.Console;
@@ -49,7 +52,7 @@ public sealed class CliDiscoveryTests
     {
         var modules = await RunJson("modules");
         var catalog = modules.GetProperty("modules").EnumerateArray().ToArray();
-        Assert.Equal(["apt", "core", "cyberark", "dnf", "docker", "linux", "windows"],
+        Assert.Equal(["apt", "core", "cyberark", "dnf", "docker", "infisical", "linux", "openbao", "passbolt", "windows"],
             catalog.Select(module => module.GetProperty("id").GetString()).Order(StringComparer.Ordinal));
         var dnf = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "dnf");
         Assert.Equal("Gantry.Modules.Dnf", dnf.GetProperty("package").GetString());
@@ -70,11 +73,42 @@ public sealed class CliDiscoveryTests
         var capabilities = await RunJson("capabilities");
         Assert.Equal(["linux", "windows"], Strings(capabilities.GetProperty("platforms")));
         Assert.Equal(["check", "plan", "apply"], Strings(capabilities.GetProperty("phases")));
+        Assert.Equal(["env", "file", "azureKeyVault"], Strings(capabilities.GetProperty("secretProviders")));
         var transports = capabilities.GetProperty("transports").EnumerateArray().ToArray();
         Assert.Equal("ssh", Assert.Single(transports, transport => transport.GetProperty("default").GetBoolean())
             .GetProperty("name").GetString());
         Assert.Equal(["windows"], Strings(Assert.Single(transports, transport => transport.GetProperty("name").GetString() == "winrm")
             .GetProperty("platforms")));
+    }
+
+    [Theory]
+    [InlineData("infisical", "Infisical")]
+    [InlineData("openbao", "OpenBao")]
+    [InlineData("passbolt", "Passbolt")]
+    public async Task DiscoveryDescribesOptionalControllerSecretProviders(string kind, string provider)
+    {
+        var package = $"Gantry.Secrets.{provider}";
+        var operation = $"Add{provider}SecretProvider";
+        var extensions = $"{provider}HostExtensions";
+        var modules = await RunJson("modules");
+        var module = Assert.Single(modules.GetProperty("modules").EnumerateArray(),
+            item => item.GetProperty("id").GetString() == kind);
+        Assert.Equal(package, module.GetProperty("package").GetString());
+        Assert.Equal(package, module.GetProperty("namespace").GetString());
+        Assert.Equal(["controller"], Strings(module.GetProperty("platforms")));
+        Assert.Equal([operation], Strings(module.GetProperty("operations")));
+
+        var (exitCode, output, terminal) = await Run("modules");
+        Assert.Equal(0, exitCode);
+        Assert.Empty(output);
+        Assert.Contains($"gantry add package {package}", terminal);
+
+        var docs = await RunJson("docs", $"{kind}.{operation}");
+        Assert.Equal(kind, docs.GetProperty("module").GetString());
+        Assert.Equal(extensions, docs.GetProperty("declaringType").GetString());
+        Assert.Equal(["controller"], Strings(docs.GetProperty("platforms")));
+        Assert.Equal([$"builder.{operation}();"], Strings(docs.GetProperty("examples")));
+        Assert.Contains("--skip-secrets", docs.GetProperty("plan").GetString());
     }
 
     [Fact]
@@ -190,6 +224,9 @@ public sealed class CliDiscoveryTests
         Assert.Contains("RenderJinja", script);
         Assert.Contains("ElevatedSession", script);
         Assert.Contains("RunAsSession", script);
+        Assert.Contains("AddInfisicalSecretProvider", script);
+        Assert.Contains("AddOpenBaoSecretProvider", script);
+        Assert.Contains("AddPassboltSecretProvider", script);
         Assert.Contains("project-environment", script);
         foreach (var (command, value) in new[]
         {
@@ -253,7 +290,8 @@ public sealed class CliDiscoveryTests
     {
         Type[] apiTypes = [typeof(StepBuilder), typeof(GantryHostBuilder), typeof(AptPackageExtensions),
             typeof(DnfPackageExtensions), typeof(ComposeStackExtensions), typeof(LinuxAccountExtensions),
-            typeof(WindowsInstallerExtensions), typeof(CyberArkHostExtensions)];
+            typeof(WindowsInstallerExtensions), typeof(CyberArkHostExtensions), typeof(InfisicalHostExtensions),
+            typeof(OpenBaoHostExtensions), typeof(PassboltHostExtensions)];
         var platformAssemblies = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
         var references = platformAssemblies.Concat(apiTypes.Select(type => type.Assembly.Location))
             .Distinct(StringComparer.OrdinalIgnoreCase).Select(path => MetadataReference.CreateFromFile(path));

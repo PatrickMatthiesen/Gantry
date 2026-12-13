@@ -519,7 +519,7 @@ internal sealed partial class PipelineRun
         }
         var secret = node.Secret.Resolve(host);
         if (secret is null || !PipelineChecker.ValidSecretSyntax(secret) ||
-            !request.Environment.SecretProviders.Any(provider => provider.Id == secret.Provider))
+            request.Environment.SecretProviders.FirstOrDefault(provider => provider.Id == secret.Provider) is not { } provider)
         {
             throw new StepException("SECRET_REFERENCE", "The runtime value does not identify a configured secret.");
         }
@@ -530,14 +530,14 @@ internal sealed partial class PipelineRun
         {
             // Resolve the secret even when the file comparison must wait, so plan still
             // checks the provider and registers the value for redaction.
-            var deferredLease = await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
+            var deferredLease = await ResolveSecret(secret, provider.Kind).ConfigureAwait(false);
             _activeSecrets.Enqueue((deferredLease, _redactor.Register(deferredLease)));
             host.Defer(node.Output);
             return new OperationResult(PlanDisposition.Deferred, "Provisional secret file comparison.");
         }
         using var current = await host.ControlSession.ReadSecretFileAsync(path, cancellationToken).ConfigureAwait(false);
         var accessMatches = await AccessMatches(host, path, access, current is not null).ConfigureAwait(false);
-        var lease = await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
+        var lease = await ResolveSecret(secret, provider.Kind).ConfigureAwait(false);
         _activeSecrets.Enqueue((lease, _redactor.Register(lease)));
         var changed = current is null || !_drift.Matches(lease, current.Bytes.Span) || !accessMatches;
         if (Planning)
@@ -550,6 +550,26 @@ internal sealed partial class PipelineRun
         if (changed)
             await ReplaceFile(host, path, lease.Bytes, access).ConfigureAwait(false);
         return SetChange(host, node.Output, changed);
+    }
+
+    private async ValueTask<SecretLease> ResolveSecret(SecretRef secret, string providerKind)
+    {
+        try
+        {
+            return await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            throw error switch
+            {
+                UnauthorizedAccessException => new StepException("SECRET_ACCESS_DENIED", "Access to the secret was denied."),
+                KeyNotFoundException => new StepException("SECRET_NOT_FOUND", "The secret, field, or version was not found."),
+                TimeoutException => new StepException("SECRET_LOOKUP_TIMEOUT", "The secret lookup timed out."),
+                FileNotFoundException when providerKind == "passbolt" => new StepException("PASSBOLT_CLI_MISSING",
+                    "The configured Passbolt CLI executable or configuration file is missing or inaccessible."),
+                _ => new StepException("STEP_FAILED", "The step failed.")
+            };
+        }
     }
 
     private async Task ReplaceFile(HostContext host, string path, ReadOnlyMemory<byte> desired, FileAccessSpec? access,
