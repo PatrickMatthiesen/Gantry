@@ -58,6 +58,11 @@ public sealed class CliDiscoveryTests
         Assert.Equal("Gantry.Modules.Dnf", dnf.GetProperty("package").GetString());
         Assert.Equal(["linux"], Strings(dnf.GetProperty("platforms")));
         Assert.Contains("EnsureDnfPackages", Strings(dnf.GetProperty("operations")));
+        var windows = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "windows");
+        Assert.Contains("ReadWindowsRebootRequired", Strings(windows.GetProperty("operations")));
+        var rebootDocs = await RunJson("docs", "windows.ReadWindowsRebootRequired");
+        Assert.Equal("WindowsRebootExtensions", rebootDocs.GetProperty("declaringType").GetString());
+        Assert.Equal(["windows"], Strings(rebootDocs.GetProperty("platforms")));
         var core = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "core");
         var coreOperations = Strings(core.GetProperty("operations"));
         Assert.Contains("RenderJinja", coreOperations);

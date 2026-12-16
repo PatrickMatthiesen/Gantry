@@ -34,8 +34,12 @@ public sealed record WindowsInstaller(string Path)
     /// </summary>
     public IReadOnlyList<string>? SilentArguments { get; init; }
 
-    /// <summary>Accepted installer exit codes. Code 3010 reports a pending reboot and defers registry verification until the next probe.</summary>
+    /// <summary>Installer exit codes that count as success.</summary>
     public IReadOnlyList<int> AcceptedExitCodes { get; init; } = Array.AsReadOnly(new[] { 0, 3010 });
+
+    /// <summary>Accepted exit codes that report a pending reboot and defer registry verification until the next probe.</summary>
+    /// <remarks>Defaults to code 3010. Use an empty list to disable reboot classification.</remarks>
+    public IReadOnlyList<int> RebootRequiredExitCodes { get; init; } = Array.AsReadOnly(new[] { 3010 });
 
     /// <summary>Runs the installer under SYSTEM from an already elevated administrator session.</summary>
     /// <remarks>
@@ -74,11 +78,11 @@ public static class WindowsInstallerExtensions
                 _ => throw new InvalidOperationException("The Windows package probe returned an invalid status.")
             },
             (_, _) => Install(spec),
-            result: result => MapResult(result, spec.AcceptedCodes));
+            result: result => MapResult(result, spec));
     }
 
     private sealed record InstallerSpec(string Path, bool IsMsi, string Key, string Arguments,
-        int[] AcceptedCodes, bool RunAsAdmin, int TimeoutSeconds);
+        int[] AcceptedCodes, int[] RebootCodes, bool RunAsAdmin, int TimeoutSeconds);
 
     private static InstallerSpec Snapshot(WindowsInstaller installer)
     {
@@ -130,6 +134,11 @@ public static class WindowsInstallerExtensions
         // values cannot be accidentally classified as success.
         if (codes.Length == 0 || codes.Any(code => code is < 0 or > ushort.MaxValue))
             throw new ArgumentException("AcceptedExitCodes must contain Win32 exit codes (0 through 65535).", nameof(installer));
+        ArgumentNullException.ThrowIfNull(installer.RebootRequiredExitCodes);
+        var rebootCodes = installer.RebootRequiredExitCodes.Distinct().ToArray();
+        if (rebootCodes.Any(code => code is < 0 or > ushort.MaxValue))
+            throw new ArgumentException("RebootRequiredExitCodes must contain Win32 exit codes (0 through 65535).", nameof(installer));
+
         if (installer.Timeout <= TimeSpan.Zero || installer.Timeout > TimeSpan.FromDays(1))
             throw new ArgumentOutOfRangeException(nameof(installer), "Timeout must be positive and at most one day.");
 
@@ -137,7 +146,7 @@ public static class WindowsInstallerExtensions
         if (commandLine.Length > 30_000)
             throw new ArgumentException("The installer command line is too long.", nameof(installer));
 
-        return new InstallerSpec(path, isMsi, key, commandLine, codes, installer.RunAsAdmin,
+        return new InstallerSpec(path, isMsi, key, commandLine, codes, rebootCodes, installer.RunAsAdmin,
             (int)Math.Ceiling(installer.Timeout.TotalSeconds));
     }
 
@@ -229,7 +238,7 @@ public static class WindowsInstallerExtensions
             return
         }
         # A reboot-required installation may not publish its registry key until after the reboot.
-        if ($installerExitCode -ne 3010) {
+        if (@({{string.Join(", ", spec.RebootCodes.Select(code => code.ToString(CultureInfo.InvariantCulture)))}}) -notcontains $installerExitCode) {
             {{RegistryProbe(spec.Key)}}
             if (-not $installed) { $global:LASTEXITCODE = 65537; return }
         }
@@ -392,15 +401,15 @@ public static class WindowsInstallerExtensions
         return output.EndsWith('\n') ? output[..^1] : output;
     }
 
-    private static ChangeResult MapResult(CommandResult result, int[] acceptedCodes)
+    private static ChangeResult MapResult(CommandResult result, InstallerSpec spec)
     {
         var line = ReadLine(result);
         if (!line.StartsWith(ExitPrefix, StringComparison.Ordinal) ||
             !int.TryParse(line.AsSpan(ExitPrefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var code) ||
             line != ExitPrefix + code.ToString(CultureInfo.InvariantCulture) ||
-            !acceptedCodes.Contains(code))
+            !spec.AcceptedCodes.Contains(code))
             throw new InvalidOperationException("The Windows installer returned an invalid exit-code record.");
-        return new ChangeResult(true) { RebootRequired = code == 3010 };
+        return new ChangeResult(true) { RebootRequired = spec.RebootCodes.Contains(code) };
     }
 
     private static string QuotePowerShell(string value)

@@ -44,12 +44,20 @@ public sealed class WindowsInstallerTests
     }
 
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(3010, true)]
-    [InlineData(42, false)]
-    public async Task AcceptedExitCodeMapsChangedAndRebootRequired(int code, bool reboot)
+    [InlineData(0, false, false, false)]
+    [InlineData(3010, false, false, true)]
+    [InlineData(1641, false, false, false)]
+    [InlineData(42, true, false, true)]
+    [InlineData(42, true, true, true)]
+    [InlineData(3010, true, true, false)]
+    public async Task AcceptedExitCodeMapsChangedAndRebootRequired(int code, bool custom, bool runAsAdmin, bool reboot)
     {
-        var installer = code == 42 ? Msi with { AcceptedExitCodes = [42] } : Msi;
+        var installer = Msi with
+        {
+            RunAsAdmin = runAsAdmin,
+            AcceptedExitCodes = [0, 3010, 1641, 42],
+            RebootRequiredExitCodes = custom ? [42] : Msi.RebootRequiredExitCodes
+        };
         var (pipeline, probe, apply) = Build(installer, changed: true, reboot: reboot);
         var fixture = Fixture(target => target.WithCommandResponse(probe.Script, Missing)
             .WithCommandResponse(apply.Script, new CommandResult(0, $"gantry.package.exit={code}\n", "")));
@@ -167,7 +175,7 @@ public sealed class WindowsInstallerTests
     {
         var (_, probe, apply) = Build(Msi with { RunAsAdmin = runAsAdmin });
         Assert.Contains(RegistryProbeBody(probe), apply.Script);
-        Assert.Contains("if ($installerExitCode -ne 3010)", apply.Script);
+        Assert.Contains("if (@(3010) -notcontains $installerExitCode)", apply.Script);
         Assert.Contains("if (-not $installed) { $global:LASTEXITCODE = 65537; return }", apply.Script);
         Assert.Contains("if ($installerExitCode -eq 0) { $global:LASTEXITCODE = 65536; return }", apply.Script);
         foreach (var script in new[] { probe.Script, apply.Script })
@@ -180,22 +188,29 @@ public sealed class WindowsInstallerTests
     }
 
     [Theory]
-    [InlineData(0, true, true, 0, "gantry.package.exit=0")]
-    [InlineData(0, false, true, 65537, "")]
-    [InlineData(3010, false, true, 0, "gantry.package.exit=3010")]
-    [InlineData(42, false, false, 65537, "")]
-    [InlineData(42, true, false, 0, "gantry.package.exit=42")]
-    [InlineData(0, true, false, 65536, "")]
-    [InlineData(1603, true, true, 1603, "")]
-    [InlineData(65536, true, true, 65538, "")]
-    [InlineData(65537, true, true, 65538, "")]
+    [InlineData(0, true, true, false, 0, "gantry.package.exit=0")]
+    [InlineData(0, false, true, false, 65537, "")]
+    [InlineData(3010, false, true, false, 0, "gantry.package.exit=3010")]
+    [InlineData(42, false, true, false, 42, "")]
+    [InlineData(42, false, false, false, 0, "gantry.package.exit=42")]
+    [InlineData(42, false, false, true, 0, "gantry.package.exit=42")]
+    [InlineData(3010, false, false, true, 65537, "")]
+    [InlineData(0, true, false, false, 65536, "")]
+    [InlineData(1603, true, true, false, 1603, "")]
+    [InlineData(65536, true, true, false, 65538, "")]
+    [InlineData(65537, true, true, false, 65538, "")]
     public async Task ApplyStatusProtocolWithMockedInstallerAndRegistry(int installerExitCode, bool installed,
-        bool acceptDefaultCodes, int expectedExitCode, string expectedOutput)
+        bool useDefaultCodes, bool runAsAdmin, int expectedExitCode, string expectedOutput)
     {
         if (!PowerShellAvailable())
             return;
 
-        var (_, probe, apply) = Build(acceptDefaultCodes ? Msi : Msi with { AcceptedExitCodes = [42] });
+        var installer = Msi with { RunAsAdmin = runAsAdmin };
+        if (!useDefaultCodes)
+            installer = installer with { AcceptedExitCodes = [42, 3010], RebootRequiredExitCodes = [42] };
+        else if (installerExitCode == 42)
+            installer = installer with { RebootRequiredExitCodes = [42] };
+        var (_, probe, apply) = Build(installer);
         // Exercise the actual status script through the persistent shell protocol, replacing only the
         // Windows-specific installer and registry operations with deterministic test values.
         var registryProbe = RegistryProbeBody(probe);
@@ -356,17 +371,20 @@ public sealed class WindowsInstallerTests
     {
         var arguments = new List<string> { "ALLUSERS=1" };
         var codes = new List<int> { 0 };
+        var rebootCodes = new List<int> { 0, 0 };
         var pipeline = PipelineBuilder.Build("package", graph => graph.EnsurePackage(
-            Msi with { SilentArguments = arguments, AcceptedExitCodes = codes }, Name));
+            Msi with { SilentArguments = arguments, AcceptedExitCodes = codes, RebootRequiredExitCodes = rebootCodes }, Name));
         arguments[0] = "modified";
         codes[0] = 42;
+        rebootCodes.Clear();
         var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
         var apply = node.BuildApply(true, null!);
         Assert.Contains("/quiet /norestart ALLUSERS=1", apply.Script);
         Assert.DoesNotContain("modified", apply.Script);
-        Assert.Contains("@(0) -notcontains $installerExitCode", apply.Script);
+        Assert.Equal(2, apply.Script.Split("@(0) -notcontains $installerExitCode").Length - 1);
         Assert.Throws<InvalidOperationException>(() => node.Result!(new CommandResult(0, "gantry.package.exit=42", "")));
         Assert.True(node.Result!(Success).Changed);
+        Assert.True(node.Result!(Success).RebootRequired);
     }
 
     [Theory]
@@ -379,6 +397,16 @@ public sealed class WindowsInstallerTests
     [InlineData(@"C:\setup.ps1")]
     [InlineData(@"C:\set*.msi")]
     public void RejectsInvalidPaths(string path) => Assert.ThrowsAny<ArgumentException>(() => Build(Msi with { Path = path }));
+
+    [Fact]
+    public void RebootClassificationCanBeDisabled()
+    {
+        Assert.Equal([3010], Msi.RebootRequiredExitCodes);
+        var pipeline = Build(Msi with { RebootRequiredExitCodes = [] }).Pipeline;
+        var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
+        Assert.False(node.Result!(new CommandResult(0, "gantry.package.exit=3010", "")).RebootRequired);
+        Assert.Contains("@() -notcontains $installerExitCode", node.BuildApply(true, null!).Script);
+    }
 
     [Fact]
     public void ValidatesInstallerOptions()
@@ -399,6 +427,9 @@ public sealed class WindowsInstallerTests
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [65536] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [65537] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { AcceptedExitCodes = [0x41303] }));
+        Assert.Throws<ArgumentNullException>(() => Build(Msi with { RebootRequiredExitCodes = null! }));
+        Assert.Throws<ArgumentException>(() => Build(Msi with { RebootRequiredExitCodes = [-1] }));
+        Assert.Throws<ArgumentException>(() => Build(Msi with { RebootRequiredExitCodes = [65536] }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.Zero }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.FromDays(2) }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { RunAsAdmin = true, SilentArguments = ["%TEMP%"] }));
