@@ -23,3 +23,23 @@ public abstract partial class StepBuilder
             StepName(name, "Render Jinja template"));
     }
 }
+
+public static class JinjaRenderingExtensions
+{
+    /// <summary>Renders a Jinja template using non-secret variables projected from two resolved values.</summary>
+    public static ValueRef<ReadOnlyMemory<byte>> RenderJinja<TFirst, TSecond>(
+        this StepBuilder builder,
+        JinjaTemplate template,
+        ValueRef<TFirst> first,
+        ValueRef<TSecond> second,
+        Func<TFirst, TSecond, IReadOnlyDictionary<string, object?>> variables,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(variables);
+        return builder.RenderBytes(first, second,
+            (firstValue, secondValue) => template.Render(template.BindVariables(variables(firstValue, secondValue))),
+            StepBuilder.StepName(name, "Render Jinja template"));
+    }
+}

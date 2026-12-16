@@ -114,7 +114,10 @@ internal static class TargetCommands
         """;
 
     public static ShellCommand SetNtfs(string path, NtfsFileAccess access) =>
-        Ntfs("ntfs-set", path, access, """
+        Ntfs("ntfs-set", path, access, access.Mode == NtfsAccessMode.Grant ? """
+        foreach ($rule in $desired.Values) { $acl.AddAccessRule($rule) }
+        Set-Acl -LiteralPath $env:GANTRY_ENGINE_PATH -AclObject $acl
+        """ : """
         $acl.SetAccessRuleProtection($true, $false)
         foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRuleSpecific($rule) }
         foreach ($rule in $desired.Values) { $acl.AddAccessRule($rule) }
@@ -122,7 +125,23 @@ internal static class TargetCommands
         """);
 
     public static ShellCommand CheckNtfs(string path, NtfsFileAccess access) =>
-        Ntfs("ntfs-read", path, access, """
+        Ntfs("ntfs-read", path, access, access.Mode == NtfsAccessMode.Grant ? """
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        $matches = $true
+        foreach ($entry in $desired.GetEnumerator()) {
+            $effective = 0
+            foreach ($rule in $rules) {
+                if ($rule.IdentityReference.Value -eq $entry.Key -and
+                    $rule.AccessControlType -eq 'Allow' -and
+                    (([int]$rule.PropagationFlags -band [int][Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0)) {
+                    $effective = $effective -bor [int]$rule.FileSystemRights
+                }
+            }
+            $required = [int]$entry.Value.FileSystemRights
+            if (($effective -band $required) -ne $required) { $matches = $false }
+        }
+        if ($matches) { '1' } else { '0' }
+        """ : """
         $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
         $matches = $acl.AreAccessRulesProtected -and $rules.Count -eq $desired.Count
         foreach ($rule in $rules) {
@@ -150,7 +169,9 @@ internal static class TargetCommands
         path = path.Replace('/', '\\');
         if (path.Length >= 4 && path[0] == '\\' && char.IsAsciiLetter(path[1]) && path[2] == ':' && path[3] == '\\')
             path = path[1..];
-        return Command(verb, PowerShell(DesiredNtfs + "\n" + script), [(PathKey, path), (ArgumentKey, serialized)]);
+        var mode = access.Mode == NtfsAccessMode.Grant ? "grant" : "exact";
+        return Command(verb, PowerShell(DesiredNtfs + "\n" + script),
+            [(PathKey, path), (ArgumentKey, serialized), (FormatKey, mode)]);
 
         void Add(IEnumerable<string> identities, string rights)
         {

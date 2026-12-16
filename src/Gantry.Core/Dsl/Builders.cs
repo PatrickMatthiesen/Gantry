@@ -80,14 +80,18 @@ public abstract partial class StepBuilder
         DispatchPolicy? dispatch = null,
         int? maxInFlight = null,
         FailurePolicy? onFailure = null,
-        string? name = null)
+        string? name = null,
+        bool optional = false)
     {
         ArgumentNullException.ThrowIfNull(targets);
         if (maxInFlight is int limit)
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(limit, nameof(maxInFlight));
 
         _steps.Add(new ScopeNode(StepName(name, $"Scope {targets}"), targets, dispatch ?? new DispatchPolicy.All(),
-            maxInFlight, BuildBlock(new ScopeBuilder(), body), onFailure ?? new FailurePolicy.Stop()));
+            maxInFlight, BuildBlock(new ScopeBuilder(), body), onFailure ?? new FailurePolicy.Stop())
+        {
+            Optional = optional
+        });
     }
 
     public void Session(
@@ -102,7 +106,12 @@ public abstract partial class StepBuilder
             BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()));
     }
 
-    /// <summary>Runs a named session on an isolated elevated Linux connection.</summary>
+    /// <summary>
+    /// Runs a named session on an isolated elevated connection.
+    /// On Linux, requests root elevation; on Windows, opens an isolated session and verifies
+    /// that the connection already holds Administrator privileges (failing with ELEVATION_REQUIRED
+    /// if unelevated, without attempting to bypass UAC).
+    /// </summary>
     public void ElevatedSession(
         string name,
         Action<SessionBuilder> body,
@@ -115,7 +124,7 @@ public abstract partial class StepBuilder
             BuildBlock(new SessionBuilder(), body), onFailure ?? new FailurePolicy.Stop()) { Elevate = true });
     }
 
-    /// <summary>Runs a scoped Linux session as the named account.</summary>
+    /// <summary>Runs a scoped Linux session as the named account. Linux only.</summary>
     public void RunAsSession(
         string name,
         string user,
@@ -172,7 +181,7 @@ public abstract partial class StepBuilder
             values => compute(values.Read(first), values.Read(second)));
     }
 
-    protected static string StepName(string? name, string defaultName)
+    protected internal static string StepName(string? name, string defaultName)
     {
         if (name is null)
             return defaultName;

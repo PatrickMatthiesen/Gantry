@@ -225,6 +225,25 @@ public abstract partial class StepBuilder
     public ValueRef<ChangeResult> EnsureSymlink(ValueRef<string> path, ValueRef<string> target, string? name = null) =>
         EnsureSymlink(PlatformProfile<string>.FromValue(path), PlatformProfile<string>.FromValue(target), name);
 
+    /// <summary>Ensures POSIX ownership/mode or Windows NTFS ACLs on an existing file or directory without rewriting file contents.</summary>
+    public ValueRef<ChangeResult> EnsureFileAccess(
+        PlatformProfile<string> path,
+        PlatformProfile<FileAccessSpec> access,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        ArgumentNullException.ThrowIfNull(access);
+        return AddOutput<ChangeResult>(name, Describe("Ensure file access", path, value => value),
+            output => new EnsureFileAccessNode(output.Name, path, access, output));
+    }
+
+    /// <summary>Ensures POSIX ownership/mode or Windows NTFS ACLs on an existing file or directory without rewriting file contents.</summary>
+    public ValueRef<ChangeResult> EnsureFileAccess(
+        ValueRef<string> path,
+        PlatformProfile<FileAccessSpec> access,
+        string? name = null) =>
+        EnsureFileAccess(PlatformProfile<string>.FromValue(path), access, name);
+
     public ValueRef<ChangeResult> WriteSecretFile(
         PlatformProfile<string> path,
         Operand<SecretRef> secret,

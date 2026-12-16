@@ -57,7 +57,60 @@ public abstract partial class StepBuilder
             StepName(name, "Render Liquid template"));
     }
 
-    private static T RenderInput<T>(T value) => value is SecretRef or SecretLease
+    internal static T RenderInput<T>(T value) => value is SecretRef or SecretLease
         ? throw new ArgumentException("Configuration rendering accepts only non-secret inputs.")
         : value;
+}
+
+public static class RenderingExtensions
+{
+    /// <summary>Renders UTF-8 text combining two resolved values (for example, a controller ScopeOutput and a per-target value).</summary>
+    public static ValueRef<ReadOnlyMemory<byte>> RenderText<TFirst, TSecond>(
+        this StepBuilder builder,
+        ValueRef<TFirst> first,
+        ValueRef<TSecond> second,
+        Func<TFirst, TSecond, string> render,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(render);
+        return builder.Compute<TFirst, TSecond, ReadOnlyMemory<byte>>(first, second,
+            (firstValue, secondValue) => Encoding.UTF8.GetBytes(render(
+                StepBuilder.RenderInput(firstValue), StepBuilder.RenderInput(secondValue))),
+            StepBuilder.StepName(name, "Render text"));
+    }
+
+    /// <summary>Renders bytes combining two resolved values (for example, a controller ScopeOutput and a per-target value).</summary>
+    public static ValueRef<ReadOnlyMemory<byte>> RenderBytes<TFirst, TSecond>(
+        this StepBuilder builder,
+        ValueRef<TFirst> first,
+        ValueRef<TSecond> second,
+        Func<TFirst, TSecond, ReadOnlyMemory<byte>> render,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(render);
+        return builder.Compute<TFirst, TSecond, ReadOnlyMemory<byte>>(first, second,
+            (firstValue, secondValue) => render(
+                StepBuilder.RenderInput(firstValue), StepBuilder.RenderInput(secondValue)).ToArray(),
+            StepBuilder.StepName(name, "Render bytes"));
+    }
+
+    /// <summary>Renders a Liquid template using variables projected from two resolved values.</summary>
+    public static ValueRef<ReadOnlyMemory<byte>> RenderLiquid<TFirst, TSecond>(
+        this StepBuilder builder,
+        LiquidTemplate template,
+        ValueRef<TFirst> first,
+        ValueRef<TSecond> second,
+        Func<TFirst, TSecond, IReadOnlyDictionary<string, object?>> variables,
+        string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(template);
+        ArgumentNullException.ThrowIfNull(variables);
+        return builder.Compute(first, second,
+            (firstValue, secondValue) => template.Render(LiquidTemplate.BindVariables(variables(
+                StepBuilder.RenderInput(firstValue), StepBuilder.RenderInput(secondValue)))),
+            StepBuilder.StepName(name, "Render Liquid template"));
+    }
 }
