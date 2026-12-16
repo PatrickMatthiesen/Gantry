@@ -59,12 +59,21 @@ public sealed class CliDiscoveryTests
         Assert.Equal(["linux"], Strings(dnf.GetProperty("platforms")));
         Assert.Contains("EnsureDnfPackages", Strings(dnf.GetProperty("operations")));
         var windows = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "windows");
-        Assert.Contains("ReadWindowsRebootRequired", Strings(windows.GetProperty("operations")));
+        var windowsOperations = Strings(windows.GetProperty("operations"));
+        Assert.Contains("ReadWindowsRebootRequired", windowsOperations);
+        Assert.Contains("EnsureRegistryValue", windowsOperations);
+        Assert.Contains("EnsureScheduledTask", windowsOperations);
+        Assert.Contains("EnsureWindowsLocalUser", windowsOperations);
+        Assert.Contains("EnsureWindowsLocalGroupMember", windowsOperations);
+        Assert.Contains("EnsureWindowsUserRight", windowsOperations);
+        Assert.Contains("EnsureWindowsFirewallRule", windowsOperations);
+        Assert.Contains("EnsureWindowsCertificate", windowsOperations);
         var rebootDocs = await RunJson("docs", "windows.ReadWindowsRebootRequired");
         Assert.Equal("WindowsRebootExtensions", rebootDocs.GetProperty("declaringType").GetString());
         Assert.Equal(["windows"], Strings(rebootDocs.GetProperty("platforms")));
         var core = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "core");
         var coreOperations = Strings(core.GetProperty("operations"));
+        Assert.Contains("EnsureFileAccess", coreOperations);
         Assert.Contains("RenderJinja", coreOperations);
         Assert.Contains("ElevatedSession", coreOperations);
         Assert.Contains("RunAsSession", coreOperations);
@@ -139,7 +148,7 @@ public sealed class CliDiscoveryTests
 
     [Theory]
     [InlineData("RenderJinja", "linux,windows", "trusted controller Python 3.8 or later with Jinja2 3.1.6", "runs Python on the controller")]
-    [InlineData("ElevatedSession", "linux", "non-interactive sudo", "verifies root")]
+    [InlineData("ElevatedSession", "linux,windows", "non-interactive sudo", "verifies root or Administrator elevation")]
     [InlineData("RunAsSession", "linux", "non-interactive sudo as that account", "verifies the requested account")]
     public async Task CoreDocsDescribeDependenciesAndPlanBehavior(
         string operation, string platforms, string requirement, string plan)
