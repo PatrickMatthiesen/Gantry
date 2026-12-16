@@ -394,8 +394,57 @@ public static class WindowsFirewallExtensions
     private static bool IsAnyList(string[] values) =>
         values.Length == 1 && values[0].Equals("Any", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsUnconstrainedPorts(string[] ports) =>
-        IsAnyList(ports) || ports.Contains("1-65535", StringComparer.Ordinal);
+    private static bool IsUnconstrainedPorts(string[] ports)
+    {
+        if (IsAnyList(ports))
+            return true;
+
+        var intervals = new List<(int Start, int End)>(ports.Length);
+        foreach (var entry in ports)
+        {
+            var dash = entry.IndexOf('-');
+            if (dash < 0)
+            {
+                if (int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out var single))
+                    intervals.Add((single, single));
+            }
+            else if (int.TryParse(entry.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
+                int.TryParse(entry.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var end))
+            {
+                intervals.Add((start, end));
+            }
+        }
+
+        if (intervals.Count == 0)
+            return false;
+
+        intervals.Sort(static (left, right) =>
+        {
+            var byStart = left.Start.CompareTo(right.Start);
+            return byStart != 0 ? byStart : left.End.CompareTo(right.End);
+        });
+
+        var currentStart = intervals[0].Start;
+        var currentEnd = intervals[0].End;
+        for (var i = 1; i < intervals.Count; i++)
+        {
+            var next = intervals[i];
+            if (next.Start <= currentEnd + 1)
+            {
+                if (next.End > currentEnd)
+                    currentEnd = next.End;
+            }
+            else
+            {
+                if (currentStart == 1 && currentEnd == 65535)
+                    return true;
+                currentStart = next.Start;
+                currentEnd = next.End;
+            }
+        }
+
+        return currentStart == 1 && currentEnd == 65535;
+    }
 
     private static bool IsUnconstrainedAddresses(string[] addresses) =>
         IsAnyList(addresses) ||

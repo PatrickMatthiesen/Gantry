@@ -475,6 +475,24 @@ public sealed class WindowsFirewallTests
         Assert.False(plan2.Changed);
     }
 
+    [Theory]
+    [InlineData("1-30000", "30001-65535")]
+    [InlineData("1-40000", "20000-65535")]
+    [InlineData("1", "2-65534", "65535")]
+    public void RejectsBroadInboundBlockAcrossAdjacentOrOverlappingPortRanges(params string[] ports)
+    {
+        var rule = new WindowsFirewallRule("Block Split All")
+        {
+            Direction = WindowsFirewallDirection.Inbound,
+            Action = WindowsFirewallAction.Block,
+            Protocol = WindowsFirewallProtocol.Tcp,
+            LocalPorts = ports
+        };
+
+        var error = Assert.Throws<ArgumentException>(() => Build(rule));
+        Assert.Contains("AllowBroadInboundBlock", error.Message);
+    }
+
     private static Pipeline Build(WindowsFirewallRule rule, ChangeResult? expected = null) =>
         PipelineBuilder.Build("firewall", graph =>
         {

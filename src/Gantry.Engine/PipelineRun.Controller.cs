@@ -139,8 +139,10 @@ internal sealed partial class PipelineRun
 
     private static bool HasSecretBindings(PlatformProfile<ShellCommand>? profile)
     {
-        if (profile is null || profile.Reference is not null)
+        if (profile is null)
             return false;
+        if (profile.Reference is not null)
+            return true;
         return (profile.TrySelect(TargetOs.Linux, out var linux) && linux.SecretBindings is { Count: > 0 }) ||
             (profile.TrySelect(TargetOs.Windows, out var windows) && windows.SecretBindings is { Count: > 0 });
     }

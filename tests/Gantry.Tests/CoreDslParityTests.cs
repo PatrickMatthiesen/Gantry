@@ -516,6 +516,201 @@ public sealed class CoreDslParityTests
         Assert.All(result.Steps, step => Assert.Null(step.Summary));
     }
 
+    [Fact]
+    public async Task DynamicSecretCommandInControllerPipelineSuppressesSummaries()
+    {
+        var secretRef = new SecretRef("vault", "dyn-secret");
+        const string secretText = "dynamic-secret-99";
+        var (engine, transport) = CreateEngine(new Dictionary<SecretRef, byte[]>
+        {
+            [secretRef] = Encoding.UTF8.GetBytes(secretText)
+        });
+        var host = LinuxTarget("linux-1");
+        var mem = transport.AddHost(host);
+        mem.CommandHandler = (_, command, _) => command.Script == "dyn-probe"
+            ? ValueTask.FromResult<CommandResult?>(new CommandResult(0, "derived-output", ""))
+            : ValueTask.FromResult<CommandResult?>(null);
+
+        var pipeline = PipelineBuilder.Build("dyn-secret-controller", graph =>
+        {
+            var exported = graph.ScopeOutput(new AllTargets(), s =>
+            {
+                var cmd = s.Compute(() => new ShellCommand("dyn-probe")
+                {
+                    SecretBindings = new Dictionary<string, SecretRef> { ["SECRET_FILE"] = secretRef }
+                });
+                var res = s.ReadExec(cmd);
+                return s.Compute(res, r => r.StandardOutput);
+            });
+            graph.Scope(new AllTargets(), s =>
+            {
+                var rendered = s.RenderText(exported, value => $"value={value}\n");
+                s.WriteFile(s.Platform.Linux("/etc/derived.conf"), rendered);
+            });
+        });
+
+        var result = await engine.PlanAsync(new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [host],
+            SecretProviders = [MemoryProvider]
+        }));
+
+        Assert.True(result.Succeeded, string.Join("\n", result.Diagnostics));
+        Assert.All(result.Steps, step => Assert.Null(step.Diff));
+    }
+
+    [Fact]
+    public async Task DynamicWaitUntilWithSecretBindingsRedactsExitCodeInSummary()
+    {
+        var secretRef = new SecretRef("vault", "wait-secret");
+        var (engine, transport) = CreateEngine(new Dictionary<SecretRef, byte[]>
+        {
+            [secretRef] = Encoding.UTF8.GetBytes("wait-secret-val")
+        });
+        var host = LinuxTarget("linux-1");
+        var mem = transport.AddHost(host);
+        mem.CommandHandler = (_, command, _) => command.Script == "dyn-wait"
+            ? ValueTask.FromResult<CommandResult?>(new CommandResult(7, "nope", ""))
+            : ValueTask.FromResult<CommandResult?>(null);
+
+        var pipeline = PipelineBuilder.Build("dyn-wait-secret", graph =>
+        {
+            var cmd = graph.Compute(() => new ShellCommand("dyn-wait")
+            {
+                SecretBindings = new Dictionary<string, SecretRef> { ["SECRET_FILE"] = secretRef }
+            });
+            graph.WaitUntil(cmd, r => r.ExitCode == 7, TimeSpan.FromMilliseconds(10), TimeSpan.FromSeconds(1), "wait dyn");
+        });
+
+        var result = await engine.ApplyAsync(new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [host],
+            SecretProviders = [MemoryProvider]
+        }));
+
+        Assert.True(result.Succeeded, string.Join("\n", result.Diagnostics));
+        var step = Assert.Single(result.Steps, s => s.Path.Contains("wait dyn"));
+        Assert.Contains("Command result redacted.", step.Summary);
+        Assert.DoesNotContain("Exit code 7", step.Summary);
+    }
+
+    [Fact]
+    public async Task WaitUntilTimeoutCancelsSlowSecretResolution()
+    {
+        var secretRef = new SecretRef("vault", "slow-secret");
+        var transport = new InMemoryTargetTransport();
+        var host = LinuxTarget("linux-1");
+        transport.AddHost(host);
+        var provider = new SlowSecretProvider("vault");
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([provider]));
+
+        var pipeline = PipelineBuilder.Build("wait-slow-secret", graph =>
+        {
+            var cmd = new ShellCommand("probe")
+            {
+                SecretBindings = new Dictionary<string, SecretRef> { ["SECRET_FILE"] = secretRef }
+            };
+            graph.WaitUntil(cmd, r => r.ExitCode == 0, TimeSpan.FromMilliseconds(10), TimeSpan.FromMilliseconds(80), "wait slow");
+        });
+
+        var result = await engine.ApplyAsync(new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [host],
+            SecretProviders = [MemoryProvider]
+        }));
+
+        Assert.False(result.Succeeded);
+        Assert.True(provider.ObservedCancellation);
+        Assert.Contains(result.Diagnostics, d => d.Code == "WAIT_UNTIL_TIMEOUT");
+    }
+
+    [Fact]
+    public async Task SecretCleanupFailureIsReportedEvenWhenCommandFails()
+    {
+        var secretRef = new SecretRef("vault", "cleanup-secret");
+        var innerTransport = new InMemoryTargetTransport();
+        var host = LinuxTarget("linux-1");
+        var mem = innerTransport.AddHost(host);
+        mem.CommandHandler = (_, command, _) => command.Script == "failing-cmd"
+            ? ValueTask.FromResult<CommandResult?>(new CommandResult(1, "", "boom"))
+            : ValueTask.FromResult<CommandResult?>(null);
+        var transport = new FailingStageDeleteTransport(innerTransport);
+        var engine = new GantryEngine(transport, new CompositeSecretResolver([
+            new InMemorySecretProvider("vault", new Dictionary<SecretRef, byte[]>
+            {
+                [secretRef] = Encoding.UTF8.GetBytes("cleanup-secret-val")
+            })
+        ]));
+
+        var pipeline = PipelineBuilder.Build("cleanup-on-fail", graph =>
+        {
+            graph.ExecWrite(new ShellCommand("failing-cmd")
+            {
+                SecretBindings = new Dictionary<string, SecretRef> { ["SECRET_FILE"] = secretRef }
+            }, "run failing");
+        });
+
+        var result = await engine.ApplyAsync(new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [host],
+            SecretProviders = [MemoryProvider]
+        }));
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, d => d.Code == "EXEC_WRITE_FAILED");
+        Assert.Contains(result.Diagnostics, d => d.Code == "STAGE_CLEANUP");
+    }
+
+    private sealed class SlowSecretProvider(string id) : ISecretProvider
+    {
+        public string Id { get; } = id;
+        public bool ObservedCancellation { get; private set; }
+
+        public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
+                return new SecretLease("late"u8.ToArray());
+            }
+            catch (OperationCanceledException)
+            {
+                ObservedCancellation = true;
+                throw;
+            }
+        }
+    }
+
+    private sealed class FailingStageDeleteTransport(InMemoryTargetTransport inner) : ITargetTransport
+    {
+        public async ValueTask<ITargetSession> OpenSessionAsync(TargetHost target, CancellationToken cancellationToken = default) =>
+            new FailingStageDeleteSession(await inner.OpenSessionAsync(target, cancellationToken));
+
+        private sealed class FailingStageDeleteSession(ITargetSession inner) : ITargetSession
+        {
+            public TargetHost Target => inner.Target;
+            public ValueTask<bool> CheckElevationAsync(CancellationToken cancellationToken = default) => inner.CheckElevationAsync(cancellationToken);
+            public ValueTask<CommandResult> ExecuteAsync(ShellCommand command, CancellationToken cancellationToken = default) => inner.ExecuteAsync(command, cancellationToken);
+            public ValueTask<ReadOnlyMemory<byte>?> ReadFileAsync(string path, CancellationToken cancellationToken = default) => inner.ReadFileAsync(path, cancellationToken);
+            public ValueTask<ZeroingBuffer?> ReadSecretFileAsync(string path, CancellationToken cancellationToken = default) => inner.ReadSecretFileAsync(path, cancellationToken);
+            public ValueTask<string> GetFileStagePathAsync(string destination, Guid token, CancellationToken cancellationToken = default) => inner.GetFileStagePathAsync(destination, token, cancellationToken);
+            public ValueTask StageFileAsync(string stagedPath, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default) => inner.StageFileAsync(stagedPath, content, cancellationToken);
+            public ValueTask<CommandResult> ValidateStagedFileAsync(string stagedPath, string validateCommand, CancellationToken cancellationToken = default) => inner.ValidateStagedFileAsync(stagedPath, validateCommand, cancellationToken);
+            public ValueTask<bool> PublishStagedFileAsync(string stagedPath, string destinationPath, FileRevision? expected, bool preserveStagedAccess = false, CancellationToken cancellationToken = default, bool backup = false) => inner.PublishStagedFileAsync(stagedPath, destinationPath, expected, preserveStagedAccess, cancellationToken, backup);
+            public ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default) => throw new IOException("simulated cleanup failure");
+            public ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default) => inner.WriteFileAsync(path, content, cancellationToken);
+            public ValueTask AtomicReplaceAsync(string sourcePath, string destinationPath, CancellationToken cancellationToken = default) => inner.AtomicReplaceAsync(sourcePath, destinationPath, cancellationToken);
+            public ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default) => inner.DeleteFileAsync(path, cancellationToken);
+            public ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
+            public ValueTask ChmodAsync(string path, UnixFileMode mode, CancellationToken cancellationToken = default) => inner.ChmodAsync(path, mode, cancellationToken);
+            public ValueTask<bool> EnsureDirectoryAsync(string path, bool apply, CancellationToken cancellationToken = default, FileAccessSpec? access = null) => inner.EnsureDirectoryAsync(path, apply, cancellationToken, access);
+            public ValueTask<bool> EnsureSymlinkAsync(string path, string target, bool apply, CancellationToken cancellationToken = default, bool allowMissingParent = false) => inner.EnsureSymlinkAsync(path, target, apply, cancellationToken, allowMissingParent);
+            public ValueTask<ITargetSession> RebootAsync(TimeSpan timeout, CancellationToken cancellationToken = default) => inner.RebootAsync(timeout, cancellationToken);
+            public ValueTask<ITargetSession> OpenChildSessionAsync(string name, ShellKind? shell, CancellationToken cancellationToken = default) => inner.OpenChildSessionAsync(name, shell, cancellationToken);
+            public ValueTask DisposeAsync() => inner.DisposeAsync();
+        }
+    }
+
     private sealed class InMemorySecretProvider(string id, IReadOnlyDictionary<SecretRef, byte[]> values) : ISecretProvider
     {
         public string Id { get; } = id;
