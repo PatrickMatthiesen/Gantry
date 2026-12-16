@@ -312,13 +312,16 @@ internal static class DiscoveryCatalog
                     "ValueRef<ChangeResult> EnsureSystemdTimer(this StepBuilder builder, string id, (string ServiceContent, string TimerContent) units, string? name = null)"
                 ])
         ]),
-        new("windows", "Gantry.Modules.Windows", "Gantry.Modules.Windows", Windows, "Windows installers and features.",
+        new("windows", "Gantry.Modules.Windows", "Gantry.Modules.Windows", Windows, "Windows installers, features, and reboot detection.",
         [
             new("EnsurePackage", "WindowsInstallerExtensions", "Installs a machine-wide MSI or EXE using a registry detection key.",
                 "An existing detection key satisfies the desired state. The key indicates presence.",
                 "Plan queries both machine-wide registry views. Apply runs the installer when the detection key is missing.",
                 ["scope.EnsurePackage(new WindowsInstaller(@\"C:\\Installers\\example.msi\") { ProductCode = productCode });"],
                 ["ValueRef<ChangeResult> EnsurePackage(this StepBuilder s, WindowsInstaller installer, string? name = null)"]),
+            new("ReadWindowsRebootRequired", "WindowsRebootExtensions", "Reads Windows servicing and update reboot markers and returns a change trigger.", ReadOnly, ReadProbe,
+                ["var pending = scope.ReadWindowsRebootRequired();", "scope.Reboot(ifChanged: [pending]);"],
+                ["ValueRef<ChangeResult> ReadWindowsRebootRequired(this StepBuilder builder, string? name = null)"]),
             new("EnsureWindowsFeature", "WindowsFeatureExtensions", "Reconciles a Windows feature using Server Manager or DISM.",
                 "An installed or removed feature in the requested state produces no change.",
                 "Plan queries the selected Windows feature API. Apply changes the feature and reports whether a reboot is required.",
