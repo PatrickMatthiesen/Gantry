@@ -631,11 +631,17 @@ public sealed class InMemoryTargetSession : ITargetSession
                 return Success();
             case "ntfs-set":
                 path = InMemoryTarget.NormalizePath(path, Target.Os);
-                Host.AccessRules[path] = argument;
+                Host.AccessRules[path] = Arg(TargetCommands.FormatKey) == "grant"
+                    ? MergeNtfsGrants(Host.AccessRules.GetValueOrDefault(path), argument)
+                    : argument;
                 return Success();
             case "ntfs-read":
                 path = InMemoryTarget.NormalizePath(path, Target.Os);
-                return Success(Host.AccessRules.GetValueOrDefault(path) == argument ? "1" : "0");
+                var currentRules = Host.AccessRules.GetValueOrDefault(path);
+                var ntfsMatches = Arg(TargetCommands.FormatKey) == "grant"
+                    ? NtfsGrantsSatisfied(currentRules, argument)
+                    : currentRules == argument;
+                return Success(ntfsMatches ? "1" : "0");
             case "digest":
                 return Success(Host.Files.TryGetValue(path, out var data) ? Convert.ToHexString(SHA256.HashData(data)) : "");
             case "download":
@@ -685,6 +691,71 @@ public sealed class InMemoryTargetSession : ITargetSession
         if (TargetCommands.TryPosixId(identity, out var id))
             return (id == 0 ? "root" : "UNKNOWN", id.ToString(CultureInfo.InvariantCulture));
         return (identity, "-");
+    }
+
+    private sealed record SimulatedNtfsRule(string Identity, string Rights, string? Type = null);
+
+    private static List<SimulatedNtfsRule> ParseNtfsRules(string? json) =>
+        string.IsNullOrWhiteSpace(json)
+            ? []
+            : JsonSerializer.Deserialize<List<SimulatedNtfsRule>>(json) ?? [];
+
+    private static HashSet<string> ParseNtfsRights(string rights)
+    {
+        var tokens = rights.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (tokens.Contains("FullControl"))
+        {
+            tokens.Add("Read");
+            tokens.Add("Write");
+        }
+        return tokens;
+    }
+
+    private static bool NtfsGrantsSatisfied(string? existingJson, string desiredJson)
+    {
+        var existing = ParseNtfsRules(existingJson);
+        foreach (var desired in ParseNtfsRules(desiredJson))
+        {
+            var effective = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var rule in existing.Where(rule =>
+                !string.Equals(rule.Type, "Deny", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(rule.Identity, desired.Identity, StringComparison.OrdinalIgnoreCase)))
+            {
+                effective.UnionWith(ParseNtfsRights(rule.Rights));
+            }
+            if (!ParseNtfsRights(desired.Rights).IsSubsetOf(effective))
+                return false;
+        }
+        return true;
+    }
+
+    private static string MergeNtfsGrants(string? existingJson, string desiredJson)
+    {
+        var existing = ParseNtfsRules(existingJson);
+        var denies = existing.Where(rule => string.Equals(rule.Type, "Deny", StringComparison.OrdinalIgnoreCase)).ToList();
+        var allows = new SortedDictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rule in existing.Where(rule => !string.Equals(rule.Type, "Deny", StringComparison.OrdinalIgnoreCase)))
+        {
+            if (!allows.TryGetValue(rule.Identity, out var set))
+                allows[rule.Identity] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            set.UnionWith(ParseNtfsRights(rule.Rights));
+        }
+        foreach (var desired in ParseNtfsRules(desiredJson))
+        {
+            if (!allows.TryGetValue(desired.Identity, out var set))
+                allows[desired.Identity] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            set.UnionWith(ParseNtfsRights(desired.Rights));
+        }
+
+        var merged = allows.Select(entry => new SimulatedNtfsRule(
+            entry.Key.ToUpperInvariant(),
+            entry.Value.Contains("FullControl")
+                ? "FullControl"
+                : string.Join(", ", entry.Value.OrderBy(right => right, StringComparer.OrdinalIgnoreCase))))
+            .Concat(denies)
+            .ToArray();
+        return JsonSerializer.Serialize(merged);
     }
 
     private void Extract(string path, string directory, string format, string digest)

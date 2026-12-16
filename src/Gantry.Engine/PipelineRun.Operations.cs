@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text;
 using Gantry.Core.Abstractions;
@@ -20,7 +21,7 @@ internal sealed partial class PipelineRun
             summary: !Planning && node is WaitUntilNode wait ? DescribeWait(wait) : null, reconcileKind: reconcileKind);
         try
         {
-            var result = await Operation(node, host).ConfigureAwait(false);
+            var result = await Operation(node, host, path).ConfigureAwait(false);
             if (Planning)
             {
                 RecordPlannedChange(node, host, result.Disposition);
@@ -52,7 +53,7 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task<OperationResult> Operation(IrNode node, HostContext host, CancellationToken? probeToken = null)
+    private async Task<OperationResult> Operation(IrNode node, HostContext host, string[] stepPath, CancellationToken? probeToken = null)
     {
         switch (node)
         {
@@ -78,7 +79,7 @@ internal sealed partial class PipelineRun
             case ReadServiceNode read:
                 if (Planning && host.Plan.PendingReboot)
                     throw new DeferredValueException();
-                var service = read.Service.Select(host.Os);
+                var service = read.Service.Resolve(host.Os, host);
                 var state = await ReadService(host, service, probeToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
@@ -87,22 +88,30 @@ internal sealed partial class PipelineRun
             case ReadExecNode read:
                 if (Planning && (host.Shell.DeferredCommand || host.Plan.PendingReboot))
                     throw new DeferredValueException();
-                var command = await host.Session.ExecuteAsync(read.Command.Resolve(host.Os, host), probeToken ?? cancellationToken)
+                var readSpec = read.Command.Resolve(host.Os, host);
+                var readHasSecrets = readSpec.SecretBindings is { Count: > 0 };
+                if (Planning && readHasSecrets && skipSecrets)
+                {
+                    host.Defer(read.Output);
+                    return new OperationResult(PlanDisposition.Deferred, "Unknown. Secret resolution was skipped.");
+                }
+                var command = await ExecuteCommandWithSecretsAsync(host, readSpec, inActiveShell: true, probeToken, stepPath)
                     .ConfigureAwait(false);
                 var pending = Planning && (host.Plan.UnknownEffects || host.Plan.StoppedService ||
                     host.Plan.Files.Count > 0 || host.Plan.Services.Count > 0);
-                var summary = read.Redacted || _suppressSummaries ? null : SummarizeReadExec(command, pending);
+                var redacted = read.Redacted || readHasSecrets;
+                var summary = redacted || _suppressSummaries ? null : SummarizeReadExec(command, pending);
                 if (pending)
                 {
                     host.Defer(read.Output);
-                    return new OperationResult(PlanDisposition.Deferred, summary ?? "Pending a prior operation.");
+                    return new OperationResult(PlanDisposition.Deferred, summary ?? "Pending a prior operation.", Redacted: redacted);
                 }
                 host.Set(read.Output, command);
-                return new OperationResult(PlanDisposition.NoChange, summary);
+                return new OperationResult(PlanDisposition.NoChange, summary, Redacted: redacted);
             case ReconcileNode reconcile:
-                return await Reconcile(reconcile, host).ConfigureAwait(false);
+                return await Reconcile(reconcile, host, stepPath).ConfigureAwait(false);
             case WaitUntilNode wait:
-                return await WaitUntil(wait, host).ConfigureAwait(false);
+                return await WaitUntil(wait, host, stepPath).ConfigureAwait(false);
             case WriteFileNode write:
                 var desired = write.Content.Resolve(host);
                 return await FileOperation(host, write.Output, write.Path.Resolve(host.Os, host), write.Access?.Resolve(host.Os, host),
@@ -115,6 +124,8 @@ internal sealed partial class PipelineRun
                 return await EnsureDirectory(host, directory).ConfigureAwait(false);
             case EnsureSymlinkNode symlink:
                 return await EnsureSymlink(host, symlink).ConfigureAwait(false);
+            case EnsureFileAccessNode access:
+                return await EnsureFileAccess(host, access).ConfigureAwait(false);
             case WriteSecretFileNode write:
                 return await SecretFile(host, write).ConfigureAwait(false);
             case ServiceEnsureNode ensure:
@@ -122,20 +133,33 @@ internal sealed partial class PipelineRun
             case ServiceActionNode action:
                 if (action.Action == ServiceAction.Reload)
                     ValidateServiceReload(host);
-                return await ChangeService(host, action.Service.Select(host.Os), action.Action, action.Output)
+                return await ChangeService(host, action.Service.Resolve(host.Os, host), action.Action, action.Output)
                     .ConfigureAwait(false);
             case RebootNode reboot:
                 return await Reboot(host, reboot).ConfigureAwait(false);
             case ArtifactInstallNode install:
-                return await InstallArtifact(host, install.Artifact.Select(host.Os), install.Output).ConfigureAwait(false);
+                return await InstallArtifact(host, install.Artifact.Resolve(host.Os, host), install.Output).ConfigureAwait(false);
             case ExecWriteNode exec:
                 if (Planning)
                 {
+                    if (exec.Command.Reference is null || host.CanRead(exec.Command.Reference))
+                    {
+                        var execSpec = exec.Command.Resolve(host.Os, host);
+                        if (execSpec.SecretBindings is { Count: > 0 })
+                        {
+                            if (skipSecrets)
+                            {
+                                host.Defer(exec.Output);
+                                return new OperationResult(PlanDisposition.Deferred, "Unknown. Secret resolution was skipped.");
+                            }
+                            await ResolveSecretBindingsAsync(host, execSpec, cancellationToken).ConfigureAwait(false);
+                        }
+                    }
                     host.Defer(exec.Output);
                     return new OperationResult(PlanDisposition.Deferred, "Pending command execution. The engine makes one attempt and checks the exit code.");
                 }
                 var result = await RunCommand(host, exec.Command.Resolve(host.Os, host), "EXEC_WRITE_FAILED",
-                    "The write command returned a nonzero exit code.", inActiveShell: true).ConfigureAwait(false);
+                    "The write command returned a nonzero exit code.", inActiveShell: true, path: stepPath).ConfigureAwait(false);
                 host.Set(exec.Output, result);
                 return OperationResult.Change;
             default:
@@ -143,7 +167,7 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task<OperationResult> Reconcile(ReconcileNode node, HostContext host)
+    private async Task<OperationResult> Reconcile(ReconcileNode node, HostContext host, string[] path)
     {
         // A probe can read arbitrary state. Unlike ReadExec, do not execute it if its result
         // could be provisional or if it depends on the shell state of a pending command.
@@ -162,10 +186,17 @@ internal sealed partial class PipelineRun
         var probe = node.Probe.Resolve(host.Os, host);
         if (!PipelineChecker.ValidReconcileCommand(probe))
             throw new StepException("RECONCILE_PROBE", "The reconcile probe command is invalid.");
-        var probeResult = await host.Session.ExecuteAsync(probe, cancellationToken).ConfigureAwait(false);
+        var probeHasSecrets = probe.SecretBindings is { Count: > 0 };
+        if (Planning && probeHasSecrets && skipSecrets)
+        {
+            host.Defer(node.Output);
+            return new OperationResult(PlanDisposition.Deferred, "Unknown. Secret resolution was skipped.");
+        }
+        var probeResult = await ExecuteCommandWithSecretsAsync(host, probe, inActiveShell: true, path: path).ConfigureAwait(false);
         var values = new ReconcileValueReader(host, node.Dependencies);
         var plan = node.Evaluate(probeResult, values);
-        var summary = node.Redacted || _suppressSummaries || plan.Summary is null
+        var suppressSummary = node.Redacted || probeHasSecrets || _suppressSummaries;
+        var summary = suppressSummary || plan.Summary is null
             ? null : SummarizeDisplayText(plan.Summary, new StringBuilder());
         var change = new ChangeResult(plan.Changed);
         if (!Planning && change.Changed)
@@ -173,9 +204,12 @@ internal sealed partial class PipelineRun
             var apply = node.BuildApply(plan.State, values);
             if (!PipelineChecker.ValidReconcileCommand(apply))
                 throw new StepException("RECONCILE_APPLY", "The reconcile apply command is invalid.");
+            var applyHasSecrets = apply.SecretBindings is { Count: > 0 };
+            if (applyHasSecrets)
+                summary = null;
             var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
                 "The reconcile apply command returned a nonzero exit code.", inActiveShell: true,
-                includeExitCode: !node.Redacted && !_suppressSummaries).ConfigureAwait(false);
+                includeExitCode: !suppressSummary && !applyHasSecrets, path: path).ConfigureAwait(false);
             if (node.Result is { } map)
                 change = map(result) ?? throw new StepException("RECONCILE_RESULT",
                     "The reconcile result callback returned no change result.");
@@ -206,7 +240,7 @@ internal sealed partial class PipelineRun
         return $"Will wait until {probe} with interval {node.Interval:c} and timeout {node.Timeout:c}.";
     }
 
-    private async Task<OperationResult> WaitUntil(WaitUntilNode node, HostContext host)
+    private async Task<OperationResult> WaitUntil(WaitUntilNode node, HostContext host, string[] path)
     {
         if (Planning)
         {
@@ -233,7 +267,7 @@ internal sealed partial class PipelineRun
             try
             {
                 // The transport must cooperate with cancellation. Abandoning this await could race session cleanup.
-                result = await Operation(node.Probe, probeHost, token).ConfigureAwait(false);
+                result = await Operation(node.Probe, probeHost, path, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -250,7 +284,8 @@ internal sealed partial class PipelineRun
             {
                 ReadFileNode => value is null ? "File missing." : "File exists.",
                 ReadServiceNode => $"Service state: {(ServiceState)value!}.",
-                ReadExecNode { Redacted: true } => "Command result redacted.",
+                ReadExecNode read when read.Redacted || result.Redacted
+                    => "Command result redacted.",
                 ReadExecNode => result.Summary ?? $"Exit code {((CommandResult)value!).ExitCode}.",
                 _ => null
             };
@@ -421,6 +456,9 @@ internal sealed partial class PipelineRun
         FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>>? transform,
         string? validateCommand, bool backup, ReadOnlyMemory<byte> writeContent = default)
     {
+        if (access is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+            throw new StepException("FILE_ACCESS", "File replacement requires NtfsAccessMode.Exact. Use EnsureFileAccess for additive NTFS grants.");
+
         if (Planning && IsProvisional(host, path))
         {
             host.Defer(output);
@@ -507,6 +545,35 @@ internal sealed partial class PipelineRun
             .ConfigureAwait(false));
     }
 
+    private async Task<OperationResult> EnsureFileAccess(HostContext host, EnsureFileAccessNode node)
+    {
+        var path = RequirePath(node.Path.Resolve(host.Os, host));
+        var access = node.Access.Resolve(host.Os, host);
+        if (Planning && IsProvisional(host, path))
+            throw new DeferredValueException();
+
+        var stat = await host.ControlSession.StatAsync(path, cancellationToken).ConfigureAwait(false);
+        if (stat is null)
+            throw new StepException("FILE_MISSING", "The target path does not exist.");
+        if (stat.Kind is not (RemoteFileKind.File or RemoteFileKind.Directory))
+            throw new StepException("FILE_ACCESS", "The target path must name an existing file or directory.");
+
+        var matches = await AccessMatches(host, path, access, exists: true).ConfigureAwait(false);
+        if (Planning)
+        {
+            if (!matches && stat.Kind == RemoteFileKind.Directory)
+                host.Plan.FileTrees.Add(PlanPath(host, path));
+            return SetChange(host, node.Output, !matches) with
+            {
+                Summary = !matches ? "File permissions change." : null
+            };
+        }
+
+        if (!matches)
+            await ApplyAccess(host, path, access, ownershipFirst: true).ConfigureAwait(false);
+        return SetChange(host, node.Output, !matches);
+    }
+
     private static string RequirePath(string path) =>
         string.IsNullOrWhiteSpace(path) ? throw new StepException("FILE_PATH", "Expected a nonblank path.") : path;
 
@@ -524,8 +591,10 @@ internal sealed partial class PipelineRun
             throw new StepException("SECRET_REFERENCE", "The runtime value does not identify a configured secret.");
         }
 
-        var path = node.Path.Select(host.Os);
-        var access = node.Access.Select(host.Os);
+        var path = node.Path.Resolve(host.Os, host);
+        var access = node.Access.Resolve(host.Os, host);
+        if (access is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+            throw new StepException("SECRET_FILE_ACCESS", "Secret files require NtfsAccessMode.Exact.");
         if (Planning && IsProvisional(host, path))
         {
             // Resolve the secret even when the file comparison must wait, so plan still
@@ -552,11 +621,11 @@ internal sealed partial class PipelineRun
         return SetChange(host, node.Output, changed);
     }
 
-    private async ValueTask<SecretLease> ResolveSecret(SecretRef secret, string providerKind)
+    private async ValueTask<SecretLease> ResolveSecret(SecretRef secret, string providerKind, CancellationToken? token = null)
     {
         try
         {
-            return await secrets.ResolveAsync(secret, cancellationToken).ConfigureAwait(false);
+            return await secrets.ResolveAsync(secret, token ?? cancellationToken).ConfigureAwait(false);
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
@@ -715,6 +784,12 @@ internal sealed partial class PipelineRun
         if (hasReloadTriggers)
             ValidateServiceReload(host);
 
+        var service = node.Service.Resolve(host.Os, host);
+        if (host.RootSession.HasScopedIdentity && (node.DesiredState == ServiceState.Stopped ||
+            service is SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null }))
+            throw new StepException("ELEVATED_SESSION_SERVICE",
+                "The service operation can stop a service that requires recovery beyond the elevated or run-as session.");
+
         var usePlannedTriggers = Planning && hasReloadTriggers;
         var plannedRestart = PlanDisposition.NoChange;
         var plannedReload = PlanDisposition.NoChange;
@@ -736,7 +811,6 @@ internal sealed partial class PipelineRun
             RequireValues(host, node.RestartOnChange);
             RequireValues(host, node.ReloadOnChange);
         }
-        var service = node.Service.Select(host.Os);
         if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         var state = await ReadService(host, service).ConfigureAwait(false);
@@ -816,6 +890,10 @@ internal sealed partial class PipelineRun
     private async Task<OperationResult> ChangeService(HostContext host, ServiceSpec service, ServiceAction action,
         ValueRef<ChangeResult> output)
     {
+        if (host.RootSession.HasScopedIdentity && action is ServiceAction.Stop or ServiceAction.RestoreIfStoppedByRun)
+            throw new StepException("ELEVATED_SESSION_SERVICE",
+                "The service action requires stop tracking beyond the elevated or run-as session.");
+
         if (!Planning && action == ServiceAction.RestoreIfStoppedByRun &&
             !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
@@ -971,13 +1049,95 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<CommandResult> RunCommand(HostContext host, ShellCommand command, string code, string message,
-        CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false)
+        CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false, string[]? path = null)
     {
-        var session = inActiveShell ? host.Session : host.ControlSession;
-        var result = await session.ExecuteAsync(command, token ?? cancellationToken).ConfigureAwait(false);
+        var result = await ExecuteCommandWithSecretsAsync(host, command, inActiveShell, token, path).ConfigureAwait(false);
         if (result.ExitCode != 0)
             throw new StepException(code, includeExitCode ? $"{message} Exit code: {result.ExitCode}." : message);
         return result;
+    }
+
+    private async Task<List<(string EnvName, SecretLease Lease)>> ResolveSecretBindingsAsync(HostContext host, ShellCommand command,
+        CancellationToken token)
+    {
+        var bindings = command.SecretBindings;
+        if (bindings is not { Count: > 0 })
+            return [];
+
+        var comparer = host.Os == TargetOs.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var seen = new HashSet<string>(comparer);
+        var envKeys = command.Environment?.Keys.ToHashSet(comparer);
+        var resolved = new List<(string EnvName, SecretLease Lease)>(bindings.Count);
+        foreach (var (envName, secretRef) in bindings)
+        {
+            if (!ShellCommand.IsValidEnvironmentName(envName))
+                throw new StepException("SECRET_BINDING_ENV", $"The secret binding environment variable name '{envName}' is invalid.");
+            if (!seen.Add(envName))
+                throw new StepException("SECRET_BINDING_ENV", $"The secret binding environment variable name '{envName}' is duplicated.");
+            if (envKeys?.Contains(envName) == true)
+                throw new StepException("SECRET_BINDING_ENV", $"The secret binding '{envName}' collides with a plain environment variable.");
+            if (secretRef is null || !PipelineChecker.ValidSecretSyntax(secretRef) ||
+                request.Environment.SecretProviders.FirstOrDefault(provider => provider.Id == secretRef.Provider) is not { } provider)
+                throw new StepException("SECRET_REFERENCE", "The secret binding does not identify a configured secret.");
+
+            var lease = await ResolveSecret(secretRef, provider.Kind, token).ConfigureAwait(false);
+            _activeSecrets.Enqueue((lease, _redactor.Register(lease)));
+            resolved.Add((envName, lease));
+        }
+
+        return resolved;
+    }
+
+    private async Task<CommandResult> ExecuteCommandWithSecretsAsync(HostContext host, ShellCommand command,
+        bool inActiveShell, CancellationToken? token = null, string[]? path = null)
+    {
+        var effectiveToken = token ?? cancellationToken;
+        if (command.SecretBindings is not { Count: > 0 })
+        {
+            var directSession = inActiveShell ? host.Session : host.ControlSession;
+            return await directSession.ExecuteAsync(command, effectiveToken).ConfigureAwait(false);
+        }
+
+        var resolved = await ResolveSecretBindingsAsync(host, command, effectiveToken).ConfigureAwait(false);
+        var control = host.ControlSession;
+        var basePath = host.Os == TargetOs.Linux ? "/tmp/gantry-secret" : "gantry-secret";
+        var stagedPaths = new List<string>(resolved.Count);
+        var environment = command.Environment is null
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : new Dictionary<string, string>(command.Environment, StringComparer.Ordinal);
+        CommandResult? result = null;
+        try
+        {
+            foreach (var (envName, lease) in resolved)
+            {
+                var stagePath = await control.GetFileStagePathAsync(basePath, Guid.NewGuid(), effectiveToken)
+                    .ConfigureAwait(false);
+                stagedPaths.Add(stagePath);
+                await control.StageFileAsync(stagePath, lease.Bytes, effectiveToken).ConfigureAwait(false);
+                environment[envName] = stagePath;
+            }
+
+            var boundCommand = command with { Environment = environment, SecretBindings = null };
+            var session = inActiveShell ? host.Session : host.ControlSession;
+            result = await session.ExecuteAsync(boundCommand, effectiveToken).ConfigureAwait(false);
+            return result;
+        }
+        finally
+        {
+            var cleanupFailed = false;
+            foreach (var stagePath in stagedPaths)
+            {
+                if (!await CleanFileStage(host, stagePath).ConfigureAwait(false))
+                    cleanupFailed = true;
+            }
+            if (cleanupFailed)
+            {
+                if (result is { ExitCode: 0 })
+                    throw new StepException("STAGE_CLEANUP", "Could not remove an ephemeral secret file after command execution.");
+                Record(new Failure(host.Id, path ?? [], "STAGE_CLEANUP",
+                    "Could not remove an ephemeral secret file after command execution."), DiagnosticSeverity.Error);
+            }
+        }
     }
 
     private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed) =>
@@ -1009,19 +1169,44 @@ internal sealed partial class PipelineRun
             case EnsureSymlinkNode symlink:
                 MarkFileProfile(symlink.Path, changesTree: true);
                 break;
+            case EnsureFileAccessNode access:
+                MarkFileProfile(access.Path);
+                break;
             case WriteSecretFileNode secret:
-                MarkFile(secret.Path.Select(host.Os));
+                MarkFileProfile(secret.Path);
                 break;
             case ArtifactInstallNode artifact:
-                var spec = artifact.Artifact.Select(host.Os);
+                if (!potentiallyChanged || !TryResolveProfile(artifact.Artifact, out var spec))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    break;
+                }
                 MarkFile(spec.Destination);
-                host.Plan.UnknownEffects |= spec.Extract && potentiallyChanged;
+                host.Plan.UnknownEffects |= spec.Extract;
                 break;
             case ServiceActionNode action:
-                MarkService(action.Service.Select(host.Os), action.Action is ServiceAction.Stop or ServiceAction.Restart);
+                var actionStops = action.Action is ServiceAction.Stop or ServiceAction.Restart;
+                if (!potentiallyChanged || !TryResolveProfile(action.Service, out var actionService))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    host.Plan.StoppedService |= potentiallyChanged && actionStops;
+                    break;
+                }
+                MarkService(actionService, actionStops);
                 break;
             case ServiceEnsureNode ensure:
-                var service = ensure.Service.Select(host.Os);
+                if (!potentiallyChanged || !TryResolveProfile(ensure.Service, out var service))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    host.Plan.StoppedService |= potentiallyChanged && (stopsService ?? (
+                        ensure.DesiredState == ServiceState.Stopped ||
+                        ensure.RestartOnChange.Count > 0 ||
+                        ensure.ReloadOnChange.Count > 0));
+                    break;
+                }
                 MarkService(service, stopsService ?? (ensure.DesiredState == ServiceState.Stopped ||
                     ensure.RestartOnChange.Count > 0 || ensure.ReloadOnChange.Count > 0 &&
                     service is (SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null })));
@@ -1039,17 +1224,28 @@ internal sealed partial class PipelineRun
                 break;
         }
 
+        bool TryResolveProfile<T>(PlatformProfile<T> profile, [MaybeNullWhen(false)] out T value)
+        {
+            if (profile.Reference is { } reference && !host.CanRead(reference))
+            {
+                value = default;
+                return false;
+            }
+
+            value = profile.Resolve(host.Os, host);
+            return true;
+        }
+
         void MarkFileProfile(PlatformProfile<string> path, bool backup = false, bool changesTree = false,
             bool preserveCreatedDirectory = false, bool possibleParents = false)
         {
-            if (!potentiallyChanged || path.Reference is { } reference && !host.CanRead(reference))
+            if (!potentiallyChanged || !TryResolveProfile(path, out var resolved))
             {
                 host.Plan.Mutations++;
                 host.Plan.UnknownEffects |= potentiallyChanged;
                 return;
             }
 
-            var resolved = path.Resolve(host.Os, host);
             MarkFile(resolved, preserveCreatedDirectory);
             if (possibleParents)
             {
@@ -1181,6 +1377,7 @@ internal sealed partial class PipelineRun
         TransformFileNode transform => transform.Output,
         EnsureDirectoryNode directory => directory.Output,
         EnsureSymlinkNode symlink => symlink.Output,
+        EnsureFileAccessNode access => access.Output,
         WriteSecretFileNode secret => secret.Output,
         ServiceEnsureNode ensure => ensure.Output,
         ServiceActionNode action => action.Output,
@@ -1204,7 +1401,7 @@ internal sealed partial class PipelineRun
     }
 
     private readonly record struct OperationResult(PlanDisposition Disposition, string? Summary = null, string? Diff = null,
-        bool? StopsService = null)
+        bool? StopsService = null, bool Redacted = false)
     {
         public static OperationResult Change => new(PlanDisposition.Change);
         public static OperationResult NoChange => new(PlanDisposition.NoChange);

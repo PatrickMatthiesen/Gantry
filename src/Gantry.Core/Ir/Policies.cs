@@ -1,4 +1,6 @@
 using System.Collections.Immutable;
+using System.Globalization;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 
 namespace Gantry.Core.Ir;
@@ -43,10 +45,14 @@ public abstract record TargetSelector
 {
     public abstract IReadOnlyList<TargetHost> Resolve(IReadOnlyList<TargetHost> inventory);
 
+    /// <summary>Selects targets whose <see cref="TargetHost.Variables"/> contain <paramref name="variable"/> equal to <paramref name="value"/>.</summary>
+    public static TargetVarSelector WhereVar(string variable, object? value) => new(variable, value);
+
     internal static string FormatOperand(TargetSelector selector) => selector switch
     {
         GroupSelector group => $"group '{EscapeName(group.Group)}'",
         HostSelector host => $"host '{EscapeName(host.Host)}'",
+        TargetVarSelector variable => $"var '{EscapeName(variable.Variable)}' == {variable.FormatValue()}",
         UnionSelector union => $"union({string.Join(", ", union.Selectors.Select(FormatOperand))})",
         ExactlyOneSelector one => $"exactly one({FormatOperand(one.Inner)})",
         _ => selector.ToString()
@@ -163,4 +169,84 @@ public sealed record ExactlyOneSelector(TargetSelector Inner) : TargetSelector
     }
 
     public override string ToString() => $"exactly one of {Inner}";
+}
+
+/// <summary>Selects targets whose inventory variables contain <see cref="Variable"/> equal to <see cref="Value"/>.</summary>
+public sealed record TargetVarSelector : TargetSelector
+{
+    public TargetVarSelector(string variable, object? value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(variable);
+        if (value is SecretRef or SecretLease)
+            throw new ArgumentException("Target variable selectors accept only non-secret values.", nameof(value));
+        Variable = variable;
+        Value = value;
+    }
+
+    public string Variable { get; }
+    public object? Value { get; }
+
+    public override IReadOnlyList<TargetHost> Resolve(IReadOnlyList<TargetHost> inventory) =>
+        inventory.Where(host => host.Variables.TryGetValue(Variable, out var actual) && ValuesEqual(actual, Value))
+            .ToImmutableArray();
+
+    public override string ToString() => $"var '{Variable}' == {FormatValue()}";
+
+    internal string FormatValue() => Value switch
+    {
+        null => "null",
+        string text => $"'{text.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("'", "\\'", StringComparison.Ordinal)}'",
+        bool flag => flag ? "true" : "false",
+        IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+        _ => Value.ToString() ?? ""
+    };
+
+    private static bool ValuesEqual(object? actual, object? expected)
+    {
+        if (actual is null || expected is null)
+            return actual is null && expected is null;
+        if (actual is string leftText && expected is string rightText)
+            return StringComparer.Ordinal.Equals(leftText, rightText);
+        if (actual is bool leftBool && expected is bool rightBool)
+            return leftBool == rightBool;
+        if (TryToNumeric(actual, out var leftNumber) && TryToNumeric(expected, out var rightNumber))
+            return NumericEquals(leftNumber, rightNumber);
+        return Equals(actual, expected);
+    }
+
+    private readonly record struct NumericValue(decimal? Exact, double Approx);
+
+    private static bool TryToNumeric(object value, out NumericValue result)
+    {
+        switch (value)
+        {
+            case sbyte n: result = new(n, n); return true;
+            case byte n: result = new(n, n); return true;
+            case short n: result = new(n, n); return true;
+            case ushort n: result = new(n, n); return true;
+            case int n: result = new(n, n); return true;
+            case uint n: result = new(n, n); return true;
+            case long n: result = new(n, n); return true;
+            case ulong n: result = new(n, n); return true;
+            case decimal n: result = new(n, (double)n); return true;
+            case float n:
+                result = float.IsNaN(n) || float.IsInfinity(n) ? new(null, n) : new(null, n);
+                return true;
+            case double n:
+                result = new(null, n);
+                return true;
+            default:
+                result = default;
+                return false;
+        }
+    }
+
+    private static bool NumericEquals(NumericValue left, NumericValue right)
+    {
+        if (left.Exact is { } leftExact && right.Exact is { } rightExact)
+            return leftExact == rightExact;
+        if (double.IsNaN(left.Approx) || double.IsNaN(right.Approx))
+            return false;
+        return left.Approx == right.Approx;
+    }
 }

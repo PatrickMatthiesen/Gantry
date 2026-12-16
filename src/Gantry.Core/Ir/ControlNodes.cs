@@ -17,6 +17,9 @@ public sealed record ScopeNode(
     FailurePolicy OnFailure) : IrNode(Name)
 {
     public ScopeExport? Export { get; init; }
+
+    /// <summary>Allows an ordinary (non-export) scope to match zero targets without failing validation.</summary>
+    public bool Optional { get; init; }
 }
 
 /// <summary>Runs init and body in one isolated shell, which is closed when the block finishes.</summary>
@@ -27,7 +30,10 @@ public sealed record SessionNode(
     IReadOnlyList<IrNode> Body,
     FailurePolicy OnFailure) : IrNode(Name)
 {
-    /// <summary>Use an isolated elevated target connection for this Linux session.</summary>
+    /// <summary>
+    /// Use an isolated elevated target connection for this session.
+    /// On Linux, opens an elevated root connection; on Windows, opens an isolated connection and verifies Administrator elevation without attempting UAC bypass.
+    /// </summary>
     public bool Elevate { get; init; }
 
     /// <summary>Use an isolated Linux target connection with this effective account.</summary>

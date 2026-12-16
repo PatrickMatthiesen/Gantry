@@ -93,8 +93,16 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         command is not null && !string.IsNullOrWhiteSpace(command.Script) && !command.Script.Contains('\0') &&
         command.Environment?.All(entry => ShellCommand.IsValidEnvironmentName(entry.Key) &&
             entry.Value is not null && !entry.Value.Contains('\0')) != false &&
+        command.SecretBindings?.All(entry => ShellCommand.IsValidEnvironmentName(entry.Key) &&
+            entry.Value is not null && ValidSecretSyntax(entry.Value)) != false &&
         (command.Timeout is null || command.Timeout > TimeSpan.Zero &&
             command.Timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1));
+
+    internal static bool ValidArtifactSpec(ArtifactSpec? spec) =>
+        spec is not null &&
+        spec.Source is { IsAbsoluteUri: true, Scheme: "http" or "https" } &&
+        spec.Sha256 is { Length: 64 } && spec.Sha256.All(char.IsAsciiHexDigit) &&
+        !string.IsNullOrWhiteSpace(spec.Destination);
 
     private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
         Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
@@ -273,6 +281,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         {
                             if (nested.Export is { } export)
                             {
+                                if (nested.Optional)
+                                    Error("SCOPE_EXPORT_OPTIONAL", $"{path} cannot be optional because it exports '{export.Output.Name}'.");
                                 var (producers, filteredProducers) = selection.ResolveExport(nested);
                                 selected = filteredProducers;
                                 if (export.IsSingle && producers.Count != 1)
@@ -289,7 +299,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             else
                             {
                                 selected = selection.Resolve(nested);
-                                if (selected.Count == 0 &&
+                                if (selected.Count == 0 && !nested.Optional &&
                                     (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");
                             }
@@ -337,9 +347,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case SessionNode session:
                         if (session.RunAsUser is { } user && (!RunAsAccount.IsValid(user) || session.Elevate))
                             Error("RUN_AS_ACCOUNT", $"{path} must specify a valid Linux account name and cannot also request root elevation.");
-                        if (session.HasScopedIdentity)
+                        if (session.RunAsUser is not null)
                             foreach (var target in targets.Where(target => target.Os != TargetOs.Linux))
-                                Error(session.RunAsUser is null ? "ELEVATED_SESSION_PLATFORM" : "RUN_AS_PLATFORM",
+                                Error("RUN_AS_PLATFORM",
                                     $"{path} requires Linux, but target '{target.Id}' is {target.Os}.");
                         if (session.Shell is { } shell)
                         {
@@ -396,7 +406,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Define(read.Output);
                         break;
                     case ReadExecNode read:
-                        Profile(read.Command);
+                        CommandProfile(read.Command);
                         Define(read.Output);
                         break;
                     case ReconcileNode reconcile:
@@ -408,7 +418,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("RECONCILE_PROBE", $"{path} requires a read-only probe profile.");
                         else
                         {
-                            Profile(reconcile.Probe);
+                            CommandProfile(reconcile.Probe);
                             foreach (var os in OperatingSystems())
                             {
                                 if (reconcile.Probe.TrySelect(os, out var probe) && !ValidReconcileCommand(probe))
@@ -444,6 +454,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                                 break;
                             case ReadExecNode read:
                                 WaitProbe(read.Command, read.Output, wait.Output);
+                                CheckCommandSecrets(read.Command);
                                 break;
                             default:
                                 Error("WAIT_UNTIL_PROBE", $"{path} requires a read file, read service or read exec probe.");
@@ -455,6 +466,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case WriteFileNode write:
                         Profile(write.Path);
                         Profile(write.Access);
+                        if (write.Access is not null &&
+                            write.Access.TrySelect(TargetOs.Windows, out var writeAccess) &&
+                            writeAccess is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+                            Error("FILE_ACCESS", $"{path} requires NtfsAccessMode.Exact for file replacement. Use EnsureFileAccess for additive NTFS grants.");
                         Operand(write.Content);
                         Validator(write.ValidateCommand);
                         Define(write.Output);
@@ -462,6 +477,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case TransformFileNode transform:
                         Profile(transform.Path);
                         Profile(transform.Access);
+                        if (transform.Access is not null &&
+                            transform.Access.TrySelect(TargetOs.Windows, out var transformAccess) &&
+                            transformAccess is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+                            Error("FILE_ACCESS", $"{path} requires NtfsAccessMode.Exact for file replacement. Use EnsureFileAccess for additive NTFS grants.");
                         Dependencies(transform.Dependencies);
                         Validator(transform.ValidateCommand);
                         Define(transform.Output);
@@ -476,9 +495,21 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         PathProfile(symlink.Target);
                         Define(symlink.Output);
                         break;
+                    case EnsureFileAccessNode access:
+                        PathProfile(access.Path);
+                        if (access.Access is null)
+                            Error("FILE_ACCESS", $"{path} requires a file access specification.");
+                        else
+                            Profile(access.Access);
+                        Define(access.Output);
+                        break;
                     case WriteSecretFileNode secret:
                         Profile(secret.Path);
                         Profile(secret.Access);
+                        if (secret.Access is not null &&
+                            secret.Access.TrySelect(TargetOs.Windows, out var windowsAccess) &&
+                            windowsAccess is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+                            Error("SECRET_FILE_ACCESS", $"{path} requires NtfsAccessMode.Exact for secret files.");
                         Operand(secret.Secret);
                         if (secret.Secret is Operand<SecretRef>.Literal literal)
                             CheckSecret(literal.Value, path, null);
@@ -519,16 +550,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Profile(install.Artifact);
                         foreach (var os in OperatingSystems())
                         {
-                            if (install.Artifact.TrySelect(os, out var spec) &&
-                                (!spec.Source.IsAbsoluteUri || spec.Source.Scheme is not ("http" or "https") ||
-                                    spec.Sha256.Length != 64 || !spec.Sha256.All(char.IsAsciiHexDigit) ||
-                                    string.IsNullOrWhiteSpace(spec.Destination)))
+                            if (install.Artifact.TrySelect(os, out var spec) && !ValidArtifactSpec(spec))
                                 Error("ARTIFACT_SPEC", $"{path} requires an HTTP(S) source, destination and a pinned SHA-256 digest.");
                         }
                         Define(install.Output);
                         break;
                     case ExecWriteNode exec:
-                        Profile(exec.Command);
+                        CommandProfile(exec.Command);
                         Define(exec.Output);
                         break;
                     default:
@@ -558,6 +586,38 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     {
                         if (!profile.TrySelect(os, out _))
                             Error("PLATFORM_MISSING", $"{path} has no {os} profile.");
+                    }
+                }
+
+                void CommandProfile(PlatformProfile<ShellCommand>? profile)
+                {
+                    Profile(profile);
+                    CheckCommandSecrets(profile);
+                }
+
+                void CheckCommandSecrets(PlatformProfile<ShellCommand>? profile)
+                {
+                    if (profile is null || profile.Reference is not null)
+                        return;
+                    foreach (var os in OperatingSystems())
+                    {
+                        if (!profile.TrySelect(os, out var command) || command.SecretBindings is not { Count: > 0 } bindings)
+                            continue;
+
+                        var comparer = os == TargetOs.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                        var seen = new HashSet<string>(comparer);
+                        var envKeys = command.Environment?.Keys.ToHashSet(comparer);
+                        foreach (var (envName, secretRef) in bindings)
+                        {
+                            if (!ShellCommand.IsValidEnvironmentName(envName))
+                                Error("SECRET_BINDING_ENV", $"{path} has an invalid secret binding environment variable name '{envName}'.");
+                            else if (!seen.Add(envName))
+                                Error("SECRET_BINDING_ENV", $"{path} has duplicate secret binding environment variable name '{envName}' on {os}.");
+                            else if (envKeys?.Contains(envName) == true)
+                                Error("SECRET_BINDING_ENV", $"{path} secret binding '{envName}' collides with a plain environment variable.");
+
+                            CheckSecret(secretRef, $"{path} secret binding '{envName}'", null);
+                        }
                     }
                 }
 

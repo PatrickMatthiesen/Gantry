@@ -57,7 +57,7 @@ public sealed record PlatformProfile<T>
 
     public static PlatformProfile<T> WindowsOnly(T value) => new(TargetOs.Windows, value);
 
-    internal static PlatformProfile<T> FromValue(ValueRef<T> reference) => new(reference);
+    public static PlatformProfile<T> FromValue(ValueRef<T> reference) => new(reference);
 
     public T Resolve(TargetOs os, IValueReader values)
     {
@@ -117,10 +117,20 @@ public abstract record FileAccessSpec(TargetOs Os) : IPlatformSpec;
 public sealed record PosixFileAccess(string? Owner, string? Group, UnixFileMode Mode)
     : FileAccessSpec(TargetOs.Linux);
 
+public enum NtfsAccessMode
+{
+    /// <summary>Protects the DACL and replaces all ACEs with the exact declared allow rules.</summary>
+    Exact,
+
+    /// <summary>Preserves inherited, unrelated, and Deny ACEs while additively ensuring each declared allow grant is present.</summary>
+    Grant
+}
+
 public sealed record NtfsFileAccess(
     IReadOnlyList<string> Read,
     IReadOnlyList<string> Write,
-    IReadOnlyList<string> FullControl) : FileAccessSpec(TargetOs.Windows);
+    IReadOnlyList<string> FullControl,
+    NtfsAccessMode Mode = NtfsAccessMode.Exact) : FileAccessSpec(TargetOs.Windows);
 
 public abstract record ServiceSpec(TargetOs Os, string Name) : IPlatformSpec;
 

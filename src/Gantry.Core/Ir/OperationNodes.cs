@@ -9,7 +9,7 @@ public enum ShellKind
     Pwsh
 }
 
-/// <summary>Plain shell script and per-command environment. Use a secret file for secret material.</summary>
+/// <summary>Plain shell script and per-command environment. Use a secret file or <see cref="SecretBindings"/> for secret material.</summary>
 public sealed record ShellCommand(
     string Script,
     IReadOnlyDictionary<string, string>? Environment = null,
@@ -18,6 +18,24 @@ public sealed record ShellCommand(
     /// <summary>Overrides whether SSH sh runs the command in the persistent interpreter.</summary>
     /// <remarks>Unscoped child session commands preserve state by default. Use a subshell to honor errexit.</remarks>
     public bool? PreserveShellState { get; init; }
+
+    /// <summary>
+    /// Engine-managed secret bindings mapping an environment variable name to a <see cref="SecretRef"/>.
+    /// </summary>
+    /// <remarks>
+    /// Delivery contract:
+    /// <list type="bullet">
+    /// <item>The engine never passes secret values directly in environment variables or command arguments.</item>
+    /// <item>For each binding <c>(envVarName, secretRef)</c>, the engine resolves <c>secretRef</c>, registers the
+    /// <see cref="Gantry.Core.Abstractions.SecretLease"/> with the run's redactor, stages the secret bytes into a private
+    /// ephemeral file (mode <c>0600</c> on Linux; private staging directory on Windows), and passes that file's path
+    /// in <c>envVarName</c> to the command.</item>
+    /// <item>Every ephemeral secret file is deleted in a <c>finally</c> block after the command completes, fails,
+    /// or is cancelled.</item>
+    /// <item>Commands with secret bindings automatically suppress output summaries (equivalent to <c>redacted: true</c>).</item>
+    /// </list>
+    /// </remarks>
+    public IReadOnlyDictionary<string, SecretRef>? SecretBindings { get; init; }
 
     /// <summary>Checks whether a name is valid for a per-command environment variable on either shell.</summary>
     public static bool IsValidEnvironmentName(string? name) => !string.IsNullOrEmpty(name) &&
@@ -164,6 +182,12 @@ public sealed record EnsureSymlinkNode(
     string Name,
     PlatformProfile<string> Path,
     PlatformProfile<string> Target,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
+public sealed record EnsureFileAccessNode(
+    string Name,
+    PlatformProfile<string> Path,
+    PlatformProfile<FileAccessSpec> Access,
     ValueRef<ChangeResult> Output) : IrNode(Name);
 
 public sealed record WriteSecretFileNode(
