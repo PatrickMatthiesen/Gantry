@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text;
 using Gantry.Core.Abstractions;
@@ -78,7 +79,7 @@ internal sealed partial class PipelineRun
             case ReadServiceNode read:
                 if (Planning && host.Plan.PendingReboot)
                     throw new DeferredValueException();
-                var service = read.Service.Select(host.Os);
+                var service = read.Service.Resolve(host.Os, host);
                 var state = await ReadService(host, service, probeToken).ConfigureAwait(false);
                 if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
                     throw new DeferredValueException();
@@ -122,12 +123,12 @@ internal sealed partial class PipelineRun
             case ServiceActionNode action:
                 if (action.Action == ServiceAction.Reload)
                     ValidateServiceReload(host);
-                return await ChangeService(host, action.Service.Select(host.Os), action.Action, action.Output)
+                return await ChangeService(host, action.Service.Resolve(host.Os, host), action.Action, action.Output)
                     .ConfigureAwait(false);
             case RebootNode reboot:
                 return await Reboot(host, reboot).ConfigureAwait(false);
             case ArtifactInstallNode install:
-                return await InstallArtifact(host, install.Artifact.Select(host.Os), install.Output).ConfigureAwait(false);
+                return await InstallArtifact(host, install.Artifact.Resolve(host.Os, host), install.Output).ConfigureAwait(false);
             case ExecWriteNode exec:
                 if (Planning)
                 {
@@ -524,8 +525,8 @@ internal sealed partial class PipelineRun
             throw new StepException("SECRET_REFERENCE", "The runtime value does not identify a configured secret.");
         }
 
-        var path = node.Path.Select(host.Os);
-        var access = node.Access.Select(host.Os);
+        var path = node.Path.Resolve(host.Os, host);
+        var access = node.Access.Resolve(host.Os, host);
         if (Planning && IsProvisional(host, path))
         {
             // Resolve the secret even when the file comparison must wait, so plan still
@@ -715,6 +716,12 @@ internal sealed partial class PipelineRun
         if (hasReloadTriggers)
             ValidateServiceReload(host);
 
+        var service = node.Service.Resolve(host.Os, host);
+        if (host.RootSession.HasScopedIdentity && (node.DesiredState == ServiceState.Stopped ||
+            service is SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null }))
+            throw new StepException("ELEVATED_SESSION_SERVICE",
+                "The service operation can stop a service that requires recovery beyond the elevated or run-as session.");
+
         var usePlannedTriggers = Planning && hasReloadTriggers;
         var plannedRestart = PlanDisposition.NoChange;
         var plannedReload = PlanDisposition.NoChange;
@@ -736,7 +743,6 @@ internal sealed partial class PipelineRun
             RequireValues(host, node.RestartOnChange);
             RequireValues(host, node.ReloadOnChange);
         }
-        var service = node.Service.Select(host.Os);
         if (Planning && (host.Plan.Services.Contains(PlanServiceKey(service)) || host.Plan.UnknownEffects))
             throw new DeferredValueException();
         var state = await ReadService(host, service).ConfigureAwait(false);
@@ -816,6 +822,10 @@ internal sealed partial class PipelineRun
     private async Task<OperationResult> ChangeService(HostContext host, ServiceSpec service, ServiceAction action,
         ValueRef<ChangeResult> output)
     {
+        if (host.RootSession.HasScopedIdentity && action is ServiceAction.Stop or ServiceAction.RestoreIfStoppedByRun)
+            throw new StepException("ELEVATED_SESSION_SERVICE",
+                "The service action requires stop tracking beyond the elevated or run-as session.");
+
         if (!Planning && action == ServiceAction.RestoreIfStoppedByRun &&
             !host.Stopped.ContainsKey(service.Name) && !host.UncertainStops.ContainsKey(service.Name))
             return SetChange(host, output, false);
@@ -1010,18 +1020,40 @@ internal sealed partial class PipelineRun
                 MarkFileProfile(symlink.Path, changesTree: true);
                 break;
             case WriteSecretFileNode secret:
-                MarkFile(secret.Path.Select(host.Os));
+                MarkFileProfile(secret.Path);
                 break;
             case ArtifactInstallNode artifact:
-                var spec = artifact.Artifact.Select(host.Os);
+                if (!potentiallyChanged || !TryResolveProfile(artifact.Artifact, out var spec))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    break;
+                }
                 MarkFile(spec.Destination);
-                host.Plan.UnknownEffects |= spec.Extract && potentiallyChanged;
+                host.Plan.UnknownEffects |= spec.Extract;
                 break;
             case ServiceActionNode action:
-                MarkService(action.Service.Select(host.Os), action.Action is ServiceAction.Stop or ServiceAction.Restart);
+                var actionStops = action.Action is ServiceAction.Stop or ServiceAction.Restart;
+                if (!potentiallyChanged || !TryResolveProfile(action.Service, out var actionService))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    host.Plan.StoppedService |= potentiallyChanged && actionStops;
+                    break;
+                }
+                MarkService(actionService, actionStops);
                 break;
             case ServiceEnsureNode ensure:
-                var service = ensure.Service.Select(host.Os);
+                if (!potentiallyChanged || !TryResolveProfile(ensure.Service, out var service))
+                {
+                    host.Plan.Mutations++;
+                    host.Plan.UnknownEffects |= potentiallyChanged;
+                    host.Plan.StoppedService |= potentiallyChanged && (stopsService ?? (
+                        ensure.DesiredState == ServiceState.Stopped ||
+                        ensure.RestartOnChange.Count > 0 ||
+                        ensure.ReloadOnChange.Count > 0));
+                    break;
+                }
                 MarkService(service, stopsService ?? (ensure.DesiredState == ServiceState.Stopped ||
                     ensure.RestartOnChange.Count > 0 || ensure.ReloadOnChange.Count > 0 &&
                     service is (SystemdServiceSpec { User: not null } or SystemdServiceSpec { WorkingDirectory: not null })));
@@ -1039,17 +1071,28 @@ internal sealed partial class PipelineRun
                 break;
         }
 
+        bool TryResolveProfile<T>(PlatformProfile<T> profile, [MaybeNullWhen(false)] out T value)
+        {
+            if (profile.Reference is { } reference && !host.CanRead(reference))
+            {
+                value = default;
+                return false;
+            }
+
+            value = profile.Resolve(host.Os, host);
+            return true;
+        }
+
         void MarkFileProfile(PlatformProfile<string> path, bool backup = false, bool changesTree = false,
             bool preserveCreatedDirectory = false, bool possibleParents = false)
         {
-            if (!potentiallyChanged || path.Reference is { } reference && !host.CanRead(reference))
+            if (!potentiallyChanged || !TryResolveProfile(path, out var resolved))
             {
                 host.Plan.Mutations++;
                 host.Plan.UnknownEffects |= potentiallyChanged;
                 return;
             }
 
-            var resolved = path.Resolve(host.Os, host);
             MarkFile(resolved, preserveCreatedDirectory);
             if (possibleParents)
             {

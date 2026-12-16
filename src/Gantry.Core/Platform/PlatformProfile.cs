@@ -57,7 +57,7 @@ public sealed record PlatformProfile<T>
 
     public static PlatformProfile<T> WindowsOnly(T value) => new(TargetOs.Windows, value);
 
-    internal static PlatformProfile<T> FromValue(ValueRef<T> reference) => new(reference);
+    public static PlatformProfile<T> FromValue(ValueRef<T> reference) => new(reference);
 
     public T Resolve(TargetOs os, IValueReader values)
     {

@@ -11,6 +11,9 @@ internal sealed partial class PipelineRun
 
     private async Task<OperationResult> InstallArtifact(HostContext host, ArtifactSpec artifact, ValueRef<ChangeResult> output)
     {
+        if (!PipelineChecker.ValidArtifactSpec(artifact))
+            throw new StepException("ARTIFACT_SPEC", "The artifact requires an HTTP(S) source, destination and a pinned SHA-256 digest.");
+
         var separator = host.Os == TargetOs.Linux ? '/' : '\\';
         var destination = artifact.Destination.TrimEnd(host.Os == TargetOs.Linux ? ['/'] : ['/', '\\']);
         var receipt = $"{destination}{separator}{TargetCommands.ArtifactReceipt}";
