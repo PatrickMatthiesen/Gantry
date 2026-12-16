@@ -241,15 +241,45 @@ public sealed class ElevatedSessionTests
     }
 
     [Fact]
-    public async Task CheckRejectsWindows()
+    public async Task WindowsElevatedSessionVerifiesAdministratorAndRunsInIsolatedSession()
     {
         var fixture = new Fixture(TargetOs.Windows);
-        var request = fixture.Request(graph => graph.ElevatedSession("protected", _ => { }));
+        var request = fixture.Request(graph => graph.ElevatedSession("protected", elevated =>
+        {
+            elevated.ReadExec(new ShellCommand("whoami"));
+            elevated.Exec("admin-write");
+        }));
 
         var check = await fixture.Engine.CheckAsync(request);
+        Assert.True(check.Succeeded, string.Join("\n", check.Diagnostics));
 
-        Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "ELEVATED_SESSION_PLATFORM");
-        Assert.Empty(fixture.ConnectionRequests);
+        var apply = await fixture.Engine.ApplyAsync(request);
+        Assert.True(apply.Succeeded, string.Join("\n", apply.Diagnostics));
+        Assert.Contains(fixture.Calls, call => call.Argument == "admin-write" && call.Session.Target.Elevate && call.Session.Name == "protected");
+        foreach (var session in fixture.Host.Sessions.Where(session => session.Target.Elevate))
+        {
+            var first = fixture.Calls.First(call => call.Session == session);
+            Assert.Equal(nameof(ITargetSession.CheckElevationAsync), first.Method);
+        }
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
+    }
+
+    [Fact]
+    public async Task WindowsElevatedSessionFailsWithElevationRequiredWhenUnelevated()
+    {
+        var fixture = new Fixture(TargetOs.Windows) { VerifyElevation = _ => false };
+        var request = fixture.Request(graph => graph.ElevatedSession("protected", elevated =>
+        {
+            elevated.ReadExec(new ShellCommand("probe"));
+            elevated.Exec("admin-write");
+        }));
+
+        var result = await fixture.Engine.ApplyAsync(request);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "ELEVATION_REQUIRED");
+        Assert.DoesNotContain(fixture.Calls, call => call.Method == nameof(ITargetSession.ExecuteAsync));
+        Assert.All(fixture.Host.Sessions, session => Assert.True(session.IsDisposed));
     }
 
     [Fact]

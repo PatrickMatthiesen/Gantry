@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Core.Platform;
 
 namespace Gantry.Engine;
 
@@ -124,14 +125,23 @@ internal sealed partial class PipelineRun
                         HasRedactedValue(rescue.Body)),
                 WhenNode conditional => HasRedactedValue(conditional.ThenBody) ||
                     HasRedactedValue(conditional.OtherwiseBody),
-                ReadExecNode read => read.Redacted,
-                ReconcileNode reconcile => reconcile.Redacted,
-                WaitUntilNode { Probe: ReadExecNode read } => read.Redacted,
+                ReadExecNode read => read.Redacted || HasSecretBindings(read.Command),
+                ReconcileNode reconcile => reconcile.Redacted || HasSecretBindings(reconcile.Probe),
+                ExecWriteNode exec => HasSecretBindings(exec.Command),
+                WaitUntilNode { Probe: ReadExecNode read } => read.Redacted || HasSecretBindings(read.Command),
                 _ => false
             };
             if (redacted)
                 return true;
         }
         return false;
+    }
+
+    private static bool HasSecretBindings(PlatformProfile<ShellCommand>? profile)
+    {
+        if (profile is null || profile.Reference is not null)
+            return false;
+        return (profile.TrySelect(TargetOs.Linux, out var linux) && linux.SecretBindings is { Count: > 0 }) ||
+            (profile.TrySelect(TargetOs.Windows, out var windows) && windows.SecretBindings is { Count: > 0 });
     }
 }
