@@ -456,6 +456,9 @@ internal sealed partial class PipelineRun
         FileAccessSpec? access, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>>? transform,
         string? validateCommand, bool backup, ReadOnlyMemory<byte> writeContent = default)
     {
+        if (access is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+            throw new StepException("FILE_ACCESS", "File replacement requires NtfsAccessMode.Exact. Use EnsureFileAccess for additive NTFS grants.");
+
         if (Planning && IsProvisional(host, path))
         {
             host.Defer(output);

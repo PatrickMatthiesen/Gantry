@@ -466,6 +466,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case WriteFileNode write:
                         Profile(write.Path);
                         Profile(write.Access);
+                        if (write.Access is not null &&
+                            write.Access.TrySelect(TargetOs.Windows, out var writeAccess) &&
+                            writeAccess is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+                            Error("FILE_ACCESS", $"{path} requires NtfsAccessMode.Exact for file replacement. Use EnsureFileAccess for additive NTFS grants.");
                         Operand(write.Content);
                         Validator(write.ValidateCommand);
                         Define(write.Output);
@@ -473,6 +477,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                     case TransformFileNode transform:
                         Profile(transform.Path);
                         Profile(transform.Access);
+                        if (transform.Access is not null &&
+                            transform.Access.TrySelect(TargetOs.Windows, out var transformAccess) &&
+                            transformAccess is NtfsFileAccess { Mode: NtfsAccessMode.Grant })
+                            Error("FILE_ACCESS", $"{path} requires NtfsAccessMode.Exact for file replacement. Use EnsureFileAccess for additive NTFS grants.");
                         Dependencies(transform.Dependencies);
                         Validator(transform.ValidateCommand);
                         Define(transform.Output);

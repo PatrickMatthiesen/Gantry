@@ -661,6 +661,35 @@ public sealed class CoreDslParityTests
         Assert.Contains(result.Diagnostics, d => d.Code == "STAGE_CLEANUP");
     }
 
+    [Fact]
+    public async Task WriteFileAndTransformFileRejectNtfsGrantModeStaticallyAndAtRuntime()
+    {
+        var (engine, transport) = CreateEngine();
+        var host = WindowsTarget("win-1");
+        transport.AddHost(host);
+        var grant = new NtfsFileAccess(["CONTOSO\\READER"], [], [], NtfsAccessMode.Grant);
+
+        var staticPipeline = PipelineBuilder.Build("static-grant-write", graph =>
+        {
+            graph.WriteFile(graph.Platform.Windows(@"C:\app\a.txt"), "hello"u8.ToArray(), graph.Platform.Windows(grant));
+            graph.TransformFile(graph.Platform.Windows(@"C:\app\b.txt"), _ => "hello"u8.ToArray(), graph.Platform.Windows(grant));
+        });
+
+        var check = new PipelineChecker().Check(new EngineRequest(staticPipeline, new EnvironmentConfig("test") { Targets = [host] }));
+        Assert.False(check.Succeeded);
+        Assert.Equal(2, check.Diagnostics.Count(d => d.Code == "FILE_ACCESS"));
+
+        var dynamicPipeline = PipelineBuilder.Build("dynamic-grant-write", graph =>
+        {
+            var dynamicAccess = graph.Compute<FileAccessSpec>(() => grant);
+            graph.WriteFile(graph.Platform.Windows(@"C:\app\a.txt"), "hello"u8.ToArray(), PlatformProfile<FileAccessSpec>.FromValue(dynamicAccess));
+        });
+
+        var plan = await engine.PlanAsync(new EngineRequest(dynamicPipeline, new EnvironmentConfig("test") { Targets = [host] }));
+        Assert.False(plan.Succeeded);
+        Assert.Contains(plan.Diagnostics, d => d.Code == "FILE_ACCESS");
+    }
+
     private sealed class SlowSecretProvider(string id) : ISecretProvider
     {
         public string Id { get; } = id;
