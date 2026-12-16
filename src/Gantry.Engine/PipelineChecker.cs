@@ -96,6 +96,12 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         (command.Timeout is null || command.Timeout > TimeSpan.Zero &&
             command.Timeout <= TimeSpan.FromMilliseconds(uint.MaxValue - 1));
 
+    internal static bool ValidArtifactSpec(ArtifactSpec? spec) =>
+        spec is not null &&
+        spec.Source is { IsAbsoluteUri: true, Scheme: "http" or "https" } &&
+        spec.Sha256 is { Length: 64 } && spec.Sha256.All(char.IsAsciiHexDigit) &&
+        !string.IsNullOrWhiteSpace(spec.Destination);
+
     private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
         Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
     {
@@ -519,10 +525,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Profile(install.Artifact);
                         foreach (var os in OperatingSystems())
                         {
-                            if (install.Artifact.TrySelect(os, out var spec) &&
-                                (!spec.Source.IsAbsoluteUri || spec.Source.Scheme is not ("http" or "https") ||
-                                    spec.Sha256.Length != 64 || !spec.Sha256.All(char.IsAsciiHexDigit) ||
-                                    string.IsNullOrWhiteSpace(spec.Destination)))
+                            if (install.Artifact.TrySelect(os, out var spec) && !ValidArtifactSpec(spec))
                                 Error("ARTIFACT_SPEC", $"{path} requires an HTTP(S) source, destination and a pinned SHA-256 digest.");
                         }
                         Define(install.Output);
