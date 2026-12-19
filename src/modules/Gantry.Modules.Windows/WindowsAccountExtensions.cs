@@ -6,7 +6,9 @@ using static Gantry.Modules.Windows.WindowsResourceScript;
 namespace Gantry.Modules.Windows;
 
 /// <summary>Desired state and optionally managed attributes of a local Windows user.</summary>
-/// <remarks>New users are created without a password and are disabled unless Enabled is true.
+/// <remarks>New users are created without a password and disabled; setting <see cref="Enabled"/> to true
+/// is refused on creation and requires an existing account with a configured required password
+/// (<c>PasswordLastSet</c> set and <c>PasswordRequired</c> true).
 /// Omitted attributes on existing users are preserved. Manage passwords separately.</remarks>
 public sealed record WindowsLocalUser(string Name, WindowsResourceState State = WindowsResourceState.Present)
 {
@@ -83,10 +85,13 @@ public static partial class WindowsAccountExtensions
             """;
         var changeEnabled = user.Enabled switch
         {
-            true => "if (-not $current.Enabled) { if ($null -eq $current.PasswordLastSet) { throw 'Cannot enable a local user that has no password set. Configure a password separately before enabling the account.' }; Enable-LocalUser -SID $current.SID }",
+            true => "if (-not $current.Enabled) { Enable-LocalUser -SID $current.SID }",
             false => "if ($current.Enabled) { Disable-LocalUser -SID $current.SID }",
             null => ""
         };
+        var enableGuard = user.Enabled == true
+            ? "if (-not $current.Enabled -and ($null -eq $current.PasswordLastSet -or -not $current.PasswordRequired)) { throw 'Cannot enable a local user without a configured required password. Configure a password separately before enabling the account.' }"
+            : "";
         return WindowsResourceScript.Reconcile(s, "win-local-user", label, setup, $$"""
             $current = Get-User
             if ($null -eq $current) {
@@ -98,8 +103,11 @@ public static partial class WindowsAccountExtensions
                     Set-LocalUser -SID $current.SID -PasswordNeverExpires $attributes.PasswordNeverExpires
                 }
                 """)}}
-            } elseif ($attributes.Count -gt 0) {
-                Set-LocalUser -SID $current.SID @attributes
+            } else {
+                {{enableGuard}}
+                if ($attributes.Count -gt 0) {
+                    Set-LocalUser -SID $current.SID @attributes
+                }
             }
             {{changeEnabled}}
             """);

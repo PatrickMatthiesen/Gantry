@@ -1167,11 +1167,26 @@ internal sealed partial class PipelineRun
 
         foreach (var segment in remainder.Split('\\'))
         {
-            if (segment.Length == 0 || segment is "." or ".." || segment.EndsWith('.') || segment.EndsWith(' ') ||
-                segment.Any(character => char.IsControl(character) || "<>:\"|?*".Contains(character)))
+            if (segment.Length == 0 || segment.EndsWith('.') || segment.EndsWith(' ') ||
+                segment.Any(character => char.IsControl(character) || "<>:\"|?*".Contains(character)) ||
+                IsReservedWindowsDeviceName(segment))
                 return false;
         }
         return true;
+    }
+
+    private static bool IsReservedWindowsDeviceName(string segment)
+    {
+        var dot = segment.IndexOf('.');
+        var stem = dot >= 0 ? segment[..dot] : segment;
+        return stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            (stem.Length == 4 &&
+                (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+                 stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)) &&
+                stem[3] is >= '1' and <= '9');
     }
 
     private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed) =>
