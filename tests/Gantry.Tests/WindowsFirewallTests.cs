@@ -479,6 +479,11 @@ public sealed class WindowsFirewallTests
     [InlineData("1-30000", "30001-65535")]
     [InlineData("1-40000", "20000-65535")]
     [InlineData("1", "2-65534", "65535")]
+    [InlineData("5985")]
+    [InlineData("5986")]
+    [InlineData("22")]
+    [InlineData("3389")]
+    [InlineData("1-10000")]
     public void RejectsBroadInboundBlockAcrossAdjacentOrOverlappingPortRanges(params string[] ports)
     {
         var rule = new WindowsFirewallRule("Block Split All")
@@ -491,6 +496,23 @@ public sealed class WindowsFirewallTests
 
         var error = Assert.Throws<ArgumentException>(() => Build(rule));
         Assert.Contains("AllowBroadInboundBlock", error.Message);
+    }
+
+    [Fact]
+    public void NormalizesCidrHostBitsAndFullLengthPrefixes()
+    {
+        var rule = new WindowsFirewallRule("Allow Subnet")
+        {
+            LocalPorts = ["443"],
+            RemoteAddresses = ["10.0.0.5/24", "192.168.1.9/32", "2001:db8::1/128", "2001:db8::5/64"]
+        };
+        var (_, apply) = Commands(Build(rule), Success("absent"));
+        Assert.Contains("'10.0.0.0/24'", apply);
+        Assert.Contains("'192.168.1.9'", apply);
+        Assert.DoesNotContain("192.168.1.9/32", apply);
+        Assert.Contains("'2001:db8::1'", apply);
+        Assert.DoesNotContain("2001:db8::1/128", apply);
+        Assert.Contains("'2001:db8::/64'", apply);
     }
 
     private static Pipeline Build(WindowsFirewallRule rule, ChangeResult? expected = null) =>

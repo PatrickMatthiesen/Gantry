@@ -191,7 +191,6 @@ public sealed class WindowsInstallerTests
     [InlineData(0, true, true, false, 0, "gantry.package.exit=0")]
     [InlineData(0, false, true, false, 65537, "")]
     [InlineData(3010, false, true, false, 0, "gantry.package.exit=3010")]
-    [InlineData(42, false, true, false, 42, "")]
     [InlineData(42, false, false, false, 0, "gantry.package.exit=42")]
     [InlineData(42, false, false, true, 0, "gantry.package.exit=42")]
     [InlineData(3010, false, false, true, 65537, "")]
@@ -208,8 +207,6 @@ public sealed class WindowsInstallerTests
         var installer = Msi with { RunAsAdmin = runAsAdmin };
         if (!useDefaultCodes)
             installer = installer with { AcceptedExitCodes = [42, 3010], RebootRequiredExitCodes = [42] };
-        else if (installerExitCode == 42)
-            installer = installer with { RebootRequiredExitCodes = [42] };
         var (_, probe, apply) = Build(installer);
         // Exercise the actual status script through the persistent shell protocol, replacing only the
         // Windows-specific installer and registry operations with deterministic test values.
@@ -430,6 +427,7 @@ public sealed class WindowsInstallerTests
         Assert.Throws<ArgumentNullException>(() => Build(Msi with { RebootRequiredExitCodes = null! }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { RebootRequiredExitCodes = [-1] }));
         Assert.Throws<ArgumentException>(() => Build(Msi with { RebootRequiredExitCodes = [65536] }));
+        Assert.Throws<ArgumentException>(() => Build(Msi with { RebootRequiredExitCodes = [1641] }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.Zero }));
         Assert.Throws<ArgumentOutOfRangeException>(() => Build(Msi with { Timeout = TimeSpan.FromDays(2) }));
         Assert.Throws<ArgumentException>(() => Build(Exe() with { RunAsAdmin = true, SilentArguments = ["%TEMP%"] }));

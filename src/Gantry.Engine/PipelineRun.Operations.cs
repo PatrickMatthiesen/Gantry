@@ -1100,7 +1100,21 @@ internal sealed partial class PipelineRun
 
         var resolved = await ResolveSecretBindingsAsync(host, command, effectiveToken).ConfigureAwait(false);
         var control = host.ControlSession;
-        var basePath = host.Os == TargetOs.Linux ? "/tmp/gantry-secret" : "gantry-secret";
+        string basePath;
+        if (host.Os == TargetOs.Linux)
+        {
+            basePath = "/tmp/gantry-secret";
+        }
+        else
+        {
+            var tempResult = await control.ExecuteAsync(
+                new ShellCommand("& { $ErrorActionPreference = 'Stop'; [IO.Path]::GetTempPath() }"),
+                effectiveToken).ConfigureAwait(false);
+            var tempDir = tempResult.ExitCode == 0 ? tempResult.StandardOutput.Trim() : "";
+            basePath = tempDir.Length >= 3 && char.IsAsciiLetter(tempDir[0]) && tempDir[1] == ':' && tempDir[2] == '\\'
+                ? tempDir.TrimEnd('\\') + @"\gantry-secret"
+                : @"C:\Windows\Temp\gantry-secret";
+        }
         var stagedPaths = new List<string>(resolved.Count);
         var environment = command.Environment is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
@@ -1170,7 +1184,7 @@ internal sealed partial class PipelineRun
                 MarkFileProfile(symlink.Path, changesTree: true);
                 break;
             case EnsureFileAccessNode access:
-                MarkFileProfile(access.Path);
+                MarkFileProfile(access.Path, changesTree: true);
                 break;
             case WriteSecretFileNode secret:
                 MarkFileProfile(secret.Path);
