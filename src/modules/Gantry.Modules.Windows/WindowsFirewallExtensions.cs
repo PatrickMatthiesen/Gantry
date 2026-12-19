@@ -180,7 +180,7 @@ public static class WindowsFirewallExtensions
         if (isBroadInboundBlock && !rule.AllowBroadInboundBlock)
         {
             throw new ArgumentException(
-                "Inbound Block rules for TCP or Any protocol that cover all ports or standard management ports (22, 3389, 5985, 5986) must scope LocalPorts, RemoteAddresses, or Program, or set AllowBroadInboundBlock = true explicitly.",
+                "Inbound Block rules for TCP or Any protocol that cover all ports or standard management ports (22, 3389, 5985, 5986) must narrow LocalPorts to exclude those ports, scope RemoteAddresses or Program, or set AllowBroadInboundBlock = true explicitly.",
                 nameof(rule));
         }
 
@@ -422,27 +422,22 @@ public static class WindowsFirewallExtensions
         if (IsAnyList(ports))
             return true;
 
-        var intervals = new List<(int Start, int End)>(ports.Length);
         foreach (var entry in ports)
         {
+            int start, end;
             var dash = entry.IndexOf('-');
             if (dash < 0)
             {
-                if (int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out var single))
-                    intervals.Add((single, single));
+                if (!int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out start))
+                    continue;
+                end = start;
             }
-            else if (int.TryParse(entry.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
-                int.TryParse(entry.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var end))
+            else if (!int.TryParse(entry.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out start) ||
+                !int.TryParse(entry.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out end))
             {
-                intervals.Add((start, end));
+                continue;
             }
-        }
 
-        if (intervals.Count == 0)
-            return false;
-
-        foreach (var (start, end) in intervals)
-        {
             foreach (var port in ManagementPorts)
             {
                 if (port >= start && port <= end)
@@ -450,32 +445,7 @@ public static class WindowsFirewallExtensions
             }
         }
 
-        intervals.Sort(static (left, right) =>
-        {
-            var byStart = left.Start.CompareTo(right.Start);
-            return byStart != 0 ? byStart : left.End.CompareTo(right.End);
-        });
-
-        var currentStart = intervals[0].Start;
-        var currentEnd = intervals[0].End;
-        for (var i = 1; i < intervals.Count; i++)
-        {
-            var next = intervals[i];
-            if (next.Start <= currentEnd + 1)
-            {
-                if (next.End > currentEnd)
-                    currentEnd = next.End;
-            }
-            else
-            {
-                if (currentStart == 1 && currentEnd == 65535)
-                    return true;
-                currentStart = next.Start;
-                currentEnd = next.End;
-            }
-        }
-
-        return currentStart == 1 && currentEnd == 65535;
+        return false;
     }
 
     private static bool IsUnconstrainedAddresses(string[] addresses) =>

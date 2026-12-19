@@ -39,6 +39,7 @@ public sealed class WindowsAccountTests
         var (probe, apply) = WindowsResourceTestScripts.Read(pipeline);
         Assert.Contains("Cannot enable a newly created local user without a password", apply);
         Assert.DoesNotContain("New-LocalUser -Name $name -NoPassword", apply);
+        Assert.Contains("$null -eq $current.PasswordLastSet", apply);
         Assert.Contains("Enable-LocalUser -SID $current.SID", apply);
         await WindowsResourceTestScripts.CheckSyntaxAsync(probe, apply);
     }

@@ -83,7 +83,7 @@ public static partial class WindowsAccountExtensions
             """;
         var changeEnabled = user.Enabled switch
         {
-            true => "if (-not $current.Enabled) { Enable-LocalUser -SID $current.SID }",
+            true => "if (-not $current.Enabled) { if ($null -eq $current.PasswordLastSet) { throw 'Cannot enable a local user that has no password set. Configure a password separately before enabling the account.' }; Enable-LocalUser -SID $current.SID }",
             false => "if ($current.Enabled) { Disable-LocalUser -SID $current.SID }",
             null => ""
         };

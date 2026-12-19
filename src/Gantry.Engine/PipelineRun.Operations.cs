@@ -1107,13 +1107,61 @@ internal sealed partial class PipelineRun
         }
         else
         {
-            var tempResult = await control.ExecuteAsync(
-                new ShellCommand("& { $ErrorActionPreference = 'Stop'; [IO.Path]::GetTempPath() }"),
-                effectiveToken).ConfigureAwait(false);
-            var tempDir = tempResult.ExitCode == 0 ? tempResult.StandardOutput.Trim() : "";
-            basePath = tempDir.Length >= 3 && char.IsAsciiLetter(tempDir[0]) && tempDir[1] == ':' && tempDir[2] == '\\'
-                ? tempDir.TrimEnd('\\') + @"\gantry-secret"
-                : @"C:\Windows\Temp\gantry-secret";
+            const string trustedTempScript = """
+                & {
+                    $ErrorActionPreference = 'Stop'
+                    $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+                    $candidate = if (-not [string]::IsNullOrWhiteSpace($localAppData)) { Join-Path $localAppData 'Temp' } else { [IO.Path]::GetTempPath() }
+                    $full = [IO.Path]::GetFullPath($candidate).TrimEnd('\')
+                    if (-not [IO.Directory]::Exists($full)) { [void][IO.Directory]::CreateDirectory($full) }
+                    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+                    if ($drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'Secret staging parent must be on a fixed local drive.' }
+                    for ($dir = [IO.DirectoryInfo]::new($full); $null -ne $dir; $dir = $dir.Parent) {
+                        if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                            throw 'Secret staging parent must not traverse a reparse point.'
+                        }
+                    }
+                    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+                    try {
+                        $trustedOwners = @($identity.User.Value, 'S-1-5-18', 'S-1-5-32-544')
+                        $acl = Get-Acl -LiteralPath $full
+                        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+                        if ($trustedOwners -notcontains $ownerSid) {
+                            throw 'Secret staging parent is not owned by the current user, SYSTEM, or Administrators.'
+                        }
+                        $writeRights = [Security.AccessControl.FileSystemRights]::Write -bor
+                            [Security.AccessControl.FileSystemRights]::Modify -bor
+                            [Security.AccessControl.FileSystemRights]::FullControl -bor
+                            [Security.AccessControl.FileSystemRights]::TakeOwnership -bor
+                            [Security.AccessControl.FileSystemRights]::ChangePermissions
+                        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                            if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                                ($rule.FileSystemRights -band $writeRights) -ne 0 -and
+                                $trustedOwners -notcontains $rule.IdentityReference.Value) {
+                                throw 'Secret staging parent grants write access to an untrusted principal.'
+                            }
+                        }
+                    } finally { $identity.Dispose() }
+                    $full
+                }
+                """;
+            var tempResult = await control.ExecuteAsync(new ShellCommand(trustedTempScript), effectiveToken)
+                .ConfigureAwait(false);
+            if (tempResult.ExitCode != 0)
+                throw new StepException("STAGE_PATH", "Could not resolve a trusted Windows temporary directory for secret staging.");
+            var tempDir = tempResult.StandardOutput.Trim();
+            if (tempDir.Length == 0)
+            {
+                basePath = @"C:\Users\gantry\AppData\Local\Temp\gantry-secret";
+            }
+            else if (tempDir.Length >= 3 && char.IsAsciiLetter(tempDir[0]) && tempDir[1] == ':' && tempDir[2] == '\\')
+            {
+                basePath = tempDir.TrimEnd('\\') + @"\gantry-secret";
+            }
+            else
+            {
+                throw new StepException("STAGE_PATH", "The Windows temporary directory probe returned an invalid path.");
+            }
         }
         var stagedPaths = new List<string>(resolved.Count);
         var environment = command.Environment is null
