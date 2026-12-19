@@ -86,26 +86,52 @@ public sealed class WindowsCertificateTests
     }
 
     [Theory]
-    [InlineData(WindowsCertificateStoreName.My, "My")]
-    [InlineData(WindowsCertificateStoreName.Root, "Root")]
-    [InlineData(WindowsCertificateStoreName.CA, "CertificateAuthority")]
-    [InlineData(WindowsCertificateStoreName.TrustedPeople, "TrustedPeople")]
-    [InlineData(WindowsCertificateStoreName.TrustedPublisher, "TrustedPublisher")]
-    public void ProbeAndRemoveMapStoreNamesCorrectly(WindowsCertificateStoreName storeName, string expectedDotNetEnum)
+    [InlineData(WindowsCertificateStoreName.My, WindowsCertificateStoreLocation.CurrentUser, "My", "CurrentUser")]
+    [InlineData(WindowsCertificateStoreName.Root, WindowsCertificateStoreLocation.LocalMachine, "Root", "LocalMachine")]
+    [InlineData(WindowsCertificateStoreName.CA, WindowsCertificateStoreLocation.CurrentUser, "CertificateAuthority", "CurrentUser")]
+    [InlineData(WindowsCertificateStoreName.TrustedPeople, WindowsCertificateStoreLocation.CurrentUser, "TrustedPeople", "CurrentUser")]
+    [InlineData(WindowsCertificateStoreName.TrustedPublisher, WindowsCertificateStoreLocation.CurrentUser, "TrustedPublisher", "CurrentUser")]
+    public void ProbeAndRemoveMapStoreNamesCorrectly(WindowsCertificateStoreName storeName,
+        WindowsCertificateStoreLocation location, string expectedDotNetEnum, string expectedLocation)
     {
         var cert = new WindowsCertificate(LowerThumbprint, Installed: false)
         {
             StoreName = storeName,
-            StoreLocation = WindowsCertificateStoreLocation.CurrentUser
+            StoreLocation = location
         };
         var (probe, remove) = Commands(Build(cert), cert);
 
         Assert.Contains($"[System.Security.Cryptography.X509Certificates.StoreName]::{expectedDotNetEnum}", probe);
-        Assert.Contains("[System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser", probe);
+        Assert.Contains($"[System.Security.Cryptography.X509Certificates.StoreLocation]::{expectedLocation}", probe);
         Assert.Contains($"$thumbprint = '{UpperThumbprint}'", probe);
         Assert.Contains("FindByThumbprint", probe);
         Assert.Contains("$store.Remove($cert)", remove);
         Assert.Contains($"[System.Security.Cryptography.X509Certificates.StoreName]::{expectedDotNetEnum}", remove);
+    }
+
+    [Fact]
+    public void RejectsCurrentUserRootStore() =>
+        Assert.Throws<ArgumentException>(() => Build(new WindowsCertificate(LowerThumbprint)
+        {
+            StoreName = WindowsCertificateStoreName.Root,
+            StoreLocation = WindowsCertificateStoreLocation.CurrentUser,
+            SourcePath = @"C:\certs\ca.cer"
+        }));
+
+    [Fact]
+    public void PfxProbeAndImportRequirePrivateKeyAndResetCertificate()
+    {
+        var pfx = new WindowsCertificate(LowerThumbprint)
+        {
+            StoreName = WindowsCertificateStoreName.My,
+            StoreLocation = WindowsCertificateStoreLocation.LocalMachine,
+            SourcePath = @"C:\certs\tls.pfx"
+        };
+        var (probe, import) = Commands(Build(pfx), pfx);
+        Assert.Contains("$_.HasPrivateKey", probe);
+        Assert.Contains("$cert.HasPrivateKey", import);
+        Assert.Contains("$verify = @($verify | Where-Object { $_.HasPrivateKey })", import);
+        Assert.Contains("$cert.Reset()", import);
     }
 
     [Fact]

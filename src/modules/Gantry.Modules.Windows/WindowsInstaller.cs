@@ -34,12 +34,14 @@ public sealed record WindowsInstaller(string Path)
     /// </summary>
     public IReadOnlyList<string>? SilentArguments { get; init; }
 
+    internal static readonly IReadOnlyList<int> DefaultRebootRequiredExitCodes = Array.AsReadOnly(new[] { 3010 });
+
     /// <summary>Installer exit codes that count as success.</summary>
     public IReadOnlyList<int> AcceptedExitCodes { get; init; } = Array.AsReadOnly(new[] { 0, 3010 });
 
     /// <summary>Accepted exit codes that report a pending reboot and defer registry verification until the next probe.</summary>
     /// <remarks>Defaults to code 3010. Use an empty list to disable reboot classification.</remarks>
-    public IReadOnlyList<int> RebootRequiredExitCodes { get; init; } = Array.AsReadOnly(new[] { 3010 });
+    public IReadOnlyList<int> RebootRequiredExitCodes { get; init; } = DefaultRebootRequiredExitCodes;
 
     /// <summary>Runs the installer under SYSTEM from an already elevated administrator session.</summary>
     /// <remarks>
@@ -138,6 +140,15 @@ public static class WindowsInstallerExtensions
         var rebootCodes = installer.RebootRequiredExitCodes.Distinct().ToArray();
         if (rebootCodes.Any(code => code is < 0 or > ushort.MaxValue))
             throw new ArgumentException("RebootRequiredExitCodes must contain Win32 exit codes (0 through 65535).", nameof(installer));
+        if (!ReferenceEquals(installer.RebootRequiredExitCodes, WindowsInstaller.DefaultRebootRequiredExitCodes))
+        {
+            if (rebootCodes.Any(code => !codes.Contains(code)))
+                throw new ArgumentException("RebootRequiredExitCodes must be a subset of AcceptedExitCodes.", nameof(installer));
+        }
+        else
+        {
+            rebootCodes = rebootCodes.Where(codes.Contains).ToArray();
+        }
 
         if (installer.Timeout <= TimeSpan.Zero || installer.Timeout > TimeSpan.FromDays(1))
             throw new ArgumentOutOfRangeException(nameof(installer), "Timeout must be positive and at most one day.");

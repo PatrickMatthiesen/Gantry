@@ -270,6 +270,64 @@ internal static class TargetCommands
         if ($saved) { Remove-Item -LiteralPath $env:GANTRY_ENGINE_BACKUP -Recurse -Force }
         """), [(PathKey, stage), (DestinationKey, destination), (BackupKey, backup)], TimeSpan.FromMinutes(5));
 
+    public static ShellCommand WindowsSecretTempDirectory() => Command("windows-secret-temp", PowerShell("""
+        $localAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+        $candidate = if (-not [string]::IsNullOrWhiteSpace($localAppData)) { Join-Path $localAppData 'Temp' } else { [IO.Path]::GetTempPath() }
+        $full = [IO.Path]::GetFullPath($candidate).TrimEnd('\')
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($full))
+        if ($drive.DriveType -ne [IO.DriveType]::Fixed) { throw 'Secret staging parent must be on a fixed local drive.' }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $trustedSids = @(
+                $identity.User.Value,
+                'S-1-5-18',
+                'S-1-5-32-544',
+                'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+            )
+            $rootReplaceRights = [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+                [Security.AccessControl.FileSystemRights]::Delete -bor
+                [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+                [Security.AccessControl.FileSystemRights]::TakeOwnership
+            $mutateRights = $rootReplaceRights -bor
+                [Security.AccessControl.FileSystemRights]::CreateFiles -bor
+                [Security.AccessControl.FileSystemRights]::AppendData -bor
+                [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+                [Security.AccessControl.FileSystemRights]::WriteAttributes
+            function Assert-TrustedDirectory([IO.DirectoryInfo] $directory) {
+                if (($directory.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    throw 'Secret staging parent must not traverse a reparse point.'
+                }
+                $acl = Get-Acl -LiteralPath $directory.FullName
+                $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+                if ($trustedSids -notcontains $ownerSid) {
+                    throw 'Secret staging parent is not owned by a trusted principal.'
+                }
+                $disallowed = if ($null -eq $directory.Parent) { $rootReplaceRights } else { $mutateRights }
+                foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+                    if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                        ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and
+                        ($rule.FileSystemRights -band $disallowed) -ne 0 -and
+                        $trustedSids -notcontains $rule.IdentityReference.Value) {
+                        throw 'Secret staging parent grants mutation rights to an untrusted principal.'
+                    }
+                }
+            }
+            $probe = [IO.DirectoryInfo]::new($full)
+            while ($null -ne $probe -and -not $probe.Exists) { $probe = $probe.Parent }
+            if ($null -eq $probe) { throw 'Secret staging parent root does not exist.' }
+            for ($dir = $probe; $null -ne $dir; $dir = $dir.Parent) {
+                Assert-TrustedDirectory $dir
+            }
+            if (-not [IO.Directory]::Exists($full)) {
+                [void][IO.Directory]::CreateDirectory($full)
+                for ($dir = [IO.DirectoryInfo]::new($full); $null -ne $dir -and -not [string]::Equals($dir.FullName.TrimEnd('\'), $probe.FullName.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase); $dir = $dir.Parent) {
+                    Assert-TrustedDirectory $dir
+                }
+            }
+        } finally { $identity.Dispose() }
+        $full
+        """), []);
+
     public static ShellCommand RemoveDirectory(TargetOs os, string path) =>
         Command("remove-directory", os == TargetOs.Linux ? """rm -rf -- "$GANTRY_ENGINE_PATH" """ : PowerShell("""
             if ([IO.Directory]::Exists($env:GANTRY_ENGINE_PATH)) {

@@ -174,13 +174,13 @@ public static class WindowsFirewallExtensions
             && rule.Direction == WindowsFirewallDirection.Inbound
             && rule.Action == WindowsFirewallAction.Block
             && rule.Protocol is WindowsFirewallProtocol.Any or WindowsFirewallProtocol.Tcp
-            && IsUnconstrainedPorts(localPorts)
+            && CoversManagementOrAllPorts(localPorts)
             && IsUnconstrainedAddresses(remoteAddresses)
             && program is null;
         if (isBroadInboundBlock && !rule.AllowBroadInboundBlock)
         {
             throw new ArgumentException(
-                "Inbound Block rules for TCP or Any protocol must scope LocalPorts, RemoteAddresses, or Program to avoid locking out management traffic, or set AllowBroadInboundBlock = true explicitly.",
+                "Inbound Block rules for TCP or Any protocol that cover all ports or standard management ports (22, 3389, 5985, 5986) must narrow LocalPorts to exclude those ports, scope RemoteAddresses or Program, or set AllowBroadInboundBlock = true explicitly.",
                 nameof(rule));
         }
 
@@ -316,7 +316,7 @@ public static class WindowsFirewallExtensions
         {
             if (prefix < 0 || prefix > maxPrefix || (prefixPart.Length > 1 && prefixPart[0] == '0'))
                 return false;
-            canonical = $"{address}/{prefix.ToString(CultureInfo.InvariantCulture)}";
+            canonical = FormatCanonicalCidr(address, prefix, maxPrefix);
             return true;
         }
 
@@ -325,11 +325,32 @@ public static class WindowsFirewallExtensions
             maskIp.AddressFamily == AddressFamily.InterNetwork &&
             TryConvertIpv4MaskToPrefix(maskIp, out var maskPrefix))
         {
-            canonical = $"{address}/{maskPrefix.ToString(CultureInfo.InvariantCulture)}";
+            canonical = FormatCanonicalCidr(address, maskPrefix, maxPrefix);
             return true;
         }
 
         return false;
+    }
+
+    private static string FormatCanonicalCidr(IPAddress address, int prefix, int maxPrefix)
+    {
+        if (prefix == maxPrefix)
+            return address.ToString();
+
+        var bytes = address.GetAddressBytes();
+        var fullBytes = prefix / 8;
+        var remainingBits = prefix % 8;
+        if (fullBytes < bytes.Length)
+        {
+            if (remainingBits > 0)
+            {
+                bytes[fullBytes] &= (byte)(0xFF << (8 - remainingBits));
+                fullBytes++;
+            }
+            for (var i = fullBytes; i < bytes.Length; i++)
+                bytes[i] = 0;
+        }
+        return $"{new IPAddress(bytes)}/{prefix.ToString(CultureInfo.InvariantCulture)}";
     }
 
     private static bool TryParseStrictIp(string raw, out IPAddress address)
@@ -394,56 +415,37 @@ public static class WindowsFirewallExtensions
     private static bool IsAnyList(string[] values) =>
         values.Length == 1 && values[0].Equals("Any", StringComparison.OrdinalIgnoreCase);
 
-    private static bool IsUnconstrainedPorts(string[] ports)
+    private static readonly int[] ManagementPorts = [22, 3389, 5985, 5986];
+
+    private static bool CoversManagementOrAllPorts(string[] ports)
     {
         if (IsAnyList(ports))
             return true;
 
-        var intervals = new List<(int Start, int End)>(ports.Length);
         foreach (var entry in ports)
         {
+            int start, end;
             var dash = entry.IndexOf('-');
             if (dash < 0)
             {
-                if (int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out var single))
-                    intervals.Add((single, single));
+                if (!int.TryParse(entry, NumberStyles.None, CultureInfo.InvariantCulture, out start))
+                    continue;
+                end = start;
             }
-            else if (int.TryParse(entry.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out var start) &&
-                int.TryParse(entry.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var end))
+            else if (!int.TryParse(entry.AsSpan(0, dash), NumberStyles.None, CultureInfo.InvariantCulture, out start) ||
+                !int.TryParse(entry.AsSpan(dash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out end))
             {
-                intervals.Add((start, end));
+                continue;
             }
-        }
 
-        if (intervals.Count == 0)
-            return false;
-
-        intervals.Sort(static (left, right) =>
-        {
-            var byStart = left.Start.CompareTo(right.Start);
-            return byStart != 0 ? byStart : left.End.CompareTo(right.End);
-        });
-
-        var currentStart = intervals[0].Start;
-        var currentEnd = intervals[0].End;
-        for (var i = 1; i < intervals.Count; i++)
-        {
-            var next = intervals[i];
-            if (next.Start <= currentEnd + 1)
+            foreach (var port in ManagementPorts)
             {
-                if (next.End > currentEnd)
-                    currentEnd = next.End;
-            }
-            else
-            {
-                if (currentStart == 1 && currentEnd == 65535)
+                if (port >= start && port <= end)
                     return true;
-                currentStart = next.Start;
-                currentEnd = next.End;
             }
         }
 
-        return currentStart == 1 && currentEnd == 65535;
+        return false;
     }
 
     private static bool IsUnconstrainedAddresses(string[] addresses) =>

@@ -6,7 +6,9 @@ using static Gantry.Modules.Windows.WindowsResourceScript;
 namespace Gantry.Modules.Windows;
 
 /// <summary>Desired state and optionally managed attributes of a local Windows user.</summary>
-/// <remarks>New users are created without a password and are disabled unless Enabled is true.
+/// <remarks>New users are created without a password and disabled; setting <see cref="Enabled"/> to true
+/// is refused on creation and requires an existing account with a configured required password
+/// (<c>PasswordLastSet</c> set and <c>PasswordRequired</c> true).
 /// Omitted attributes on existing users are preserved. Manage passwords separately.</remarks>
 public sealed record WindowsLocalUser(string Name, WindowsResourceState State = WindowsResourceState.Present)
 {
@@ -87,17 +89,25 @@ public static partial class WindowsAccountExtensions
             false => "if ($current.Enabled) { Disable-LocalUser -SID $current.SID }",
             null => ""
         };
+        var enableGuard = user.Enabled == true
+            ? "if (-not $current.Enabled -and ($null -eq $current.PasswordLastSet -or -not $current.PasswordRequired)) { throw 'Cannot enable a local user without a configured required password. Configure a password separately before enabling the account.' }"
+            : "";
         return WindowsResourceScript.Reconcile(s, "win-local-user", label, setup, $$"""
             $current = Get-User
             if ($null -eq $current) {
+                {{(user.Enabled == true ? "throw 'Cannot enable a newly created local user without a password. Set Enabled to false or null on creation, configure a password separately, and then enable the account.'" : """
                 $creation = $attributes.Clone()
                 $creation.Remove('PasswordNeverExpires')
                 $current = New-LocalUser -Name $name -NoPassword -Disabled @creation
                 if ($attributes.ContainsKey('PasswordNeverExpires')) {
                     Set-LocalUser -SID $current.SID -PasswordNeverExpires $attributes.PasswordNeverExpires
                 }
-            } elseif ($attributes.Count -gt 0) {
-                Set-LocalUser -SID $current.SID @attributes
+                """)}}
+            } else {
+                {{enableGuard}}
+                if ($attributes.Count -gt 0) {
+                    Set-LocalUser -SID $current.SID @attributes
+                }
             }
             {{changeEnabled}}
             """);
@@ -121,9 +131,21 @@ public static partial class WindowsAccountExtensions
             if ($null -eq $group) { throw 'Local group does not exist.' }
             {{ResolveSid(member)}}
             function Test-State {
-                $members = Get-LocalGroupMember -SID $group.SID
-                $contains = @($members | Where-Object { $_.SID -eq $sid }).Count -gt 0
-                return ($contains -eq {{Boolean(state == WindowsResourceState.Present)}})
+                $adsi = [ADSI]("WinNT://./$($group.Name),group")
+                try {
+                    $contains = $false
+                    foreach ($entry in @($adsi.psbase.Invoke('Members'))) {
+                        $rawSid = $entry.GetType().InvokeMember('ObjectSid', 'GetProperty', $null, $entry, $null)
+                        $memberSid = [Security.Principal.SecurityIdentifier]::new([byte[]]$rawSid, 0)
+                        if ($memberSid -eq $sid) {
+                            $contains = $true
+                            break
+                        }
+                    }
+                    return ($contains -eq {{Boolean(state == WindowsResourceState.Present)}})
+                } finally {
+                    $adsi.Dispose()
+                }
             }
             """;
         var command = state == WindowsResourceState.Present ? "Add-LocalGroupMember" : "Remove-LocalGroupMember";

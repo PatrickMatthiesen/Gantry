@@ -107,6 +107,9 @@ public static class WindowsCertificateExtensions
             throw new ArgumentOutOfRangeException(nameof(certificate), "Unknown Windows certificate store name.");
         if (!Enum.IsDefined(certificate.StoreLocation))
             throw new ArgumentOutOfRangeException(nameof(certificate), "Unknown Windows certificate store location.");
+        if (certificate.StoreLocation == WindowsCertificateStoreLocation.CurrentUser &&
+            certificate.StoreName == WindowsCertificateStoreName.Root)
+            throw new ArgumentException("CurrentUser Root certificate store operations require an interactive prompt on Windows and are not supported in remote sessions.", nameof(certificate));
         if (certificate.Timeout <= TimeSpan.Zero || certificate.Timeout > TimeSpan.FromDays(1))
             throw new ArgumentOutOfRangeException(nameof(certificate), "Timeout must be positive and at most one day.");
 
@@ -187,6 +190,7 @@ public static class WindowsCertificateExtensions
                     [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
                     $thumbprint,
                     $false)
+                {{(spec.IsPfx ? "$matches = @($matches | Where-Object { $_.HasPrivateKey })" : "")}}
                 if ($matches.Count -gt 0) { 'present' } else { 'absent' }
             } finally {
                 $store.Close()
@@ -291,6 +295,7 @@ public static class WindowsCertificateExtensions
                 if ($cert.Thumbprint -ne $thumbprint) {
                     throw 'Imported certificate thumbprint does not match expected thumbprint.'
                 }
+                {{(spec.IsPfx ? "if (-not $cert.HasPrivateKey) { throw 'Imported PFX certificate does not contain a private key.' }" : "")}}
                 $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
                     [System.Security.Cryptography.X509Certificates.StoreName]::{{storeName}},
                     [System.Security.Cryptography.X509Certificates.StoreLocation]::{{storeLocation}})
@@ -301,13 +306,14 @@ public static class WindowsCertificateExtensions
                         [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint,
                         $thumbprint,
                         $false)
+                    {{(spec.IsPfx ? "$verify = @($verify | Where-Object { $_.HasPrivateKey })" : "")}}
                     if ($verify.Count -eq 0) { throw 'Certificate import verification failed.' }
                     'changed'
                 } finally {
                     $store.Close()
                 }
             } finally {
-                if ($null -ne $cert) { $cert.Dispose() }
+                if ($null -ne $cert) { $cert.Reset() }
             }
             """, spec.Timeout);
     }

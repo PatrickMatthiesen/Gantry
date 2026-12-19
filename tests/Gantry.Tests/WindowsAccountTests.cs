@@ -31,6 +31,19 @@ public sealed class WindowsAccountTests
         await WindowsResourceTestScripts.CheckSyntaxAsync(probe, apply);
     }
 
+    [Fact]
+    public async Task LocalUserRefusesEnablingNewlyCreatedPasswordlessAccount()
+    {
+        var user = new WindowsLocalUser("svc_app") { Enabled = true };
+        var pipeline = PipelineBuilder.Build("user-enabled", s => s.EnsureWindowsLocalUser(user));
+        var (probe, apply) = WindowsResourceTestScripts.Read(pipeline);
+        Assert.Contains("Cannot enable a newly created local user without a password", apply);
+        Assert.DoesNotContain("New-LocalUser -Name $name -NoPassword", apply);
+        Assert.Contains("$null -eq $current.PasswordLastSet", apply);
+        Assert.Contains("Enable-LocalUser -SID $current.SID", apply);
+        await WindowsResourceTestScripts.CheckSyntaxAsync(probe, apply);
+    }
+
     [Theory]
     [InlineData(WindowsResourceState.Present, "Add-LocalGroupMember")]
     [InlineData(WindowsResourceState.Absent, "Remove-LocalGroupMember")]
@@ -40,7 +53,9 @@ public sealed class WindowsAccountTests
             s.EnsureWindowsLocalGroupMember("Performance Monitor Users", @"DOMAIN\O'Brien", state));
         var (probe, apply) = WindowsResourceTestScripts.Read(pipeline);
         Assert.Contains(@"'DOMAIN\O''Brien'", probe);
-        Assert.Contains("Get-LocalGroupMember -SID $group.SID", probe);
+        Assert.Contains("WinNT://./$($group.Name),group", probe);
+        Assert.Contains("ObjectSid", probe);
+        Assert.DoesNotContain("Get-LocalGroupMember", probe);
         Assert.Contains(command + " -SID $group.SID -Member $sid", apply);
         await WindowsResourceTestScripts.CheckSyntaxAsync(probe, apply);
     }
