@@ -305,6 +305,7 @@ internal static class TargetCommands
                 $disallowed = if ($null -eq $directory.Parent) { $rootReplaceRights } else { $mutateRights }
                 foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
                     if ($rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                        ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0 -and
                         ($rule.FileSystemRights -band $disallowed) -ne 0 -and
                         $trustedSids -notcontains $rule.IdentityReference.Value) {
                         throw 'Secret staging parent grants mutation rights to an untrusted principal.'

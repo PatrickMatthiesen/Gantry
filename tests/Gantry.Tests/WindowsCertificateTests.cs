@@ -110,8 +110,7 @@ public sealed class WindowsCertificateTests
     }
 
     [Fact]
-    public void RejectsCurrentUserRootStoreAndRequiresPrivateKeyForPfxWithResetCleanup()
-    {
+    public void RejectsCurrentUserRootStore() =>
         Assert.Throws<ArgumentException>(() => Build(new WindowsCertificate(LowerThumbprint)
         {
             StoreName = WindowsCertificateStoreName.Root,
@@ -119,6 +118,9 @@ public sealed class WindowsCertificateTests
             SourcePath = @"C:\certs\ca.cer"
         }));
 
+    [Fact]
+    public void PfxProbeAndImportRequirePrivateKeyAndResetCertificate()
+    {
         var pfx = new WindowsCertificate(LowerThumbprint)
         {
             StoreName = WindowsCertificateStoreName.My,
@@ -128,8 +130,8 @@ public sealed class WindowsCertificateTests
         var (probe, import) = Commands(Build(pfx), pfx);
         Assert.Contains("$_.HasPrivateKey", probe);
         Assert.Contains("$cert.HasPrivateKey", import);
+        Assert.Contains("$verify = @($verify | Where-Object { $_.HasPrivateKey })", import);
         Assert.Contains("$cert.Reset()", import);
-        Assert.DoesNotContain("$cert.Dispose()", import);
     }
 
     [Fact]

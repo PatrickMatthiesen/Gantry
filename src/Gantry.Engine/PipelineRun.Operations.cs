@@ -1111,8 +1111,8 @@ internal sealed partial class PipelineRun
                 .ConfigureAwait(false);
             if (tempResult.ExitCode != 0)
                 throw new StepException("STAGE_PATH", "Could not resolve a trusted Windows temporary directory for secret staging.");
-            var tempDir = tempResult.StandardOutput.Trim();
-            if (tempDir.Length < 3 || !char.IsAsciiLetter(tempDir[0]) || tempDir[1] != ':' || tempDir[2] != '\\')
+            var tempDir = tempResult.StandardOutput.TrimEnd('\r', '\n');
+            if (!IsValidWindowsDirectoryPath(tempDir))
                 throw new StepException("STAGE_PATH", "The Windows temporary directory probe returned an invalid path.");
             basePath = tempDir.TrimEnd('\\') + @"\gantry-secret";
         }
@@ -1153,6 +1153,25 @@ internal sealed partial class PipelineRun
                     "Could not remove an ephemeral secret file after command execution."), DiagnosticSeverity.Error);
             }
         }
+    }
+
+    private static bool IsValidWindowsDirectoryPath(string path)
+    {
+        if (path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] != '\\' ||
+            path.Contains('\r') || path.Contains('\n') || path.Contains('/'))
+            return false;
+
+        var remainder = path[3..].TrimEnd('\\');
+        if (remainder.Length == 0)
+            return true;
+
+        foreach (var segment in remainder.Split('\\'))
+        {
+            if (segment.Length == 0 || segment is "." or ".." || segment.EndsWith('.') || segment.EndsWith(' ') ||
+                segment.Any(character => char.IsControl(character) || "<>:\"|?*".Contains(character)))
+                return false;
+        }
+        return true;
     }
 
     private OperationResult SetChange(HostContext host, ValueRef<ChangeResult> output, bool changed) =>
