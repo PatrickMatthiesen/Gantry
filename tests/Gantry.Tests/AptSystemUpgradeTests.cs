@@ -13,6 +13,7 @@ public sealed class AptSystemUpgradeTests
     private const string Name = "Upgrade system";
     private const string Kind = "apt-system-upgrade";
     private const string Marker = "/var/run/reboot-required";
+    private const string SuccessStamp = "/var/lib/apt/gantry-update-success-stamp";
     private const string Required = "Reboot required";
     private const string Zero = "0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.";
     private const string Upgraded = "2 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.";
@@ -145,6 +146,120 @@ public sealed class AptSystemUpgradeTests
         (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, changed)
             .AssertStep("node", "Reboot", changed ? StepOutcome.Changed : StepOutcome.Unchanged);
         target.AssertCommandInvoked(apply, 1);
+    }
+
+    [Theory]
+    [InlineData("16401", Zero, false)]
+    [InlineData("16400", Zero, false)]
+    [InlineData("16399", Zero, true)]
+    [InlineData("", Zero, true)]
+    [InlineData("20001", Zero, true)]
+    [InlineData("16401", Upgraded, false)]
+    public async Task CacheLifetimeControlsUpgradePlanAndGeneratedRefresh(string timestamp, string packages, bool refresh)
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptSystemUpgrade(name: Name, cacheValidTime: TimeSpan.FromSeconds(3600)));
+        var transaction = Output(packages);
+        var response = transaction with { StandardOutput = $"gantry-apt-cache\t20000\t{timestamp}\n" + transaction.StandardOutput };
+        var probe = Probe(pipeline);
+        var fixture = Fixture(pipeline, response);
+        var target = fixture.Target("node");
+        var planned = refresh || packages != Zero;
+
+        Assert.Contains("date +%s", probe);
+        Assert.Contains("apt-get -s", probe);
+        Assert.Contains(SuccessStamp, probe);
+        Assert.DoesNotContain("apt-get update", probe);
+        Assert.DoesNotContain("touch ", probe);
+        Assert.DoesNotContain('\r', probe);
+        if (planned)
+        {
+            var apply = Apply(pipeline, response);
+            Assert.DoesNotContain('\r', apply);
+            Assert.Equal(refresh, apply.Contains("apt-get update", StringComparison.Ordinal));
+            Assert.Equal(refresh, apply.Contains($"touch -- {SuccessStamp}", StringComparison.Ordinal));
+            if (refresh)
+                Assert.True(apply.IndexOf("apt-get update", StringComparison.Ordinal) <
+                    apply.IndexOf("apt-get -y", StringComparison.Ordinal));
+            target.WithCommandResponse(apply, transaction);
+        }
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, planned);
+        Assert.Equal(refresh, Assert.Single(plan.Steps).Summary!.StartsWith("Refresh APT indexes.", StringComparison.Ordinal));
+        Assert.Equal(probe, Assert.Single(target.Commands).Script);
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, packages != Zero);
+        Assert.Equal(planned ? 4 : 3, target.Commands.Count);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SuccessfulCacheRefreshIsReusedWhileFailedRefreshIsRetried(bool updateSucceeded)
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptSystemUpgrade(name: Name, cacheValidTime: TimeSpan.FromHours(1)));
+        var transaction = Output(Zero);
+        var stale = transaction with { StandardOutput = "gantry-apt-cache\t20000\t10000\n" + transaction.StandardOutput };
+        var fresh = transaction with { StandardOutput = "gantry-apt-cache\t20000\t20000\n" + transaction.StandardOutput };
+        var probe = Probe(pipeline);
+        var refresh = Apply(pipeline, stale);
+        var fixture = LinuxFixture();
+        var target = fixture.Target("node")
+            .WithCommandResponses(probe, stale, stale, updateSucceeded ? fresh : stale)
+            .WithCommandResponse(refresh, updateSucceeded ? transaction : new CommandResult(100, "", "APT update failed"));
+
+        var update = Assert.Single(refresh.Split('\n'), line => line.StartsWith("apt-get update", StringComparison.Ordinal));
+        Assert.EndsWith(">&2 || exit \"$?\"", update);
+        Assert.Contains($"{update}\ntouch -- {SuccessStamp} || exit \"$?\"\n", refresh);
+
+        Assert.Equal(updateSucceeded, (await fixture.ApplyAsync(pipeline)).Succeeded);
+        Assert.Equal(updateSucceeded, (await fixture.ApplyAsync(pipeline)).Succeeded);
+        target.AssertCommandInvoked(refresh, updateSucceeded ? 1 : 2);
+    }
+
+    [Fact]
+    public async Task ApplyUsesItsOwnCacheAgeProbeAfterPlanning()
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptSystemUpgrade(name: Name, cacheValidTime: TimeSpan.FromHours(1)));
+        var probe = Probe(pipeline);
+        var transaction = Output(Zero);
+        var stale = transaction with { StandardOutput = "gantry-apt-cache\t20000\t10000\n" + transaction.StandardOutput };
+        var fresh = transaction with { StandardOutput = "gantry-apt-cache\t20000\t19000\n" + transaction.StandardOutput };
+        var fixture = LinuxFixture();
+        var target = fixture.Target("node").WithCommandResponses(probe, stale, fresh, fresh);
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, true);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, Kind, false);
+        target.AssertCommandInvoked(probe, 3);
+        Assert.All(target.Commands, command => Assert.Equal(probe, command.Script));
+    }
+
+    [Theory]
+    [InlineData(false, 3600, false)]
+    [InlineData(true, 0, true)]
+    [InlineData(true, null, true)]
+    public void DisabledRefreshAndDefaultLifetimeSkipUpgradeCacheAgeProbe(bool updateCache, int? seconds, bool refresh)
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptSystemUpgrade(updateCache: updateCache,
+                cacheValidTime: seconds is int value ? TimeSpan.FromSeconds(value) : null));
+
+        Assert.DoesNotContain("gantry-apt-cache", Probe(pipeline));
+        var apply = Apply(pipeline, Output(Upgraded));
+        Assert.Equal(refresh, apply.Contains("apt-get update", StringComparison.Ordinal));
+        Assert.DoesNotContain(SuccessStamp, apply);
+    }
+
+    [Fact]
+    public void UpgradeRejectsNegativeCacheLifetime()
+    {
+        var builder = new PipelineBuilder("APT");
+
+        Assert.Equal("cacheValidTime", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            builder.EnsureAptSystemUpgrade(cacheValidTime: TimeSpan.FromTicks(-1))).ParamName);
+        Assert.Empty(builder.Build().Body);
     }
 
     [Theory]

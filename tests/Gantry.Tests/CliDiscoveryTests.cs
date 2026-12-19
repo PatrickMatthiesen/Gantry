@@ -131,7 +131,7 @@ public sealed class CliDiscoveryTests
         var docs = await RunJson("docs", "Gantry.Modules.Apt.aptpackageextensions.ensureaptpackages");
         Assert.Equal("apt", docs.GetProperty("module").GetString());
         Assert.Equal("EnsureAptPackages", docs.GetProperty("name").GetString());
-        Assert.Equal(2, docs.GetProperty("signatures").GetArrayLength());
+        Assert.Equal(4, docs.GetProperty("signatures").GetArrayLength());
         Assert.Contains("IReadOnlyDictionary<string, string> versions", docs.GetProperty("signatures")[1].GetString());
         Assert.Contains("scope.EnsureAptPackages", docs.GetProperty("examples")[0].GetString());
         Assert.Contains("Converges", docs.GetProperty("idempotency").GetString());
@@ -273,6 +273,9 @@ public sealed class CliDiscoveryTests
         AssertFlag("add project", "force");
         AssertFlag("add skills", "solution");
         AssertFlag("add template", "solution");
+        AssertFlag("doctor", "offline");
+        AssertFlag("inventory", "offline", present: false);
+        AssertFlag("ping", "offline", present: false);
         AssertFlag("ping", "target");
         Assert.DoesNotContain("default-ssh", script);
         foreach (var command in new[] { "plan", "apply" })

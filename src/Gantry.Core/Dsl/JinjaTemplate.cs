@@ -75,6 +75,8 @@ public sealed class JinjaTemplate
         {
             foreach (var (name, value) in values)
             {
+                if (name is null)
+                    throw VariablesException.NullMapKey();
                 CountText(name, ref remainingText);
                 writer.WritePropertyName(name);
                 WriteValue(writer, value, depth + 1, ref remainingValues, ref remainingText);
@@ -87,7 +89,7 @@ public sealed class JinjaTemplate
         ref int remainingText)
     {
         if (depth > MaxModelDepth || --remainingValues < 0)
-            throw new ArgumentException("Jinja variables exceed the model size or nesting limit.");
+            throw VariablesException.ModelLimit();
 
         switch (value)
         {
@@ -126,7 +128,7 @@ public sealed class JinjaTemplate
                 writer.WriteEndArray();
                 break;
             default:
-                throw new ArgumentException("Jinja variables must contain only non-secret scalar values, maps, or lists.");
+                throw VariablesException.UnsupportedValue();
         }
     }
 
@@ -140,6 +142,27 @@ public sealed class JinjaTemplate
     {
         remaining -= value.Length;
         if (remaining < 0)
-            throw new ArgumentException("Jinja variables exceed the model text limit.");
+            throw VariablesException.TextLimit();
+    }
+
+    // Only fixed validation messages may cross the diagnostics boundary.
+    internal sealed class VariablesException : ArgumentException
+    {
+        internal const string Code = "JINJA_VARIABLES_INVALID";
+
+        private VariablesException(string message) : base(message) { }
+
+        internal static VariablesException UnsupportedValue() => new(
+            "RenderJinja variables must contain only non-secret scalars, string-keyed maps, or lists. " +
+            "Use Dictionary<string, object?> for nested C# objects and pass only finite numbers.");
+
+        internal static VariablesException NullMapKey() => new(
+            "RenderJinja variable map keys must be non-null strings. Replace null keys with string keys.");
+
+        internal static VariablesException ModelLimit() => new(
+            $"RenderJinja variables exceed the model limit. Use at most {MaxModelDepth} levels of nesting and {MaxModelValues} values.");
+
+        internal static VariablesException TextLimit() => new(
+            $"RenderJinja variables exceed the text limit. Use at most {MaxModelTextLength} characters across map keys and string values.");
     }
 }

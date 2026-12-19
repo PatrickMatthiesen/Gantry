@@ -109,7 +109,7 @@ internal sealed class SshPrerequisites
 {
     private readonly Dictionary<string, bool> _readableKeys = new(StringComparer.Ordinal);
 
-    public IReadOnlyList<DiagnosticsCheck> Check(InventoryConnection connection)
+    public IReadOnlyList<DiagnosticsCheck> Check(InventoryConnection connection, bool checkCredentials = true)
     {
         var target = connection.Target;
         var proxy = target.ResolvedProxy;
@@ -130,9 +130,15 @@ internal sealed class SshPrerequisites
                 Error("SSH_PROXY_INVALID", "Check the SSH proxy host, port, timeout and PAM username template.");
             }
 
-            CheckPin(proxy.HostKeySha256, "proxy");
-            CheckIdentity(proxy.ResolveIdentityKeyPath(), "proxy");
+            if (checkCredentials)
+            {
+                CheckPin(proxy.HostKeySha256, "proxy");
+                CheckIdentity(proxy.ResolveIdentityKeyPath(), "proxy");
+            }
         }
+
+        if (!checkCredentials)
+            return checks;
 
         if (proxy?.Kind != SshProxyKind.PamProxy)
         {

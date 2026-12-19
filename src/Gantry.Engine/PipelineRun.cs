@@ -548,6 +548,8 @@ internal sealed partial class PipelineRun(
                     TargetTransportUnavailableException => UnavailableTransport(target, path, reconcileKind),
                     SshTargetConnectionException ssh => new Failure(target, path,
                         SshDiagnosticCode(ssh.Failure) ?? code, ssh.Message, reconcileKind),
+                    JinjaTemplate.VariablesException variables =>
+                        new Failure(target, path, JinjaTemplate.VariablesException.Code, variables.Message, reconcileKind),
                     JinjaRenderException jinja => new Failure(target, path, "JINJA_RENDER_FAILED", jinja.Message, reconcileKind),
                     StepException step => new Failure(target, path, step.Code, step.Message, reconcileKind),
                     _ => new Failure(target, path, code, message, reconcileKind)

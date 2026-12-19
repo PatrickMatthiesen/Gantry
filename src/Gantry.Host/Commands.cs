@@ -449,6 +449,11 @@ internal sealed class CommandRuntime(
             diagnostics = [PipelineChecker.InvalidInput(environment, exception.Input, exception.Message)];
             return null;
         }
+        catch (JinjaTemplate.VariablesException exception)
+        {
+            diagnostics = [new Diagnostic(JinjaTemplate.VariablesException.Code, DiagnosticSeverity.Error, exception.Message)];
+            return null;
+        }
     }
 
     private IReadOnlyDictionary<string, PipelineRegistration> PipelineFactories(SolutionManifest solution)

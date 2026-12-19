@@ -155,8 +155,8 @@ public sealed class JinjaRenderingTests
         var secret = new SecretRef("vault", "key");
         using var lease = new SecretLease(Encoding.UTF8.GetBytes("example"));
         var literal = new Dictionary<string, object?> { ["items"] = new[] { secret } };
-        Assert.Throws<ArgumentException>(() => BuildLiteral(template, literal));
-        Assert.Throws<ArgumentException>(() => BuildLiteral(template,
+        Assert.ThrowsAny<ArgumentException>(() => BuildLiteral(template, literal));
+        Assert.ThrowsAny<ArgumentException>(() => BuildLiteral(template,
             new Dictionary<string, object?> { ["items"] = new[] { lease } }));
 
         var fixture = new Fixture();
@@ -185,7 +185,7 @@ public sealed class JinjaRenderingTests
         });
         var plan = await fixture.Engine.PlanAsync(fixture.Request(nestedPipeline, host));
         Assert.False(plan.Succeeded);
-        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "STEP_FAILED");
+        Assert.Contains(plan.Diagnostics, diagnostic => diagnostic.Code == "JINJA_VARIABLES_INVALID");
     }
 
     private static Pipeline BuildLiteral(JinjaTemplate template, IReadOnlyDictionary<string, object?>? variables = null) =>
