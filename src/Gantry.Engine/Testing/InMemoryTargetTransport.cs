@@ -567,6 +567,8 @@ public sealed class InMemoryTargetSession : ITargetSession
         var destination = Arg(TargetCommands.DestinationKey);
         switch (Arg(TargetCommands.OperationKey))
         {
+            case "windows-secret-temp":
+                return Success(@"C:\Users\gantry\AppData\Local\Temp");
             case "service-read":
                 var state = Host.Services.GetValueOrDefault(name, ServiceState.Missing);
                 return Success(JsonSerializer.Serialize(new { state = state.ToString() }));
