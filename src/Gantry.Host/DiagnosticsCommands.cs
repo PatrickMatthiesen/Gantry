@@ -55,15 +55,22 @@ internal sealed class InventoryOptions : DiagnosticsOptions
     public bool Graph { get; init; }
 }
 
+internal sealed class DoctorOptions : DiagnosticsOptions
+{
+    [CommandOption("--offline")]
+    [Description("Skip default SSH identity and host key pin checks.")]
+    public bool Offline { get; init; }
+}
+
 internal sealed class InventoryCommand : AsyncCommand<InventoryOptions>
 {
     public override Task<int> ExecuteAsync(CommandContext context, InventoryOptions settings, CancellationToken cancellationToken) =>
         ((DiagnosticsRuntime)context.Data!).RunAsync("inventory", settings, cancellationToken);
 }
 
-internal sealed class DoctorCommand : AsyncCommand<DiagnosticsOptions>
+internal sealed class DoctorCommand : AsyncCommand<DoctorOptions>
 {
-    public override Task<int> ExecuteAsync(CommandContext context, DiagnosticsOptions settings, CancellationToken cancellationToken) =>
+    public override Task<int> ExecuteAsync(CommandContext context, DoctorOptions settings, CancellationToken cancellationToken) =>
         ((DiagnosticsRuntime)context.Data!).RunAsync("doctor", settings, cancellationToken);
 }
 

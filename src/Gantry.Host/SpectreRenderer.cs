@@ -178,8 +178,9 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                     if (node.BatchSize is { } size)
                         dispatch += $"({size})";
                     var limit = node.MaxInFlight is { } max ? $", max in flight {max}" : "";
+                    var optional = node.Optional == true ? ", optional" : "";
                     var ids = node.TargetIds is { Count: > 0 } ? string.Join(", ", node.TargetIds) : "none";
-                    label += $" ({dispatch}{limit}) [{ids}]";
+                    label += $" ({dispatch}{limit}{optional}) [{ids}]";
                 }
                 if (node.Shell is { } shell)
                 {

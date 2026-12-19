@@ -18,19 +18,29 @@ public enum AptPackageState
 public static class AptPackageExtensions
 {
     /// <summary>Ensures a binary package by name, optionally at an exact version.</summary>
+    public static ValueRef<ChangeResult> EnsureAptPackage(
+        this StepBuilder builder, string package, AptPackageState state, string? version, bool updateCache,
+        bool noInstallRecommends, bool purge, bool autoremove, string? name) =>
+        EnsureAptPackage(builder, package, state, version, updateCache, noInstallRecommends, purge, autoremove, name,
+            cacheValidTime: null);
+
+    /// <summary>Ensures a binary package by name, optionally at an exact version.</summary>
     /// <remarks>
     /// Latest compares the installed version with the target's cached APT candidate, allowing downgrades.
-    /// updateCache refreshes the cache before a changed apply only, never during plan or a
-    /// no-op. purge and autoremove apply only to removal, and noInstallRecommends only to installation.
+    /// purge and autoremove apply only to removal, and noInstallRecommends only to installation.
     /// Only native-architecture and architecture-independent binary packages are supported.
     /// Installs retain locally modified configuration files and refuse package removals.
     /// The change result tracks requested package status or version changes, not cache refreshes.
     /// Autoremove may remove other automatically installed packages that are no longer needed.
+    /// <para>When <paramref name="updateCache"/> is enabled, refreshes occur only before a changed apply.
+    /// A positive <paramref name="cacheValidTime"/> skips the refresh when the target's cache timestamp is
+    /// within that age, inclusive. Null or zero refreshes indexes on every changed apply.</para>
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="cacheValidTime"/> is negative.</exception>
     public static ValueRef<ChangeResult> EnsureAptPackage(
         this StepBuilder builder, string package, AptPackageState state = AptPackageState.Present,
         string? version = null, bool updateCache = false, bool noInstallRecommends = false,
-        bool purge = false, bool autoremove = false, string? name = null)
+        bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ValidatePackage(package, nameof(package));
@@ -42,22 +52,33 @@ public static class AptPackageExtensions
         }
 
         return Ensure(builder, [new PackageRequest(package, version)], state,
-            updateCache, noInstallRecommends, purge, autoremove, name);
+            new AptCacheRefresh(updateCache, cacheValidTime), noInstallRecommends, purge, autoremove, name);
     }
 
     /// <summary>Ensures several binary packages in one reconciliation.</summary>
+    public static ValueRef<ChangeResult> EnsureAptPackages(
+        this StepBuilder builder, IEnumerable<string> packages, AptPackageState state,
+        bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name) =>
+        EnsureAptPackages(builder, packages, state, updateCache, noInstallRecommends, purge, autoremove, name,
+            cacheValidTime: null);
+
+    /// <summary>Ensures several binary packages in one reconciliation.</summary>
     /// <remarks>
-    /// Latest uses cached candidates, allowing downgrades. updateCache refreshes the cache only before a changed apply.
+    /// Latest uses cached candidates, allowing downgrades.
     /// purge and autoremove apply only to removal, and noInstallRecommends only to installation.
     /// Only native-architecture and architecture-independent binary packages are supported.
     /// Installs retain locally modified configuration files and refuse package removals.
     /// The change result tracks requested package status or version changes, not cache refreshes.
     /// Autoremove may remove other automatically installed packages that are no longer needed.
+    /// <para>When <paramref name="updateCache"/> is enabled, refreshes occur only before a changed apply.
+    /// A positive <paramref name="cacheValidTime"/> skips the refresh when the target's cache timestamp is
+    /// within that age, inclusive. Null or zero refreshes indexes on every changed apply.</para>
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="cacheValidTime"/> is negative.</exception>
     public static ValueRef<ChangeResult> EnsureAptPackages(
         this StepBuilder builder, IEnumerable<string> packages, AptPackageState state = AptPackageState.Present,
         bool updateCache = false, bool noInstallRecommends = false, bool purge = false,
-        bool autoremove = false, string? name = null)
+        bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(packages);
@@ -66,20 +87,30 @@ public static class AptPackageExtensions
             ValidatePackage(package, nameof(packages));
             return new PackageRequest(package, null);
         }).ToArray();
-        return Ensure(builder, requests, state, updateCache, noInstallRecommends, purge, autoremove, name);
+        return Ensure(builder, requests, state, new AptCacheRefresh(updateCache, cacheValidTime),
+            noInstallRecommends, purge, autoremove, name);
     }
 
     /// <summary>Ensures several binary packages at their respective exact versions, allowing downgrades.</summary>
+    public static ValueRef<ChangeResult> EnsureAptPackages(
+        this StepBuilder builder, IReadOnlyDictionary<string, string> versions,
+        bool updateCache, bool noInstallRecommends, string? name) =>
+        EnsureAptPackages(builder, versions, updateCache, noInstallRecommends, name, cacheValidTime: null);
+
+    /// <summary>Ensures several binary packages at their respective exact versions, allowing downgrades.</summary>
     /// <remarks>
-    /// updateCache refreshes the cache only before a changed apply.
     /// All exact versions are requested together when any package requires a change.
     /// Only native-architecture and architecture-independent binary packages are supported.
     /// Installs retain locally modified configuration files and refuse package removals.
     /// The change result tracks requested package status or version changes, not cache refreshes.
+    /// <para>When <paramref name="updateCache"/> is enabled, refreshes occur only before a changed apply.
+    /// A positive <paramref name="cacheValidTime"/> skips the refresh when the target's cache timestamp is
+    /// within that age, inclusive. Null or zero refreshes indexes on every changed apply.</para>
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="cacheValidTime"/> is negative.</exception>
     public static ValueRef<ChangeResult> EnsureAptPackages(
         this StepBuilder builder, IReadOnlyDictionary<string, string> versions,
-        bool updateCache = false, bool noInstallRecommends = false, string? name = null)
+        bool updateCache = false, bool noInstallRecommends = false, string? name = null, TimeSpan? cacheValidTime = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         ArgumentNullException.ThrowIfNull(versions);
@@ -89,12 +120,12 @@ public static class AptPackageExtensions
             ValidateVersion(pair.Value, nameof(versions));
             return new PackageRequest(pair.Key, pair.Value);
         }).ToArray();
-        return Ensure(builder, requests, AptPackageState.Present, updateCache, noInstallRecommends,
-            purge: false, autoremove: false, name);
+        return Ensure(builder, requests, AptPackageState.Present, new AptCacheRefresh(updateCache, cacheValidTime),
+            noInstallRecommends, purge: false, autoremove: false, name);
     }
 
     private static ValueRef<ChangeResult> Ensure(
-        StepBuilder builder, PackageRequest[] packages, AptPackageState state, bool updateCache,
+        StepBuilder builder, PackageRequest[] packages, AptPackageState state, AptCacheRefresh cacheRefresh,
         bool noInstallRecommends, bool purge, bool autoremove, string? name)
     {
         if (!Enum.IsDefined(state))
@@ -102,12 +133,12 @@ public static class AptPackageExtensions
         if (packages.Length == 0)
             throw new ArgumentException("At least one package is required.", nameof(packages));
 
-        return builder.Reconcile<PackageRequest[]>(
+        return builder.Reconcile<PackagePlan>(
             kind: "apt",
             name: name ?? $"Ensure APT packages {state}: {string.Join(", ", packages.Select(package => package.Name))}",
-            probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildProbe(packages, state)),
-            decide: (result, _) => Decide(packages, state, purge, result),
-            apply: (changed, _) => BuildApply(packages, changed, state, updateCache, noInstallRecommends, purge, autoremove),
+            probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildProbe(packages, state, cacheRefresh)),
+            decide: (result, _) => Decide(packages, state, purge, cacheRefresh, result),
+            apply: (plan, _) => BuildApply(packages, plan, state, cacheRefresh, noInstallRecommends, purge, autoremove),
             result: result => ApplyResult(packages, state, purge, result));
     }
 
@@ -115,12 +146,13 @@ public static class AptPackageExtensions
     private const string BeforeMarker = "gantry-apt-before";
     private const string AfterMarker = "gantry-apt-after";
 
-    private static ShellCommand BuildProbe(PackageRequest[] packages, AptPackageState state)
+    private static ShellCommand BuildProbe(PackageRequest[] packages, AptPackageState state, AptCacheRefresh cacheRefresh)
     {
         var script = new StringBuilder("export LC_ALL=C\n");
+        cacheRefresh.AppendProbe(script);
         AppendSnapshotFunction(script, packages, state);
         script.Append("snapshot\n");
-        return new ShellCommand(script.ToString()) { PreserveShellState = false };
+        return new ShellCommand(script.ToString().ReplaceLineEndings("\n")) { PreserveShellState = false };
     }
 
     private static void AppendSnapshotFunction(StringBuilder script, PackageRequest[] packages, AptPackageState state)
@@ -169,17 +201,24 @@ public static class AptPackageExtensions
         script.Append("}\n");
     }
 
-    private static ReconcilePlan<PackageRequest[]> Decide(
-        PackageRequest[] packages, AptPackageState state, bool purge, CommandResult result)
+    private static ReconcilePlan<PackagePlan> Decide(
+        PackageRequest[] packages, AptPackageState state, bool purge, AptCacheRefresh cacheRefresh, CommandResult result)
     {
         if (result.ExitCode != 0 || !string.IsNullOrWhiteSpace(result.StandardError))
             throw new InvalidOperationException($"APT package probe failed (exit {result.ExitCode}). {result.StandardError.Trim()}");
 
-        var records = ReadSnapshot(packages, state, result.StandardOutput.TrimEnd('\r', '\n').Split('\n'));
+        using var output = new StringReader(result.StandardOutput);
+        var refresh = cacheRefresh.NeedsRefresh(output);
+        var records = ReadSnapshot(packages, state, output.ReadToEnd().TrimEnd('\r', '\n').Split('\n'));
         var changed = DriftingPackages(packages, records, state, purge);
-        return new ReconcilePlan<PackageRequest[]>(changed.Length > 0, changed,
-            changed.Length == 0 ? "APT packages already match the desired state."
-                : $"APT packages requiring {state}: {string.Join(", ", changed.Select(package => package.Name))}.");
+        if (changed.Length == 0)
+            return new ReconcilePlan<PackagePlan>(false, new PackagePlan(changed, RefreshCache: false),
+                "APT packages already match the desired state.");
+
+        var summary = $"APT packages requiring {state}: {string.Join(", ", changed.Select(package => package.Name))}.";
+        if (refresh && cacheRefresh.ProbesAge)
+            summary = "Refresh APT indexes. " + summary;
+        return new ReconcilePlan<PackagePlan>(true, new PackagePlan(changed, refresh), summary);
     }
 
     private static PackageRecord[] ReadSnapshot(PackageRequest[] packages, AptPackageState state, string[] rows)
@@ -255,19 +294,19 @@ public static class AptPackageExtensions
     }
 
     private static ShellCommand BuildApply(
-        PackageRequest[] packages, PackageRequest[] changed, AptPackageState state, bool updateCache,
+        PackageRequest[] packages, PackagePlan plan, AptPackageState state, AptCacheRefresh cacheRefresh,
         bool noInstallRecommends, bool purge, bool autoremove)
     {
         var script = new StringBuilder("export LC_ALL=C DEBIAN_FRONTEND=noninteractive\n");
         AppendSnapshotFunction(script, packages, state);
         script.Append($"printf '%s\\n' '{BeforeMarker}'\nsnapshot\n");
-        if (updateCache)
-            script.Append("apt-get update -o APT::Update::Error-Mode=any >&2 || exit \"$?\"\n");
+        if (plan.RefreshCache)
+            cacheRefresh.AppendUpdate(script);
 
         // Keep all exact constraints in one transaction. Latest also requests all packages,
         // because refreshing the cache can change a previously satisfied candidate.
         var transaction = state == AptPackageState.Latest || packages.Any(package => package.Version is not null)
-            ? packages : changed;
+            ? packages : plan.ChangedPackages;
         if (state != AptPackageState.Absent)
         {
             foreach (var package in transaction)
@@ -316,7 +355,7 @@ public static class AptPackageExtensions
 
         script.Append(" >&2 || exit \"$?\"\n");
         script.Append($"printf '%s\\n' '{AfterMarker}'\nsnapshot\n");
-        return new ShellCommand(script.ToString()) { PreserveShellState = false };
+        return new ShellCommand(script.ToString().ReplaceLineEndings("\n")) { PreserveShellState = false };
     }
 
     private static string QualifiedSelector(PackageRequest package) =>
@@ -365,5 +404,6 @@ public static class AptPackageExtensions
     private static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
 
     private sealed record PackageRequest(string Name, string? Version);
+    private sealed record PackagePlan(PackageRequest[] ChangedPackages, bool RefreshCache);
     private sealed record PackageRecord(string Status, string Version, string Candidate);
 }

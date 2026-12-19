@@ -189,7 +189,15 @@ scope.Reboot(ifChanged: [required]);
 
 The default `AptUpgradeMode.Safe` runs `apt-get upgrade` without installing new packages or removing installed packages. `AptUpgradeMode.Full` runs `apt-get dist-upgrade`, which can install or remove packages to resolve dependencies. Both run noninteractively and keep locally modified dpkg configuration files when dpkg has no default decision.
 
-Plan simulates the selected upgrade against cached package indexes. By default, `updateCache: true` refreshes indexes during apply, so plan reports a change even when the simulation finds no pending upgrades. Set `updateCache: false` to use the cached indexes and skip apply when there is no drift. The optional `autoremove` removes unneeded automatically installed packages and `autoclean` removes obsolete cached package archives. Both default to false. Plan simulates cleanup separately against current package and archive state, so it cannot predict every cleanup action after the upgrade.
+Plan simulates the selected upgrade against cached package indexes. By default, `updateCache: true` refreshes indexes during apply, so plan reports a change even when the simulation finds no pending upgrades. Set `updateCache: false` to use the cached indexes and skip apply when there is no drift.
+
+Use `scope.EnsureAptSystemUpgrade(cacheValidTime: TimeSpan.FromSeconds(3600))` to reuse indexes up to one hour old. Plan checks the age against the target's clock without refreshing the cache. Stale or missing indexes cause Gantry to plan a refresh. A fresh cache allows Gantry to skip the refresh and still install pending upgrades. A null or zero lifetime keeps the default behavior. Gantry rejects negative durations and ignores the lifetime when updates are disabled.
+
+With a positive lifetime and `updateCache: true`, Gantry records a successful refresh during apply by updating `/var/lib/apt/gantry-update-success-stamp`. This lets later steps reuse the cache even when APT leaves its own timestamp unchanged. Package helpers and system upgrades share this record.
+
+Gantry looks for a binary package index under `/var/lib/apt/lists` and uses the newer of the Gantry timestamp and `/var/lib/apt/periodic/update-success-stamp`. If neither stamp exists, Gantry estimates the last refresh using the modification time of the lists directory. An empty cache or a timestamp in the future requires a refresh.
+
+The optional `autoremove` removes unneeded automatically installed packages and `autoclean` removes obsolete cached package archives. Both default to false. Plan simulates cleanup separately against current package and archive state, so it cannot predict every cleanup action after the upgrade.
 
 The upgrade's apply result reports `Changed` only for package transactions, including removals by `autoremove` and pending package configuration. An index refresh or archive cleanup alone does not count as a package change. `ReadAptRebootRequired` is a separate, read-only trigger. It returns both `Changed` and `RebootRequired` as true if `/var/run/reboot-required` exists, even when the file is empty. Plan defers the marker read after an upgrade that could change the marker. The example reboots only when the marker is present during apply, including when a previous run created it.
 

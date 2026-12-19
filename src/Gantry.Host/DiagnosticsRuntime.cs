@@ -57,14 +57,18 @@ internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWrite
                 host.Check,
                 await CheckSdkAsync(host.Directory, cancellationToken)
             };
-            var prerequisites = new SshPrerequisites();
+            var offline = options is DoctorOptions { Offline: true };
+            if (offline)
+                checks.Add(new("SSH_CREDENTIAL_CHECKS_SKIPPED", "skipped",
+                    "--offline skips default SSH identity and host key pin checks."));
             var targets = views.SelectMany(view => view.Connections).ToArray();
-            if (targets.Length == 0)
+            if (targets.Length == 0 && !offline)
                 checks.Add(new("SSH_NO_TARGETS", "info", "No targets are available for local SSH checks."));
+            var prerequisites = new SshPrerequisites();
             foreach (var target in targets)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                checks.AddRange(prerequisites.Check(target));
+                checks.AddRange(prerequisites.Check(target, checkCredentials: !offline));
             }
             return Render(command, options.Json, ExitCode(checks), solution.Name, environmentName, null, checks);
         }

@@ -18,6 +18,19 @@ Group selectors match group names and host selectors match target IDs, both with
 
 Composite selectors evaluate their operands eagerly. A nested `ExactlyOneSelector` checks its own match count against the applicable inventory even if another operand has already made the result empty. Wrap the entire expression in `ExactlyOneSelector` to require one match in the final result.
 
+## Allow a group to be empty
+
+Use `optional: true` when a group exists in only some environments.
+
+```csharp
+pipeline.Scope(new GroupSelector("canary"), WebService.Ensure,
+    name: "Web canaries", optional: true);
+```
+
+Gantry skips this scope when no targets match. When the group has members, Gantry runs the steps on those targets. `gantry show` prints `(all, optional) [none]` for the empty group and lists target IDs in place of `none` for a populated group. In `show --json`, each scope has an `optional` boolean alongside `targetIds`.
+
+By default, an empty group in the full inventory fails validation with `SELECTOR_EMPTY`. Optional scopes still enforce `ExactlyOneSelector` and the rules for exclusions. A scope that exports a value cannot be optional.
+
 ## Run canaries first
 
 This pipeline runs the shared service helper on the web canaries first, then on the remaining web hosts. The two top-level scopes run in declaration order. The second starts after the first succeeds under the default stop policy.

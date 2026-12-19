@@ -12,6 +12,7 @@ namespace Gantry.Tests;
 public sealed class AptPackageTests
 {
     private const string Name = "Ensure packages";
+    private const string SuccessStamp = "/var/lib/apt/gantry-update-success-stamp";
     private const string InstallOptions = " -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold";
     private const string Cache = "apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=";
 
@@ -84,6 +85,130 @@ public sealed class AptPackageTests
         target.AssertCommandInvoked(probe, 5);
         target.AssertCommandInvoked(apply, 1);
         Assert.Equal(6, target.Commands.Count);
+    }
+
+    [Theory]
+    [InlineData("single", "16401", false)]
+    [InlineData("single", "16400", false)]
+    [InlineData("single", "16399", true)]
+    [InlineData("single", "", true)]
+    [InlineData("single", "20001", true)]
+    [InlineData("list", "20000", false)]
+    [InlineData("list", "16399", true)]
+    [InlineData("versions", "20000", false)]
+    [InlineData("versions", "16399", true)]
+    public async Task CacheLifetimeControlsRefreshForChangedPackages(string overload, string timestamp, bool refresh)
+    {
+        var lifetime = TimeSpan.FromSeconds(3600);
+        var pipeline = PipelineBuilder.Build("APT", graph => _ = overload switch
+        {
+            "single" => graph.EnsureAptPackage("curl", updateCache: true, name: Name, cacheValidTime: lifetime),
+            "list" => graph.EnsureAptPackages(["curl"], updateCache: true, name: Name, cacheValidTime: lifetime),
+            "versions" => graph.EnsureAptPackages(new Dictionary<string, string> { ["curl"] = "1.0" },
+                updateCache: true, name: Name, cacheValidTime: lifetime),
+            _ => throw new ArgumentOutOfRangeException(nameof(overload))
+        });
+        var missing = Rows(Row("curl", "missing"));
+        var response = missing with { StandardOutput = $"gantry-apt-cache\t20000\t{timestamp}\n" + missing.StandardOutput };
+        var probe = Probe(pipeline);
+        var apply = Apply(pipeline, response);
+        var fixture = Fixture(pipeline, response);
+        var target = fixture.Target("node").WithCommandResponse(apply, Applied(missing, Rows(Row("curl", "installed", "1.0"))));
+
+        Assert.Contains("date +%s", probe);
+        Assert.Contains("/var/lib/apt/lists/*_Packages", probe);
+        var guard = probe.IndexOf("[ -f \"$apt_index\" ] || continue", StringComparison.Ordinal);
+        Assert.True(guard >= 0 && guard < probe.IndexOf("stat -Lc %Y", StringComparison.Ordinal));
+        Assert.Contains($"for apt_stamp in {SuccessStamp} /var/lib/apt/periodic/update-success-stamp", probe);
+        Assert.Contains("[ \"$apt_stamp_mtime\" -gt \"$apt_cache_mtime\" ]", probe);
+        Assert.Contains("if [ -z \"$apt_cache_mtime\" ]; then\n        apt_cache_mtime=$(stat -Lc %Y -- /var/lib/apt/lists", probe);
+        Assert.DoesNotContain("apt-get update", probe);
+        Assert.DoesNotContain("touch ", probe);
+        Assert.DoesNotContain('\r', probe);
+        Assert.DoesNotContain('\r', apply);
+        Assert.Equal(refresh, apply.Contains($"touch -- {SuccessStamp}", StringComparison.Ordinal));
+        Assert.Equal(refresh, apply.Contains("apt-get update", StringComparison.Ordinal));
+        if (refresh)
+            Assert.True(apply.IndexOf("apt-get update", StringComparison.Ordinal) <
+                apply.IndexOf("apt-get -y", StringComparison.Ordinal));
+
+        var plan = (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "apt", true);
+        Assert.Equal(refresh, Assert.Single(plan.Steps).Summary!.StartsWith("Refresh APT indexes.", StringComparison.Ordinal));
+        Assert.Equal(probe, Assert.Single(target.Commands).Script);
+
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "apt", true);
+        target.AssertCommandInvoked(apply, 1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SuccessfulCacheRefreshIsReusedWhileFailedRefreshIsRetried(bool updateSucceeded)
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptPackage("curl", updateCache: true, name: Name, cacheValidTime: TimeSpan.FromHours(1)));
+        var missing = Rows(Row("curl", "missing"));
+        var stale = Rows("gantry-apt-cache\t20000\t10000", Row("curl", "missing"));
+        var fresh = Rows("gantry-apt-cache\t20000\t20000", Row("curl", "missing"));
+        var refresh = Apply(pipeline, stale);
+        var reuse = Apply(pipeline, fresh);
+        var installed = Applied(missing, Rows(Row("curl", "installed", "1.0")));
+        var fixture = Fixture(pipeline, stale, stale, updateSucceeded ? fresh : stale);
+        var target = fixture.Target("node")
+            .WithCommandResponse(refresh, updateSucceeded ? installed : new CommandResult(100, "", "APT update failed"))
+            .WithCommandResponse(reuse, installed);
+
+        Assert.Contains($"apt-get update -o APT::Update::Error-Mode=any >&2 || exit \"$?\"\ntouch -- {SuccessStamp} || exit \"$?\"\n", refresh);
+        Assert.DoesNotContain("apt-get update", reuse);
+        Assert.DoesNotContain(SuccessStamp, reuse);
+
+        Assert.Equal(updateSucceeded, (await fixture.ApplyAsync(pipeline)).Succeeded);
+        Assert.Equal(updateSucceeded, (await fixture.ApplyAsync(pipeline)).Succeeded);
+        target.AssertCommandInvoked(refresh, updateSucceeded ? 1 : 2);
+        target.AssertCommandInvoked(reuse, updateSucceeded ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task StaleCacheAloneDoesNotChangePackages()
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph =>
+            graph.EnsureAptPackage("curl", updateCache: true, name: Name, cacheValidTime: TimeSpan.FromHours(1)));
+        var probe = Probe(pipeline);
+        var result = Rows("gantry-apt-cache\t20000\t10000", Row("curl", "installed", "1.0"));
+        var fixture = Fixture(pipeline, result);
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "apt", false);
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertReconcile("node", Name, "apt", false);
+        Assert.All(fixture.Target("node").Commands, command => Assert.Equal(probe, command.Script));
+    }
+
+    [Theory]
+    [InlineData(false, 3600, false)]
+    [InlineData(true, 0, true)]
+    [InlineData(true, null, true)]
+    public void DisabledRefreshAndDefaultLifetimeSkipCacheAgeProbe(bool updateCache, int? seconds, bool refresh)
+    {
+        var pipeline = PipelineBuilder.Build("APT", graph => graph.EnsureAptPackage("curl",
+            updateCache: updateCache, cacheValidTime: seconds is int value ? TimeSpan.FromSeconds(value) : null));
+
+        Assert.DoesNotContain("gantry-apt-cache", Probe(pipeline));
+        var apply = Apply(pipeline, Rows(Row("curl", "missing")));
+        Assert.Equal(refresh, apply.Contains("apt-get update", StringComparison.Ordinal));
+        Assert.DoesNotContain(SuccessStamp, apply);
+    }
+
+    [Fact]
+    public void AllPackageOverloadsRejectNegativeCacheLifetime()
+    {
+        var builder = new PipelineBuilder("APT");
+        var invalid = TimeSpan.FromTicks(-1);
+        Assert.Equal("cacheValidTime", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            builder.EnsureAptPackage("curl", cacheValidTime: invalid)).ParamName);
+        Assert.Equal("cacheValidTime", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            builder.EnsureAptPackages(["curl"], cacheValidTime: invalid)).ParamName);
+        Assert.Equal("cacheValidTime", Assert.Throws<ArgumentOutOfRangeException>(() =>
+            builder.EnsureAptPackages(new Dictionary<string, string> { ["curl"] = "1.0" }, cacheValidTime: invalid)).ParamName);
+        Assert.Empty(builder.Build().Body);
     }
 
     [Theory]

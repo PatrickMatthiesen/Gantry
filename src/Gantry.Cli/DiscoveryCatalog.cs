@@ -175,7 +175,7 @@ internal static class DiscoveryCatalog
                 ]),
             new("RenderJinja", "StepBuilder",
                 "Renders a trusted Jinja template to UTF-8 bytes using explicit non-secret variables. Supply the absolute path to a trusted controller Python 3.8 or later with Jinja2 3.1.6 or a newer 3.x release.",
-                "The variable projection must be pure. Pass the rendered bytes to WriteFile to reconcile file content.",
+                "The variable projection must be pure. Use Dictionary<string, object?> for nested maps. Pass the rendered bytes to WriteFile to reconcile file content.",
                 "Plan runs Python on the controller when inputs are available and defers the render when an input is pending.",
                 [
                     "var template = JinjaTemplate.FromSource(\"port={{ port }}\\n\", \"/opt/gantry-jinja/bin/python\");",
@@ -227,16 +227,21 @@ internal static class DiscoveryCatalog
         [
             new("EnsureAptPackage", "AptPackageExtensions", "Reconciles one APT package, optionally to an exact version.",
                 "Converges against the installed package state and the current APT candidate for Latest.",
-                "Plan queries installed packages and the current APT cache. Package changes and cache refresh run during apply.",
+                "Plan reads installed packages and cached indexes. With updateCache enabled, apply refreshes indexes only for a package change. Set cacheValidTime to reuse fresh indexes.",
                 ["scope.EnsureAptPackage(\"nginx\", AptPackageState.Latest);"],
-                ["ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state = AptPackageState.Present, string? version = null, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null)"]),
+                [
+                    "ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state = AptPackageState.Present, string? version = null, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)",
+                    "ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state, string? version, bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name)"
+                ]),
             new("EnsureAptPackages", "AptPackageExtensions", "Reconciles a list of APT packages or a map of exact versions.",
                 "Converges against installed package state and current cache candidates for Latest.",
-                "Plan queries installed packages and the current APT cache. Package changes and cache refresh run during apply.",
-                ["scope.EnsureAptPackages([\"curl\", \"ca-certificates\"], updateCache: true);"],
+                "Plan reads installed packages and cached indexes. With updateCache enabled, apply refreshes indexes only for a package change. Set cacheValidTime to reuse fresh indexes.",
+                ["scope.EnsureAptPackages([\"curl\", \"ca-certificates\"], updateCache: true, cacheValidTime: TimeSpan.FromSeconds(3600));"],
                 [
-                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IEnumerable<string> packages, AptPackageState state = AptPackageState.Present, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null)",
-                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache = false, bool noInstallRecommends = false, string? name = null)"
+                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IEnumerable<string> packages, AptPackageState state = AptPackageState.Present, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)",
+                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache = false, bool noInstallRecommends = false, string? name = null, TimeSpan? cacheValidTime = null)",
+                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IEnumerable<string> packages, AptPackageState state, bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name)",
+                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache, bool noInstallRecommends, string? name)"
                 ]),
             new("EnsureAptRepository", "AptConfigurationExtensions", "Writes a signed APT repository entry in deb822 format.",
                 "Matching repository content and access produce no change.", "Plan compares the repository file.",
@@ -248,9 +253,12 @@ internal static class DiscoveryCatalog
                 ["ValueRef<ChangeResult> EnsureAptPin(this StepBuilder builder, string id, IEnumerable<string> packages, string pin, int priority, string? name = null)"]),
             new("EnsureAptSystemUpgrade", "AptSystemUpgradeExtensions", "Reconciles pending APT upgrades in safe or full mode.",
                 "Reports package changes only. Apply can refresh the cache even when no upgrade is needed.",
-                "Plan uses a simulation against the existing cache. Cache refresh and upgrade run during apply.",
+                "Plan simulates the upgrade against cached indexes. With updateCache enabled, apply refreshes indexes unless they are within cacheValidTime.",
                 ["scope.EnsureAptSystemUpgrade(AptUpgradeMode.Safe);"],
-                ["ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode = AptUpgradeMode.Safe, bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null)"]),
+                [
+                    "ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode = AptUpgradeMode.Safe, bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null, TimeSpan? cacheValidTime = null)",
+                    "ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean, string? name)"
+                ]),
             new("ReadAptRebootRequired", "AptRebootExtensions", "Reads the APT reboot-required marker and returns a change trigger.", ReadOnly, ReadProbe,
                 ["var pending = scope.ReadAptRebootRequired();", "scope.Reboot(ifChanged: [pending]);"],
                 ["ValueRef<ChangeResult> ReadAptRebootRequired(this StepBuilder builder, string? name = null)"])

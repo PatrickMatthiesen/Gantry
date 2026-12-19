@@ -17,30 +17,42 @@ public enum AptUpgradeMode
 public static class AptSystemUpgradeExtensions
 {
     /// <summary>Upgrades the installed system packages using APT.</summary>
+    public static ValueRef<ChangeResult> EnsureAptSystemUpgrade(
+        this StepBuilder builder, AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean,
+        string? name) =>
+        EnsureAptSystemUpgrade(builder, mode, updateCache, autoremove, autoclean, name, cacheValidTime: null);
+
+    /// <summary>Upgrades the installed system packages using APT.</summary>
     /// <remarks>
     /// Safe uses apt-get upgrade and refuses new packages and package removal. Full uses apt-get dist-upgrade,
     /// which may install dependencies and remove packages. Explicit autoremove runs separately
     /// after the upgrade. Plan simulates all requested operations against the current cache.
-    /// With updateCache enabled, apply always refreshes the cache and reevaluates the upgrade.
     /// Changed reports package transactions, not cache refreshes or obsolete archive deletion.
+    /// <para>When <paramref name="updateCache"/> is enabled, stale indexes trigger apply even if the cached
+    /// simulation found no upgrades. A positive <paramref name="cacheValidTime"/> skips the refresh when the
+    /// target's cache timestamp is within that age, inclusive. Null or zero refreshes indexes on every apply.</para>
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="cacheValidTime"/> is negative.</exception>
     public static ValueRef<ChangeResult> EnsureAptSystemUpgrade(
         this StepBuilder builder, AptUpgradeMode mode = AptUpgradeMode.Safe,
-        bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null)
+        bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null,
+        TimeSpan? cacheValidTime = null)
     {
         ArgumentNullException.ThrowIfNull(builder);
         if (!Enum.IsDefined(mode))
             throw new ArgumentOutOfRangeException(nameof(mode));
 
+        var cacheRefresh = new AptCacheRefresh(updateCache, cacheValidTime);
         return builder.Reconcile<bool>(
             kind: "apt-system-upgrade",
             name: name ?? $"Ensure APT system upgrade ({mode})",
-            probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildCommand(mode, updateCache, autoremove, autoclean, simulate: true)),
-            decide: (result, _) => Decide(result, mode, updateCache, autoremove, autoclean),
-            apply: (_, _) => BuildCommand(mode, updateCache, autoremove, autoclean, simulate: false),
+            probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildCommand(mode, autoremove, autoclean, simulate: true, cacheRefresh: cacheRefresh)),
+            decide: (result, _) => Decide(result, mode, cacheRefresh, autoremove, autoclean),
+            apply: (refresh, _) => BuildCommand(mode, autoremove, autoclean, simulate: false, refresh: refresh, cacheRefresh: cacheRefresh),
             result: result =>
             {
-                var operations = ReadOperations(result, mode, autoremove, autoclean, simulate: false);
+                using var output = ReadOutput(result, simulate: false);
+                var operations = ReadOperations(output, mode, autoremove, autoclean, simulate: false);
                 return new ChangeResult(operations.PackagesChanged);
             });
     }
@@ -67,11 +79,14 @@ public static class AptSystemUpgradeExtensions
         #clear DPkg::Pre-Install-Pkgs;
         """;
 
-    private static ShellCommand BuildCommand(AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean, bool simulate)
+    private static ShellCommand BuildCommand(AptUpgradeMode mode, bool autoremove, bool autoclean, bool simulate,
+        bool refresh = false, AptCacheRefresh cacheRefresh = default)
     {
         var script = new StringBuilder("export LC_ALL=C DEBIAN_FRONTEND=noninteractive\n");
-        if (!simulate && updateCache)
-            script.Append($"apt-get update -o APT::Update::Error-Mode=any -o APT::Get::Simulate=false {ActionOptions} {OutputOptions} >&2 || exit \"$?\"\n");
+        if (simulate)
+            cacheRefresh.AppendProbe(script);
+        else if (refresh)
+            cacheRefresh.AppendUpdate(script, $" -o APT::Get::Simulate=false {ActionOptions} {OutputOptions}");
 
         var apt = simulate
             ? $"apt-get -s -c /dev/stdin {ReadOnlyCache} {ActionOptions} {OutputOptions}"
@@ -88,7 +103,7 @@ public static class AptSystemUpgradeExtensions
         if (autoclean)
             AppendSection(script, AutocleanMarker, $"{apt} autoclean", simulate);
 
-        return new ShellCommand(script.ToString(), Timeout: simulate ? null : TimeSpan.FromHours(1))
+        return new ShellCommand(script.ToString().ReplaceLineEndings("\n"), Timeout: simulate ? null : TimeSpan.FromHours(1))
             { PreserveShellState = false };
     }
 
@@ -105,14 +120,16 @@ public static class AptSystemUpgradeExtensions
     }
 
     private static ReconcilePlan<bool> Decide(
-        CommandResult result, AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean)
+        CommandResult result, AptUpgradeMode mode, AptCacheRefresh cacheRefresh, bool autoremove, bool autoclean)
     {
-        var operations = ReadOperations(result, mode, autoremove, autoclean, simulate: true);
-        var changed = updateCache || operations.PackagesChanged || operations.Archives > 0;
+        using var output = ReadOutput(result, simulate: true);
+        var refresh = cacheRefresh.NeedsRefresh(output);
+        var operations = ReadOperations(output, mode, autoremove, autoclean, simulate: true);
+        var changed = refresh || operations.PackagesChanged || operations.Archives > 0;
         string DescribePlan(bool compact)
         {
             var summary = new StringBuilder();
-            if (updateCache)
+            if (refresh)
                 summary.Append("Refresh APT indexes. ");
             summary.Append("Cached upgrade: ").Append(operations.Upgrade.Describe(compact: compact)).Append('.');
             if (autoremove)
@@ -128,7 +145,7 @@ public static class AptSystemUpgradeExtensions
         var description = DescribePlan(compact: false);
         if (description.Length > 240)
             description = DescribePlan(compact: true);
-        return new ReconcilePlan<bool>(changed, changed, description);
+        return new ReconcilePlan<bool>(changed, refresh, description);
     }
 
     private static readonly Regex CountLine = new(
@@ -143,14 +160,18 @@ public static class AptSystemUpgradeExtensions
     private static readonly Regex ArchiveLine = new(
         @"\ADel [^\s]+ [^\s]+ \[[^\]\r\n]+\]\z", RegexOptions.CultureInvariant);
 
-    private static Operations ReadOperations(
-        CommandResult result, AptUpgradeMode mode, bool autoremove, bool autoclean, bool simulate)
+    private static StringReader ReadOutput(CommandResult result, bool simulate)
     {
         if (result.ExitCode != 0)
             throw new InvalidOperationException(
                 $"APT {(simulate ? "simulation" : "apply")} failed (exit {result.ExitCode}). {Diagnostics(result)}");
 
-        using var output = new StringReader(result.StandardOutput);
+        return new StringReader(result.StandardOutput);
+    }
+
+    private static Operations ReadOperations(
+        StringReader output, AptUpgradeMode mode, bool autoremove, bool autoclean, bool simulate)
+    {
         var upgrade = ReadTransaction(output, UpgradeMarker, simulate);
         if (mode == AptUpgradeMode.Safe && (upgrade.Removed > 0 || upgrade.Installed > 0))
             throw new InvalidOperationException("Safe APT upgrade reported new packages or package removals.");

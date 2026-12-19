@@ -15,6 +15,7 @@ public sealed record PipelineNode(string Kind, string Name)
     public string? Dispatch { get; init; }
     public int? BatchSize { get; init; }
     public int? MaxInFlight { get; init; }
+    public bool? Optional { get; init; }
     public IReadOnlyList<string>? TargetIds { get; init; }
     public string? Shell { get; init; }
     public string? RunAsUser { get; init; }
@@ -77,6 +78,7 @@ public static class PipelineInspector
                         },
                         BatchSize = (scope.Dispatch as DispatchPolicy.Batch)?.Size,
                         MaxInFlight = scope.MaxInFlight,
+                        Optional = scope.Optional,
                         TargetIds = ids,
                         Body = Block(scope.Body, scoped, scopeShells),
                         TryRescue = Rescue(scope.OnFailure, scoped, scopeShells)

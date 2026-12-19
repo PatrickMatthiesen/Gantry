@@ -263,7 +263,8 @@ Add `Gantry.Modules.Apt` to your host project with `gantry add package Gantry.Mo
 using Gantry.Modules.Apt;
 
 // Inside a Linux target scope:
-scope.EnsureAptPackages(["curl", "ca-certificates"], updateCache: true);
+scope.EnsureAptPackages(["curl", "ca-certificates"], updateCache: true,
+    cacheValidTime: TimeSpan.FromSeconds(3600));
 var installed = scope.EnsureAptPackage("nginx", AptPackageState.Latest);
 scope.EnsureAptPackage("example-agent", version: "1.2.3-1");
 scope.EnsureAptPackage("old-agent", AptPackageState.Absent, purge: true);
@@ -273,7 +274,9 @@ scope.ServiceEnsure(scope.Platform.Linux(new SystemdServiceSpec("nginx")),
 
 Use concrete binary package names without an architecture suffix. The module manages the target's native architecture and architecture-independent packages. `Present` accepts any installed version unless you specify an exact version. `Latest` uses the candidate in the target's current APT cache, including a downgrade selected by APT pinning. `Absent` removes an installed package. The `purge` option removes residual configuration, and `autoremove` removes unused dependencies during removal. To pin several packages to exact installed versions, pass a dictionary of package names and versions to `EnsureAptPackages`. Install and upgrade commands refuse package removals and preserve locally modified dpkg configuration files when dpkg has no default decision. Use an explicit Absent step before installing a conflicting package.
 
-Plan reads the package database and does not refresh the APT cache or change packages. `updateCache: true` runs `apt-get update` before a required package change, not on a no-op. If any index update fails, the package transaction stops. Refresh the cache separately before checking for new versions if necessary. Each helper returns a change reference for service restarts or conditional reboots.
+Plan reads the package database and cached indexes without changing them. Package helpers default to `updateCache: false`. With `updateCache: true`, Gantry runs `apt-get update` only before a required package change. If any index update fails, the package transaction stops. Each helper returns a change reference for service restarts or conditional reboots.
+
+For Ansible's `cache_valid_time: 3600`, pass `cacheValidTime: TimeSpan.FromSeconds(3600)` with `updateCache: true`. Gantry reuses indexes up to one hour old. Omitting the lifetime or passing zero keeps the usual refresh behavior. A lifetime alone never enables updates. `Latest` still checks the cached candidate, so refresh the indexes separately if you need to discover new versions before planning. [System upgrades](docs/concepts.md#upgrade-apt-systems) can refresh stale indexes even when the simulation finds no package changes.
 
 The repository and pin helpers write deb822 sources and APT preference files. The keyring must already exist on the target.
 

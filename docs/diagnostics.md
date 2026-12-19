@@ -6,6 +6,7 @@ Use `gantry inventory` to see which targets the YAML defines. Run `gantry doctor
 gantry inventory --env dev --graph
 gantry inventory --env dev --target 'web*' --project web --json
 gantry doctor --env dev --solution ./gantry.solution.yaml
+gantry doctor --offline --env demo --json
 ```
 
 All three commands accept `--solution <path>`, `--env <name>`, `--target <glob>`, `--project <name>` and `--json`. Use a manifest file or its directory for `--solution`. If you omit it, Gantry searches the current directory and its parents. Target globs match IDs and addresses without case sensitivity. Quote globs so the shell passes them to Gantry.
@@ -30,7 +31,13 @@ For each selected inventory target, doctor checks whether the default SSH transp
 
 A direct route needs a target pin. Set `sshHostKeySha256` in target variables or `GANTRY_SSH_HOST_KEY_SHA256` in the controller environment. A jump route also needs a pin for the jump host. A PAM proxy route needs the proxy pin. Set proxy pins with `hostKeySha256`.
 
-A successful doctor report confirms local prerequisites. Host key verification, authentication, reachability and shell startup require a live connection.
+A successful default doctor report confirms local prerequisites. Host key verification, authentication, reachability and shell startup require a live connection.
+
+## Check a fixture without SSH
+
+Use `gantry doctor --offline` for a fixture that calls `DisableDefaultSshTransport()` and registers an in-memory transport. Doctor reads the YAML without running the host, so it cannot infer the transport from the host's C# code. You must pass `--offline` on each invocation that should skip SSH prerequisites.
+
+Doctor still checks the solution, environment and target selection, host file, local SDK and SSH proxy configuration. The console and JSON reports mark `SSH_CREDENTIAL_CHECKS_SKIPPED` as `skipped`. Doctor skips private key and host key pin checks for targets and proxies. Offline success does not establish that a transport can open a session.
 
 ## Verify explicitly selected targets
 
