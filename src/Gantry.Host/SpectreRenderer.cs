@@ -199,6 +199,10 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                     label += FormattableString.Invariant($" (every {interval:0.###} ms, timeout {timeout:0.###} ms)");
 
                 var branch = parent.AddNode(Escape(label));
+                if (node.Details is { } details)
+                    foreach (var (key, value) in details)
+                        branch.AddNode(Escape($"{key}: {value}"));
+
                 if (node.Init is { } init)
                     AddNodes(branch.AddNode("Init"), init);
                 if (node.Body is { } body)

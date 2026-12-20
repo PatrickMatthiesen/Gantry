@@ -94,6 +94,12 @@ Run `gantry show example` in the starter solution to validate the pipeline and i
 
 Pass `--env`, `--target`, or `--solution` to select the configuration. Use `--json` for a single structured summary with the same tree. If the host registers one pipeline, `gantry show` selects it automatically.
 
+Run `gantry show example --details` to inspect declared settings. Add `--json` to read the `details` object on each supported step. For example, the [nginx migration](../samples/ansible-migration/README.md) shows the file destination, owner, group, mode and the write that triggers a reload.
+
+Package steps list requested packages and explicit version pins. For portable package steps, Gantry groups targets by the package manager selected during validation. Use `--target` to check the package names for one host. Gantry does not query repositories or predict candidate versions.
+
+Gantry marks runtime values as `unresolved`. Shell steps can show read or write access, elevation and timeouts. Gantry omits scripts, command environment values and file contents. Use `--redact` to mask configuration values. If you write a custom reconcile step, supply only public display values in `inspectionDetails`.
+
 Run `gantry check example --env dev --target example-01` to build the pipeline for the resolved inputs and validate its graph offline. The check validates schemas, scope selection, and operation dependencies without opening target sessions or running pipeline steps. Use `--explain` to see where resolved values came from or `--all` to validate the pipeline and environment matrix. Use [`gantry ping`](ssh.md#check-a-target-connection) for a live session check.
 
 ## SSH proxies and PAM jump hosts

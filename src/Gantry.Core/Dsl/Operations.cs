@@ -58,6 +58,21 @@ public abstract partial class StepBuilder
         Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
         Func<TState, IValueReader, ShellCommand> apply,
         IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
+        Func<CommandResult, ChangeResult>? result = null) =>
+        Reconcile(kind, name, planDetails, null, probe, decide, apply, dependencies, redacted, result);
+
+    /// <summary>Reconciles target state and supplies public details for offline inspection.</summary>
+    /// <remarks>
+    /// <paramref name="inspectionDetails"/> is copied when the step is declared. Supply only static,
+    /// public declaration metadata. Keep credentials, environment values, scripts, and target state out of these details.
+    /// <paramref name="planDetails"/> remains a separate display string for plan.
+    /// </remarks>
+    public ValueRef<ChangeResult> Reconcile<TState>(
+        string kind, string name, string? planDetails, IReadOnlyDictionary<string, string>? inspectionDetails,
+        PlatformProfile<ShellCommand> probe,
+        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
+        Func<TState, IValueReader, ShellCommand> apply,
+        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
         Func<CommandResult, ChangeResult>? result = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
@@ -71,7 +86,12 @@ public abstract partial class StepBuilder
         return AddOutput<ChangeResult>(name, name,
             output => new ReconcileNode<TState>(output.Name, kind, probe, decide, apply,
                 dependencies?.ToImmutableArray() ?? [], output)
-            { Redacted = redacted, Result = result, PlanDetails = planDetails });
+            {
+                Redacted = redacted,
+                Result = result,
+                PlanDetails = planDetails,
+                InspectionDetails = inspectionDetails?.ToImmutableDictionary(StringComparer.Ordinal)
+            });
     }
 
     /// <summary>Reconciles state with the same read-only probe on all platforms.</summary>

@@ -100,14 +100,24 @@ public static class DnfPackageExtensions
         var exactVersions = packages.Where(package => package.Version is not null)
             .Select(package => $"{package.Name}={package.Version}").ToArray();
         var exact = exactVersions.Length > 0;
+        var packageNames = string.Join(", ", packages.Select(package => package.Name));
         var planDetails = exact
             ? $"DNF exact versions: {string.Join(", ", exactVersions)}. Applying exact versions may downgrade installed packages."
             : null;
+        var inspectionDetails = new Dictionary<string, string>
+        {
+            ["packages"] = packageNames,
+            ["state"] = state.ToString().ToLowerInvariant()
+        };
+        if (exact)
+            inspectionDetails.Add("exactVersions", string.Join(", ", exactVersions));
+
         var script = SnapshotScript(packages, state, exact);
         return builder.Reconcile<string[]>(
             kind: "dnf",
-            name: name ?? $"Ensure DNF packages {state}: {string.Join(", ", packages.Select(package => package.Name))}",
+            name: name ?? $"Ensure DNF packages {state}: {packageNames}",
             planDetails: planDetails,
+            inspectionDetails: inspectionDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(Command(
                 script + $"read_snapshot --cacheonly || exit \"$?\"\nprint_snapshot '{BeforeMarker}'\n")),
             decide: (result, _) => Decide(packages, state, result),

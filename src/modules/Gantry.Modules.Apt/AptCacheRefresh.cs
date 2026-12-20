@@ -7,15 +7,22 @@ internal readonly struct AptCacheRefresh(bool enabled, TimeSpan? cacheValidTime)
 {
     private const string Marker = "gantry-apt-cache";
     private const string SuccessStamp = "/var/lib/apt/gantry-update-success-stamp";
-    private readonly TimeSpan _validTime = Validate(cacheValidTime);
+    private readonly TimeSpan? _validTime = Validate(cacheValidTime);
 
     public bool ProbesAge => enabled && _validTime > TimeSpan.Zero;
 
-    private static TimeSpan Validate(TimeSpan? cacheValidTime)
+    private static TimeSpan? Validate(TimeSpan? cacheValidTime)
     {
         if (cacheValidTime < TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(cacheValidTime), "APT cache lifetime cannot be negative.");
-        return cacheValidTime.GetValueOrDefault();
+        return cacheValidTime;
+    }
+
+    public void AddInspectionDetails(Dictionary<string, string> details)
+    {
+        details.Add("updateCache", enabled.ToString().ToLowerInvariant());
+        if (_validTime is { } validTime)
+            details.Add("cacheValidTime", validTime.ToString("c", CultureInfo.InvariantCulture));
     }
 
     public void AppendProbe(StringBuilder script)
@@ -65,7 +72,7 @@ internal readonly struct AptCacheRefresh(bool enabled, TimeSpan? cacheValidTime)
         if (!TryReadSeconds(timestamp, out var updated))
             throw new InvalidOperationException("APT cache probe returned an invalid cache timestamp.");
 
-        return updated > now || now - updated > _validTime.Ticks / TimeSpan.TicksPerSecond;
+        return updated > now || now - updated > _validTime.GetValueOrDefault().Ticks / TimeSpan.TicksPerSecond;
     }
 
     private static bool TryReadSeconds(string value, out long seconds) =>

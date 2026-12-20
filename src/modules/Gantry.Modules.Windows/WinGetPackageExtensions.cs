@@ -86,10 +86,20 @@ public static class WinGetPackageExtensions
         if (packages.Length == 0)
             throw new ArgumentException("At least one package is required.", nameof(packages));
 
+        var packageNames = string.Join(", ", packages);
+        var inspectionDetails = new Dictionary<string, string>
+        {
+            ["packages"] = packageNames,
+            ["state"] = state.ToString().ToLowerInvariant()
+        };
+        if (version is not null)
+            inspectionDetails.Add("exactVersions", $"{packages[0]}={version}");
+
         return builder.Reconcile<PackageRow[]>(
             kind: "winget",
-            name: name ?? $"Ensure WinGet packages {state}: {string.Join(", ", packages)}",
+            name: name ?? $"Ensure WinGet packages {state}: {packageNames}",
             planDetails: version is null ? null : $"WinGet exact version: {packages[0]}={version}. Applying an exact version requires a fresh install or a supported upgrade.",
+            inspectionDetails: inspectionDetails,
             probe: PlatformProfile<ShellCommand>.WindowsOnly(CreateCommand(
                 packages, state, version, $"Write-Snapshot '{BeforeMarker}' @(Read-Snapshot)", apply: false)),
             decide: (result, _) => Decide(packages, state, version, result),

@@ -39,6 +39,10 @@ internal class PipelineOptions : SolutionOptions
 
 internal sealed class ShowOptions : PipelineOptions
 {
+    [CommandOption("--details")]
+    [System.ComponentModel.Description("Include declared settings for supported steps.")]
+    public bool Details { get; init; }
+
     [CommandOption("--redact")]
     [System.ComponentModel.Description("Mask all input and target variable values in the output.")]
     public bool Redact { get; init; }
@@ -259,11 +263,11 @@ internal sealed class CommandRuntime(
                 request = request with { RedactConfigurationValues = true };
             if (show)
             {
-                var check = offlineFactory.Check(request, cancellationToken);
-                if (!check.Succeeded)
+                var (check, inspection) = offlineFactory.CheckAndInspect(request,
+                    settings is ShowOptions { Details: true }, cancellationToken);
+                if (inspection is null)
                     return RenderDiagnostics(check.Diagnostics);
 
-                var inspection = PipelineInspector.Inspect(request, cancellationToken);
                 if (settings.Json)
                     json.Render(inspection, check.Diagnostics, stopwatch.Elapsed);
                 else

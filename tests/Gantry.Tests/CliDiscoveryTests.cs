@@ -325,6 +325,8 @@ public sealed class CliDiscoveryTests
         AssertFlag("add skills", "solution");
         AssertFlag("add template", "solution");
         AssertFlag("doctor", "offline");
+        AssertFlag("show", "details");
+        AssertFlag("check", "details", present: false);
         AssertFlag("inventory", "offline", present: false);
         AssertFlag("ping", "offline", present: false);
         AssertFlag("ping", "target");

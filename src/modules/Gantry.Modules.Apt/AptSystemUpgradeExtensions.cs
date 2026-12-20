@@ -43,9 +43,19 @@ public static class AptSystemUpgradeExtensions
             throw new ArgumentOutOfRangeException(nameof(mode));
 
         var cacheRefresh = new AptCacheRefresh(updateCache, cacheValidTime);
+        var inspectionDetails = new Dictionary<string, string>
+        {
+            ["mode"] = mode.ToString().ToLowerInvariant(),
+            ["autoremove"] = autoremove.ToString().ToLowerInvariant(),
+            ["autoclean"] = autoclean.ToString().ToLowerInvariant()
+        };
+        cacheRefresh.AddInspectionDetails(inspectionDetails);
+
         return builder.Reconcile<bool>(
             kind: "apt-system-upgrade",
             name: name ?? $"Ensure APT system upgrade ({mode})",
+            planDetails: null,
+            inspectionDetails: inspectionDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildCommand(mode, autoremove, autoclean, simulate: true, cacheRefresh: cacheRefresh)),
             decide: (result, _) => Decide(result, mode, cacheRefresh, autoremove, autoclean),
             apply: (refresh, _) => BuildCommand(mode, autoremove, autoclean, simulate: false, refresh: refresh, cacheRefresh: cacheRefresh),

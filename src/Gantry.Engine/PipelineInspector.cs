@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -34,6 +35,8 @@ public sealed record PipelineNode(string Kind, string Name)
     public IReadOnlyList<HostFactKind>? Facts { get; init; }
     public double? IntervalMs { get; init; }
     public double? TimeoutMs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, string>? Details { get; init; }
 }
 
 public sealed record PipelineRescue(RescueReport Report, IReadOnlyList<PipelineNode> Rescue);
@@ -41,12 +44,24 @@ public sealed record PipelineRescue(RescueReport Report, IReadOnlyList<PipelineN
 public static class PipelineInspector
 {
     /// <summary>Describes a validated pipeline without executing operations or evaluating conditions.</summary>
-    public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default)
+    public static PipelineInspection Inspect(EngineRequest request, CancellationToken cancellationToken = default) =>
+        Inspect(request, includeDetails: false, cancellationToken);
+
+    /// <summary>Describes a validated pipeline and its declared operation settings without executing it.</summary>
+    public static PipelineInspection InspectDetailed(EngineRequest request, CancellationToken cancellationToken = default) =>
+        Inspect(request, includeDetails: true, cancellationToken);
+
+    internal static PipelineInspection InspectDetailed(EngineRequest request, ReconcileSelections reconciles,
+        CancellationToken cancellationToken) => Inspect(request, includeDetails: true, cancellationToken, reconciles);
+
+    private static PipelineInspection Inspect(EngineRequest request, bool includeDetails, CancellationToken cancellationToken,
+        ReconcileSelections? reconciles = null)
     {
         var selection = new TargetSelection(request);
-        using var redaction = new ConfigurationRedaction(request, selection.Targets);
+        // Details include declarations for inactive branches and unselected package variants.
+        using var redaction = new ConfigurationRedaction(request, includeDetails ? request.Environment.Targets : selection.Targets);
         var selected = new HashSet<string>(StringComparer.Ordinal);
-        var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>(), selection);
+        var tree = Block(request.Pipeline.Body, selection.Targets, new Dictionary<string, ShellKind>(), selection, null);
         var targets = selection.Targets.Where(target => selected.Contains(target.Id)).Select(target =>
             new PipelineTarget(target.Id, target.Address, target.Os, target.Groups,
                 SolutionLoader.SelectedProxyId(target, request.Environment.DefaultProxy) ?? target.ResolvedProxy?.Id ?? "none",
@@ -61,14 +76,15 @@ public static class PipelineInspector
         return new PipelineInspection(redaction.RedactText(request.Pipeline.Name), targets, tree);
 
         PipelineNode[] Block(IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> hosts,
-            IReadOnlyDictionary<string, ShellKind> parentShells, TargetSelection available) =>
-            nodes.Select(node => Describe(node, hosts, parentShells, available)).ToArray();
+            IReadOnlyDictionary<string, ShellKind> parentShells, TargetSelection available, bool? scopedElevation) =>
+            nodes.Select(node => Describe(node, hosts, parentShells, available, scopedElevation)).ToArray();
 
         PipelineNode Describe(IrNode node, IReadOnlyList<TargetHost> hosts,
-            IReadOnlyDictionary<string, ShellKind> parentShells, TargetSelection available)
+            IReadOnlyDictionary<string, ShellKind> parentShells, TargetSelection available, bool? scopedElevation)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var name = redaction.RedactText(node.Name);
+            var details = includeDetails ? PipelineInspectionDetails.Describe(node, hosts, scopedElevation, redaction, reconciles) : null;
             switch (node)
             {
                 case ScopeNode scope:
@@ -90,8 +106,8 @@ public static class PipelineInspector
                         MaxInFlight = scope.MaxInFlight,
                         Optional = scope.Optional,
                         TargetIds = ids,
-                        Body = Block(scope.Body, scoped, scopeShells, scopeSelection),
-                        TryRescue = Rescue(scope.OnFailure, scoped, scopeShells, scopeSelection)
+                        Body = Block(scope.Body, scoped, scopeShells, scopeSelection, scopedElevation),
+                        TryRescue = Rescue(scope.OnFailure, scoped, scopeShells, scopeSelection, scopedElevation)
                     };
 
                 case SessionNode session:
@@ -100,14 +116,15 @@ public static class PipelineInspector
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
                     var sessionKind = session.RunAsUser is not null ? "runAsSession" : session.Elevate ? "elevatedSession" : "session";
+                    var sessionElevation = session.HasScopedIdentity ? session.Elevate : scopedElevation;
                     return new PipelineNode(sessionKind, name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",
                         RunAsUser = session.RunAsUser is { } user ? redaction.RedactText(user) : null,
                         ShellByTarget = shells,
-                        Init = Block(session.Init, hosts, shells, available),
-                        Body = Block(session.Body, hosts, shells, available),
-                        TryRescue = Rescue(session.OnFailure, hosts, shells, available)
+                        Init = Block(session.Init, hosts, shells, available, sessionElevation),
+                        Body = Block(session.Body, hosts, shells, available, sessionElevation),
+                        TryRescue = Rescue(session.OnFailure, hosts, shells, available, sessionElevation)
                     };
 
                 case WhenNode { IsOsBranch: true } conditional:
@@ -122,19 +139,21 @@ public static class PipelineInspector
                 case WhenNode conditional:
                     return new PipelineNode("when", name)
                     {
-                        Then = Block(conditional.ThenBody, hosts, parentShells, available),
-                        Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells, available)
+                        Then = Block(conditional.ThenBody, hosts, parentShells, available, scopedElevation),
+                        Otherwise = Block(conditional.OtherwiseBody, hosts, parentShells, available, scopedElevation),
+                        Details = details
                     };
 
                 case LocalStepNode local:
-                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", name);
+                    return new PipelineNode(local.IsReadOnly ? "localRead" : "localAction", name) { Details = details };
 
                 case ReconcileNode or ReconcileByTargetNode:
                     selected.UnionWith(hosts.Select(host => host.Id));
                     return new PipelineNode("reconcile", name)
                     {
                         ReconcileKind = redaction.RedactText(node is ReconcileNode reconcile
-                            ? reconcile.Kind : ((ReconcileByTargetNode)node).Kind)
+                            ? reconcile.Kind : ((ReconcileByTargetNode)node).Kind),
+                        Details = details
                     };
 
                 case ReadHostFactsNode facts:
@@ -149,26 +168,27 @@ public static class PipelineInspector
                     return new PipelineNode("waitUntil", name)
                     {
                         IntervalMs = wait.Interval.TotalMilliseconds,
-                        TimeoutMs = wait.Timeout.TotalMilliseconds
+                        TimeoutMs = wait.Timeout.TotalMilliseconds,
+                        Details = details
                     };
 
                 default:
                     selected.UnionWith(hosts.Select(host => host.Id));
                     var typeName = node.GetType().Name;
                     var kind = node is ComputeNode ? "compute" : char.ToLowerInvariant(typeName[0]) + typeName[1..^4];
-                    return new PipelineNode(kind, name);
+                    return new PipelineNode(kind, name) { Details = details };
             }
 
             PipelineNode[] DescribeOsBranch(IReadOnlyList<IrNode> body, TargetOs os)
             {
                 var cohort = hosts.Where(host => host.Os == os).ToArray();
-                return Block(body, cohort, parentShells, available.ForOs(os, cohort.Length > 0));
+                return Block(body, cohort, parentShells, available.ForOs(os, cohort.Length > 0), scopedElevation);
             }
         }
 
         PipelineRescue? Rescue(FailurePolicy policy, IReadOnlyList<TargetHost> hosts,
-            IReadOnlyDictionary<string, ShellKind> shells, TargetSelection available) => policy is FailurePolicy.Rescue rescue
-                ? new PipelineRescue(rescue.Report, Block(rescue.Body, hosts, shells, available))
+            IReadOnlyDictionary<string, ShellKind> shells, TargetSelection available, bool? scopedElevation) => policy is FailurePolicy.Rescue rescue
+                ? new PipelineRescue(rescue.Report, Block(rescue.Body, hosts, shells, available, scopedElevation))
                 : null;
     }
 }
