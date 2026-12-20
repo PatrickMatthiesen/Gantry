@@ -418,7 +418,7 @@ const groups = {
 };
 const modules = {
   Core:['Linux','Windows'], Apt:['Linux'], Dnf:['Linux'], Windows:['Windows'], Linux:['Linux'],
-  Docker:['Linux','Windows'], CyberArk:['Controller'], OpenBao:['Controller'],
+  Packages:['Linux','Windows'], Docker:['Linux','Windows'], CyberArk:['Controller'], OpenBao:['Controller'],
   Infisical:['Controller'], Passbolt:['Controller']
 };
 const operationsIntroducedInV05 = new Set([
@@ -510,10 +510,45 @@ operation('commands','Core','Reconcile','Probe a resource and correct detected d
     },
     apply: (_, _) => new ShellCommand("apt-get install -y curl"));`,
 'Plan evaluates the decision without building the apply command. Apply probes again and runs the command only when Changed is true. Declare all value references the callbacks read in dependencies. This example requires APT.');
+operation('commands','Core','ReconcileByTarget','Select a reconcile operation for each target using inventory.',
+`// This scope contains only Linux targets.
+var variants = new Dictionary<string, Action<StepBuilder>>
+{
+    ["linux"] = linux => linux.Reconcile(
+        "example-file", "Ensure example",
+        linux.Platform.Linux(new ShellCommand("test -f /tmp/example")),
+        (result, _) => new ReconcilePlan<bool>(result.ExitCode != 0, true),
+        (_, _) => new ShellCommand("touch /tmp/example"))
+};
+
+var change = scope.ReconcileByTarget(
+    "example-file", "Ensure example", variants,
+    target => target.Os == TargetOs.Linux ? "linux" : null);`,
+'Each variant must add one <a href="#Reconcile">Reconcile</a> with a static probe and no dependencies. The selector must be pure and return an exact variant key for every target that reaches the operation. Offline validation selects the variant. Plan runs its read-only probe.', 'ChangeResult',
+{since:release,guide:'selectors',cli:'ReconcileByTarget'});
+operation('commands','Core','WhenOs','Run a branch based on the operating system configured in inventory.',
+`scope.WhenOs(
+    linux: linux => linux.ReadFile(linux.Platform.Linux("/etc/hostname")),
+    windows: windows => windows.ReadExec(windows.Platform.Windows(
+        new ShellCommand("[Environment]::OSVersion.VersionString"))));`,
+'Supply at least one branch. Targets with an omitted branch skip the block. Gantry checks each branch against the targets with its inventory OS.', 'void',
+{since:release,guide:'selectors',cli:'WhenOs'});
 operation('packages','Core','ArtifactInstall','Install an artifact after verifying its SHA-256 digest.',
 `scope.ArtifactInstall(scope.Platform.Linux(
     new ArtifactSpec(source, sha256, "/opt/myapp/app.bin")));`,
 'Supply source as a Uri and sha256 as a trusted hexadecimal digest string. Apply verifies the staged download before publication. Pass Extract: true for an archive and specify a destination directory.');
+operation('packages','Packages','Packages.EnsurePackage','Manage one package through the target\'s inventory package manager.',
+`var change = scope.EnsurePackage(new PackageSpec(Name: "git", WinGet: "Git.Git"),
+    PackageState.Latest);`,
+'Set packageManager to apt or dnf on Linux, or winget on Windows. Use a shared name or map names with PackageSpec. Present installs a missing package, Latest installs or upgrades without downgrading, and Absent removes it. Pass PackageLag to select from exact native versions. Use <a href="#ElevatedSession">ElevatedSession</a> when the manager requires root or Administrator privileges.', 'ChangeResult',
+{since:release,guide:'portable-packages',cli:'Packages.EnsurePackage'});
+operation('packages','Packages','Packages.EnsurePackages','Manage several packages with one desired state per target.',
+`var change = scope.EnsurePackages([
+    new PackageSpec(Name: "git", WinGet: "Git.Git"),
+    new PackageSpec(Name: "ripgrep", WinGet: "BurntSushi.ripgrep.MSVC")
+]);`,
+'Pass names or PackageSpec mappings and one shared state. Every package needs a valid name for the target\'s configured package manager. Use exact WinGet IDs. Offline validation checks the manager and names before plan probes the target.', 'ChangeResult',
+{since:release,guide:'portable-packages',cli:'Packages.EnsurePackages'});
 operation('packages','Apt','EnsureAptPackage','Install, pin, update or remove one APT package.',
 `scope.EnsureAptPackage("nginx", AptPackageState.Latest);`,
 'Present accepts any installed version unless you set version. Latest uses the cached APT candidate and can downgrade a package. UpgradeOnly installs a missing package or upgrades when the candidate is newer. Absent removes the package. Plan leaves the cache unchanged.');
@@ -558,7 +593,7 @@ operation('packages','Windows','EnsurePackage','Install a machine-wide MSI or EX
 {
     ProductCode = "{C8FBEA5B-CF27-4DE9-A522-D36A41B9902B}"
 });`,
-'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.', 'ChangeResult', {guide:'portable-packages'});
+'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.', 'ChangeResult', {guide:'portable-packages',cli:'Windows.EnsurePackage'});
 operation('packages','Windows','EnsureWinGetPackage','Install, pin, upgrade or remove a WinGet package.',
 `scope.EnsureWinGetPackage("7zip.7zip", WinGetPackageState.Latest);`,
 'Use an exact ID from the winget source. Present accepts an optional exact version. WinGet can install that version or use a supported upgrade. A downgrade requires manual intervention.', 'ChangeResult', {since:release,guide:'winget'});
@@ -577,7 +612,11 @@ operation('accounts','Linux','EnsureLinuxGroup','Create or remove a Linux group.
 operation('accounts','Linux','EnsureLinuxUser','Manage a Linux account and its group membership.',
 `scope.EnsureLinuxUser("reporter", primaryGroup: "reporting",
     home: "/home/reporter", createHome: true);`,
-'Gantry leaves unspecified settings alone on existing accounts. A supplementary group list replaces current membership. Changing the home path leaves existing files in place.');
+'Gantry leaves unspecified settings alone on existing accounts. A supplementary group list replaces current membership. Use <a href="#EnsureLinuxGroupMember">EnsureLinuxGroupMember</a> to manage membership in one group. Changing the home path leaves existing files in place.');
+operation('accounts','Linux','EnsureLinuxGroupMember','Add or remove one local user in an existing local group.',
+`scope.EnsureLinuxGroupMember("reporting", "reporter");`,
+'Both the user and group must exist locally. The default Present state adds the user while preserving other memberships. Pass LinuxResourceState.Absent to remove a supplementary membership. A primary group satisfies Present and cannot be removed by this operation. Changes require gpasswd from shadow-utils and sufficient privileges.', 'ChangeResult',
+{since:release,guide:'elevation',cli:'EnsureLinuxGroupMember'});
 operation('accounts','Linux','EnsureAuthorizedKeys','Manage SSH public keys for a user.',
 `scope.EnsureAuthorizedKeys("reporter", "reporting",
     "/home/reporter", publicKeys, exclusive: false);`,
@@ -1100,7 +1139,7 @@ static void EnsureNginx(ScopeBuilder scope) =>
       ${shell('gantry show web-rollout --env prod --target web-02')}
       <p>After registering <code>web-rollout</code>, this displays <code>web-02</code> in the remaining web hosts scope. The exclusion remains valid because the canary group exists in the full inventory.</p>
       <h2>Select or branch by operating system</h2>
-      <p>Use <code>OsSelector</code> with the inventory OS to limit a scope. Use <code>WhenOs</code> to branch within a mixed scope. Supply at least one branch. Targets with an omitted branch skip the block.</p>
+      <p>Use <code>OsSelector</code> with the inventory OS to limit a scope. Use <a href="#WhenOs"><code>WhenOs</code></a> to branch within a mixed scope. Supply at least one branch. Targets with an omitted branch skip the block.</p>
       ${code(`using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
@@ -1112,7 +1151,7 @@ pipeline.Scope(new GroupSelector("web"), scope => scope.WhenOs(
     linux: linux => linux.ReadExec(linux.Platform.Linux(new ShellCommand("uname -s"))),
     windows: windows => windows.ReadExec(windows.Platform.Windows(
         new ShellCommand("[Environment]::OSVersion.VersionString")))));`)}
-      <p><code>gantry check</code> validates each <code>WhenOs</code> branch against the targets with its inventory OS. Use <code>packageManager</code> to select a package provider and <a href="#Facts.Distribution">Facts.Distribution</a> to read the running Linux distribution.</p>
+      <p><code>gantry check</code> validates each <code>WhenOs</code> branch against the targets with its inventory OS. Use <a href="#ReconcileByTarget"><code>ReconcileByTarget</code></a> to select a reconcile variant using inventory. Use <code>packageManager</code> to select a package provider and <a href="#Facts.Distribution">Facts.Distribution</a> to read the running Linux distribution.</p>
       ${guideLinks('inventory','diagnostics','portable-packages')}`,
     'portable-packages': () => `<h2>Set the package manager per target</h2>
       ${shell(`gantry add package Gantry.Modules.Packages --version ${version}`)}
@@ -1128,10 +1167,10 @@ scope.ElevatedSession("Manage packages", admin =>
     admin.EnsurePackage(new PackageSpec(Name: "git", WinGet: "Git.Git"),
         PackageState.Latest);
 });`)}
-      <p><code>PackageSpec</code> accepts a common <code>Name</code> and overrides for <code>Apt</code>, <code>Dnf</code> and <code>WinGet</code>. Use exact WinGet IDs. <code>EnsurePackages</code> applies one state to a list of names or specs. <code>Present</code> installs missing packages, <code>Latest</code> installs or upgrades without downgrading, and <code>Absent</code> removes packages. DNF removes all installed architectures of a package requested as <code>Absent</code>.</p>
+      <p><code>PackageSpec</code> accepts a common <code>Name</code> and overrides for <code>Apt</code>, <code>Dnf</code> and <code>WinGet</code>. Use exact WinGet IDs. <a href="#Packages.EnsurePackages"><code>EnsurePackages</code></a> applies one state to a list of names or specs. <code>Present</code> installs missing packages, <code>Latest</code> installs or upgrades without downgrading, and <code>Absent</code> removes packages. DNF removes all installed architectures of a package requested as <code>Absent</code>.</p>
       <p>Use <a href="#ElevatedSession">ElevatedSession</a> for steps that need root or Administrator privileges. On Windows, the session account needs existing Administrator elevation.</p>
       <h2>Select a version by rank or age</h2>
-      <p>Pass <code>PackageLag</code> to <code>EnsurePackage</code> with a newest-first list of exact native versions for each manager in scope. Use <code>VersionsBehind</code> to start at a rank and <code>MinimumAge</code> to select the first old enough release. Age selection needs UTC publication dates. Use the same explicit <code>AsOfUtc</code> for separate plan and apply runs to keep the selection fixed.</p>
+      <p>Pass <code>PackageLag</code> to <a href="#Packages.EnsurePackage"><code>EnsurePackage</code></a> with a newest-first list of exact native versions for each manager in scope. Use <code>VersionsBehind</code> to start at a rank and <code>MinimumAge</code> to select the first old enough release. Age selection needs UTC publication dates. Use the same explicit <code>AsOfUtc</code> for separate plan and apply runs to keep the selection fixed.</p>
       <p>The selected version must be installable when a change is needed. APT and DNF pins can downgrade a package. WinGet pins require a fresh install or a supported upgrade. Review the selected versions in the plan before applying.</p>
       <p>See the <a href="${github}/blob/${release}/docs/packages.md">package guide on GitHub</a> for inventory and version policy examples.</p>
       ${guideLinks('selectors','winget','dnf')}`,
@@ -1341,6 +1380,7 @@ function detail(item) {
     ${code(item.example)}
     <h2>${isRecipe?'Verify the result':'Usage'}</h2><p>${item.usage || item.verify}</p>
     ${item.result && item.result!=='void'?`<p>This example returns <code>${item.returnType || 'ValueRef'}&lt;${escapeText(item.result)}&gt;</code>.</p>`:''}
+    ${item.cli?shell(`gantry docs ${item.cli}`):''}
     ${item.hostGuide?`<p>See the <a href="${github}/blob/${release}/docs/${item.hostGuide}.md">${item.module} configuration guide on GitHub</a> for settings and credential setup.</p>`:''}
     ${item.guide?guideLinks(item.guide):''}
     ${related.length?`<h2>Related operations</h2>${links(related.map(op=>[op.name,op.name,groups[op.group][1],op.summary]))}`:guideLinks('compatibility')}
@@ -1353,7 +1393,8 @@ const query = $('#query');
 const sectionIds = Object.keys(groups);
 const match = (text,q) => q.toLowerCase().trim().split(/\s+/).every(word => text.toLowerCase().includes(word));
 const modulePackage = item => item.package || (item.module==='Core' ? '' : 'Gantry.Modules.'+item.module);
-const keywords = op => [op.name,op.summary,op.module,modulePackage(op),op.module+'.'+op.name,
+const keywords = op => [op.name,op.summary,op.module,modulePackage(op),
+  op.name.startsWith(op.module+'.') ? '' : op.module+'.'+op.name,
   op.platforms.join(' '),groups[op.group][0],op.usage,op.example,op.since].join(' ');
 let lastSearch = '', lastPlatform = '';
 function filter() {
