@@ -20,7 +20,7 @@ public static class WinGetPackageExtensions
     private const string AfterMarker = "gantry-winget-after";
     private const string VersionPattern = @"\A[A-Za-z0-9][A-Za-z0-9._+~-]{0,127}\z";
     private const int MutationTimeoutExitCode = 124;
-    private const int UnsupportedVersionExitCode = 125;
+    private const int UnsupportedVersionExitCode = 65539;
     private static readonly ImmutableDictionary<int, string> ApplyFailureHints = ImmutableDictionary<int, string>.Empty
         .Add(MutationTimeoutExitCode, "WinGet timed out. An installer may still be running. Verify installer and package state before retrying.")
         .Add(UnsupportedVersionExitCode, "WinGet could not apply the requested version through a supported upgrade. Review the installed and requested versions before changing the version manually.");

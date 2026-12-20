@@ -54,13 +54,20 @@ internal static class WinGetPackageScript
                 return @{ ExitCode = $process.ExitCode; Text = $stdout.Result; ErrorText = $stderr.Result }
             } finally {
                 try {
-                    if ($started -and -not $process.HasExited) {
-                        # Terminate only the process started above. Installers may outlive WinGet.
-                        try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
-                        if (-not $process.WaitForExit(5000)) { throw 'WinGet did not stop after termination.' }
+                    try {
+                        if ($started -and -not $process.HasExited) {
+                            # Terminate only the process started above. Installers may outlive WinGet.
+                            try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
+                            if (-not $process.WaitForExit(5000)) { throw 'WinGet did not stop after termination.' }
+                        }
+                    } finally {
+                        if ($started) {
+                            # Windows PowerShell leaves redirected readers open when disposing the process.
+                            try { $process.StandardOutput.Dispose() } finally { $process.StandardError.Dispose() }
+                        }
                     }
                 } catch {
-                    # Preserve the indeterminate outcome even if termination fails.
+                    # Preserve the indeterminate outcome if cleanup fails.
                     if (-not $timedOut) { throw }
                 } finally {
                     $process.Dispose()

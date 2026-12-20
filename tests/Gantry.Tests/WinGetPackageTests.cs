@@ -278,7 +278,7 @@ public sealed class WinGetPackageTests
         var apply = node.BuildApply(node.Evaluate(probe, null!).State, null!);
         var result = await shell.RunAsync(apply, winRm: true);
 
-        Assert.Equal(125, result.ExitCode);
+        Assert.Equal(65539, result.ExitCode);
         await AssertApplyFailure(pipeline, node, probe, apply, result,
             "WinGet could not apply the requested version through a supported upgrade.");
         Assert.Equal("upgrade --id Gantry.Sample --exact --silent --version 2.0" + WinGetShell.CommonArguments,
@@ -315,7 +315,7 @@ public sealed class WinGetPackageTests
 
     [Theory]
     [InlineData("native-124")]
-    [InlineData("native-125")]
+    [InlineData("native-65539")]
     public async Task NativeExitCodesDoNotCollideWithScriptOwnedClassifications(string mode)
     {
         if (!OperatingSystem.IsWindows())
@@ -326,7 +326,9 @@ public sealed class WinGetPackageTests
         shell.Write("mode", mode);
         var node = Node();
         var probe = await shell.RunAsync(node.Probe.Windows!);
-        var result = await shell.RunAsync(node.BuildApply(node.Evaluate(probe, null!).State, null!));
+        var apply = node.BuildApply(node.Evaluate(probe, null!).State, null!);
+        Assert.DoesNotContain(125, apply.ReconcileFailureHints!.Keys);
+        var result = await shell.RunAsync(apply);
 
         Assert.Equal(1, result.ExitCode);
         Assert.Contains("WinGet install", result.StandardError);
@@ -533,7 +535,7 @@ public sealed class WinGetPackageTests
                             if (mode == "downgrade") return unchecked((int)0x8A15002B);
                             if (mode == "version-not-newer") return unchecked((int)0x8A15004F);
                             if (mode == "native-124") return 124;
-                            if (mode == "native-125") return 125;
+                            if (mode == "native-65539") return 65539;
                             if (mode == "stall-process")
                             {
                                 Thread.Sleep(5000);
