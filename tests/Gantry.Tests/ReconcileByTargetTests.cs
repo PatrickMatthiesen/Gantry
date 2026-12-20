@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -15,6 +16,7 @@ public sealed class ReconcileByTargetTests
 {
     private const string Kind = "packages";
     private const string Name = "Ensure packages";
+    private const string ApplyFailureMessage = "The reconcile apply command returned a nonzero exit code.";
     private static readonly CommandResult Success = new(0, "", "");
 
     [Fact]
@@ -61,6 +63,94 @@ public sealed class ReconcileByTargetTests
         Assert.Equal("DNF summary", Assert.Single(result.Steps, step => step.Path[^1] == Name && step.TargetId == dnf.Id).Summary);
         Assert.Equal(new[] { "apt probe", "apt probe", "apt install 3" }, aptCommands);
         Assert.Equal(new[] { "dnf probe", "dnf probe", "dnf install available" }, dnfCommands);
+    }
+
+    [Theory]
+    [InlineData("matched", true)]
+    [InlineData("unmatched", true)]
+    [InlineData("blank", true)]
+    [InlineData("oversized", true)]
+    [InlineData("control", true)]
+    [InlineData("format", true)]
+    [InlineData("line separator", true)]
+    [InlineData("redacted", false)]
+    [InlineData("secret probe", false)]
+    [InlineData("secret apply", false)]
+    [InlineData("secret controller", false)]
+    public async Task ApplyFailureReportsOnlyValidMatchingHintsWhenUnsuppressed(string scenario, bool showExitCode)
+    {
+        const int exitCode = 73;
+        const string guidance = "The installer exceeded its time limit.";
+        const string stdout = "private installer stdout";
+        const string stderr = "private installer stderr";
+        var hint = scenario switch
+        {
+            "blank" => " ",
+            "oversized" => new string('x', 241),
+            "control" => $"{guidance}\nInjected line",
+            "format" => $"\u202e{guidance}",
+            "line separator" => $"{guidance}\u2028Injected line",
+            _ => guidance
+        };
+        var secret = new SecretRef("vault", "installer-secret");
+        var bindings = new Dictionary<string, SecretRef> { ["SECRET_FILE"] = secret };
+        var probe = new ShellCommand("probe")
+        {
+            ReconcileFailureHints = ImmutableDictionary<int, string>.Empty.Add(exitCode, "Probe guidance."),
+            SecretBindings = scenario == "secret probe" ? bindings : null
+        };
+        var apply = new ShellCommand("apply")
+        {
+            ReconcileFailureHints = ImmutableDictionary<int, string>.Empty.Add(scenario == "unmatched" ? 74 : exitCode, hint),
+            SecretBindings = scenario == "secret apply" ? bindings : null
+        };
+        var pipeline = PipelineBuilder.Build("install", graph =>
+        {
+            if (scenario == "secret controller")
+                graph.LocalRead(_ => ValueTask.FromResult("private controller value"), redacted: true);
+
+            graph.ReconcileByTarget(Kind, Name, new Dictionary<string, Action<StepBuilder>>
+            {
+                ["apt"] = step => step.Reconcile(Kind, Name, step.Platform.Linux(probe),
+                    (_, _) => new ReconcilePlan<int>(true, 0), (_, _) => apply, redacted: scenario == "redacted")
+            }, target => target.PackageManager);
+        });
+        var fixture = new PipelineFixture().WithTarget(Target("debian", "apt"), host => host
+            .WithCommandResponse(probe.Script, new CommandResult(exitCode, "", ""))
+            .WithCommandResponse(apply.Script, new CommandResult(exitCode, stdout, stderr)))
+            .WithSecret(secret, "test secret value");
+
+        var result = await fixture.ApplyAsync(pipeline);
+
+        Assert.False(result.Succeeded);
+        var diagnostic = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "RECONCILE_APPLY_FAILED");
+        var expected = showExitCode ? $"{ApplyFailureMessage} Exit code: {exitCode}." : ApplyFailureMessage;
+        if (scenario == "matched")
+            expected += $" {guidance}";
+        Assert.EndsWith(expected, diagnostic.Message);
+        Assert.DoesNotContain("Probe guidance.", diagnostic.Message);
+        Assert.DoesNotContain(stdout, diagnostic.Message);
+        Assert.DoesNotContain(stderr, diagnostic.Message);
+    }
+
+    [Fact]
+    public async Task ExecWriteFailureIgnoresReconcileHints()
+    {
+        const string hint = "The installer exceeded its time limit.";
+        var command = new ShellCommand("write")
+        {
+            ReconcileFailureHints = ImmutableDictionary<int, string>.Empty.Add(73, hint)
+        };
+        var pipeline = PipelineBuilder.Build("write", graph => graph.ExecWrite(command));
+        var fixture = new PipelineFixture().WithTarget(Target("debian", "apt"), host => host
+            .WithCommandResponse(command.Script, new CommandResult(73, "", "")));
+
+        var result = await fixture.ApplyAsync(pipeline);
+
+        Assert.False(result.Succeeded);
+        var diagnostic = Assert.Single(result.Diagnostics, diagnostic => diagnostic.Code == "EXEC_WRITE_FAILED");
+        Assert.EndsWith("The write command returned a nonzero exit code.", diagnostic.Message);
+        Assert.DoesNotContain(hint, diagnostic.Message);
     }
 
     [Fact]

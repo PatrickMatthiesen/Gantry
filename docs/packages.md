@@ -60,6 +60,8 @@ pipeline.Scope(new GroupSelector("workstations"), scope =>
 - `PackageState.Latest` installs a missing package or upgrades it when the package manager finds a newer version. It never downgrades the requested package.
 - `PackageState.Absent` removes the package if installed.
 
+For an installed WinGet package, `Absent`, `Latest`, and exact pins require WinGet to report a known installed version. `Present` without a pin accepts `Unknown`. Each WinGet install, upgrade, or uninstall invocation times out after 10 minutes. A separate installer or uninstaller process may continue running. Check the process and package state before retrying.
+
 On Linux, use the shared operations for native or architecture-independent packages. APT checks the native architecture and `all`. DNF accepts any installed architecture for `Present` and **removes all installed architectures** for `Absent`. DNF rejects a foreign architecture for `Latest` and exact pins. The native APT helper's `AptPackageState.Latest` follows APT's cached candidate, which can be a downgrade under APT pinning. See [APT package management](../README.md#apt-package-management) and [DNF package management](dnf.md).
 
 Use `ElevatedSession` when a package operation needs root or Administrator permissions. On Windows, the session account must already have Administrator elevation for this block. Use `elevate: true` for a target that needs elevation throughout the pipeline. See [scoped elevation](elevation.md).

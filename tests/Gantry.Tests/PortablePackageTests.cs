@@ -32,27 +32,20 @@ public sealed class PortablePackageTests
     private static readonly string DnfPin = $"2:3.0.{new string('8', 250)}-2.fc42";
     private static readonly DateTimeOffset AsOf = new(2026, 12, 20, 12, 0, 0, TimeSpan.Zero);
 
-    [Fact]
-    public void MixedManagerContractCoversEveryPortableStateAndProvider()
-    {
-        var states = Enum.GetValues<PackageState>();
-        Assert.Equal(new[] { PackageState.Present, PackageState.Absent, PackageState.Latest }, states);
-        foreach (var state in states)
-        {
-            var pipeline = PipelineBuilder.Build("Portable packages", graph =>
-                graph.EnsurePackage(new PackageSpec("curl", WinGet: "cURL.cURL"), state));
-            var reconcile = Assert.IsType<ReconcileByTargetNode>(Assert.Single(pipeline.Body));
-            Assert.Equal(new[] { "apt", "dnf", "winget" }, reconcile.Variants.Keys.Order(StringComparer.Ordinal));
-        }
-    }
+    public static IEnumerable<object[]> PortableStates() =>
+        Enum.GetValues<PackageState>().Select(state => new object[] { state });
 
     [Theory]
-    [InlineData(PackageState.Present, AptPackageState.Present, DnfPackageState.Present, WinGetPackageState.Present)]
-    [InlineData(PackageState.Absent, AptPackageState.Absent, DnfPackageState.Absent, WinGetPackageState.Absent)]
-    [InlineData(PackageState.Latest, AptPackageState.UpgradeOnly, DnfPackageState.Latest, WinGetPackageState.Latest)]
-    public async Task MixedManagersReconcileOneBatchPerTargetAndReapplyIsUnchanged(
-        PackageState state, AptPackageState aptState, DnfPackageState dnfState, WinGetPackageState winGetState)
+    [MemberData(nameof(PortableStates))]
+    public async Task MixedManagersReconcileOneBatchPerTargetAndReapplyIsUnchanged(PackageState state)
     {
+        var (aptState, dnfState, winGetState) = state switch
+        {
+            PackageState.Present => (AptPackageState.Present, DnfPackageState.Present, WinGetPackageState.Present),
+            PackageState.Absent => (AptPackageState.Absent, DnfPackageState.Absent, WinGetPackageState.Absent),
+            PackageState.Latest => (AptPackageState.UpgradeOnly, DnfPackageState.Latest, WinGetPackageState.Latest),
+            _ => throw new ArgumentOutOfRangeException(nameof(state), state, "Missing expected package manager states.")
+        };
         var pipeline = PipelineBuilder.Build("Portable packages", graph =>
         {
             var change = graph.EnsurePackages(
@@ -61,6 +54,9 @@ public sealed class PortablePackageTests
             graph.WhenOs(linux: scope => scope.ServiceEnsure(scope.Platform.Linux(new SystemdServiceSpec("agent")),
                 restartOnChange: [change], name: "Restart agent"));
         });
+        var reconcile = Assert.Single(pipeline.Body.OfType<ReconcileByTargetNode>());
+        Assert.Equal(new[] { "apt", "dnf", "winget" }, reconcile.Variants.Keys.Order(StringComparer.Ordinal));
+
         var apt = Native(graph => graph.EnsureAptPackages(["curl", "apache2"], aptState));
         var dnf = Native(graph => graph.EnsureDnfPackages(["curl", "httpd"], dnfState));
         var winGet = Native(graph => graph.EnsureWinGetPackages(["cURL.cURL", "Apache.HTTPServer"], winGetState));

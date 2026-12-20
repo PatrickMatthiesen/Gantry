@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using Gantry.Core.Abstractions;
@@ -213,15 +214,41 @@ internal sealed partial class PipelineRun
             var applyHasSecrets = apply.SecretBindings is { Count: > 0 };
             if (applyHasSecrets)
                 summary = null;
-            var result = await RunCommand(host, apply, "RECONCILE_APPLY_FAILED",
-                "The reconcile apply command returned a nonzero exit code.", inActiveShell: true,
-                includeExitCode: !suppressSummary && !applyHasSecrets, path: path).ConfigureAwait(false);
+            var result = await ExecuteCommandWithSecretsAsync(host, apply, inActiveShell: true, path: path).ConfigureAwait(false);
+            if (result.ExitCode != 0)
+            {
+                var message = "The reconcile apply command returned a nonzero exit code.";
+                if (!suppressSummary && !applyHasSecrets)
+                {
+                    message += $" Exit code: {result.ExitCode}.";
+                    if (ReconcileFailureHint(apply, result.ExitCode) is { } hint)
+                        message += $" {hint}";
+                }
+                throw new StepException("RECONCILE_APPLY_FAILED", message);
+            }
             if (node.Result is { } map)
                 change = map(result) ?? throw new StepException("RECONCILE_RESULT",
                     "The reconcile result callback returned no change result.");
         }
 
         return SetChange(host, output, change) with { Summary = summary };
+    }
+
+    private static string? ReconcileFailureHint(ShellCommand command, int exitCode)
+    {
+        const int maxLength = 240;
+        if (command.ReconcileFailureHints is not { } hints || !hints.TryGetValue(exitCode, out var hint) ||
+            hint is null || hint.Length > maxLength || string.IsNullOrWhiteSpace(hint))
+            return null;
+
+        foreach (var character in hint.EnumerateRunes())
+        {
+            if (character == Rune.ReplacementChar || Rune.GetUnicodeCategory(character) is
+                UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+                return null;
+        }
+
+        return hint;
     }
 
     private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
@@ -1070,11 +1097,11 @@ internal sealed partial class PipelineRun
     }
 
     private async Task<CommandResult> RunCommand(HostContext host, ShellCommand command, string code, string message,
-        CancellationToken? token = null, bool inActiveShell = false, bool includeExitCode = false, string[]? path = null)
+        CancellationToken? token = null, bool inActiveShell = false, string[]? path = null)
     {
         var result = await ExecuteCommandWithSecretsAsync(host, command, inActiveShell, token, path).ConfigureAwait(false);
         if (result.ExitCode != 0)
-            throw new StepException(code, includeExitCode ? $"{message} Exit code: {result.ExitCode}." : message);
+            throw new StepException(code, message);
         return result;
     }
 

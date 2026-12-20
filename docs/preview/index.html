@@ -1146,7 +1146,8 @@ scope.ElevatedSession("Manage packages", admin =>
 // Inside a Windows target scope.
 scope.EnsureWinGetPackage("BurntSushi.ripgrep.MSVC", version: "15.1.0");
 scope.EnsureWinGetPackages(["Git.Git", "Microsoft.PowerToys"], WinGetPackageState.Latest);`)}
-      <p>Use a version available in your source for an exact pin. <code>Present</code> accepts any installed version unless pinned. <code>Latest</code> installs a missing package or upgrades an installed package when WinGet offers an upgrade. <code>Absent</code> removes the package if installed. Plan reads package inventory. Apply runs the required changes and verifies the resulting state.</p>
+      <p>Use a version available in your source for an exact pin. A downgrade requires manual intervention. <code>Present</code> accepts any installed version, including <code>Unknown</code>, without a pin. <code>Latest</code> installs a missing package or upgrades an installed package when WinGet offers an upgrade. <code>Absent</code> removes the package if installed. For an installed package, <code>Absent</code>, <code>Latest</code>, and exact pins require WinGet to report a known installed version.</p>
+      <p>Plan reads package inventory. Apply runs the required changes and verifies the resulting state. Each WinGet install, upgrade, or uninstall invocation times out after 10 minutes. A separate installer or uninstaller process may continue running. Check the process and package state before retrying.</p>
       ${links(['EnsureWinGetPackage','EnsureWinGetPackages'].map(name=>[name,name,'box',byName(name).summary]))}
       ${guideLinks('portable-packages')}`,
     dnf: () => `<h2>Choose the package state</h2>

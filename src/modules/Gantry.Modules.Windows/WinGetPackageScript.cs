@@ -39,23 +39,29 @@ internal static class WinGetPackageScript
             $process = [Diagnostics.Process]::new()
             $process.StartInfo = $start
             $started = $false
+            $timedOut = $false
             try {
                 $started = $process.Start()
                 if (-not $started) { throw 'winget.exe did not start.' }
                 $process.StandardInput.Close()
                 $stdout = $process.StandardOutput.ReadToEndAsync()
                 $stderr = $process.StandardError.ReadToEndAsync()
-                if (-not $process.WaitForExit($seconds * 1000)) { throw "WinGet $arguments timed out." }
-                if (-not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)) {
-                    throw "WinGet $arguments did not close its output pipes."
+                if (-not $process.WaitForExit($seconds * 1000) -or
+                    -not [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)) {
+                    $timedOut = $true
+                    return @{ TimedOut = $true }
                 }
                 return @{ ExitCode = $process.ExitCode; Text = $stdout.Result; ErrorText = $stderr.Result }
             } finally {
                 try {
                     if ($started -and -not $process.HasExited) {
+                        # Terminate only the process started above. Installers may outlive WinGet.
                         try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
                         if (-not $process.WaitForExit(5000)) { throw 'WinGet did not stop after termination.' }
                     }
+                } catch {
+                    # Preserve the indeterminate outcome even if termination fails.
+                    if (-not $timedOut) { throw }
                 } finally {
                     $process.Dispose()
                 }
@@ -86,6 +92,7 @@ internal static class WinGetPackageScript
             $arguments = "list --id $id --exact"
             if ($upgrades) { $arguments += ' --upgrade-available' }
             $result = Invoke-WinGetNative $arguments 35
+            if ($result.TimedOut) { throw "WinGet $arguments timed out." }
             if ($result.ErrorText.Trim() -or ($result.ExitCode -ne 0 -and $result.ExitCode -ne 0x8A150014)) {
                 Fail-WinGet $arguments $result
             }
@@ -102,17 +109,24 @@ internal static class WinGetPackageScript
             }
 
             $lines = @($text -split '\r?\n' | Where-Object { $_.Trim() })
-            if ($lines.Count -lt 3) {
-                throw "WinGet $arguments returned an unrecognized list. $(Format-WinGetDiagnostic $text)"
+            $tableStart = 0
+            if ($upgrades -and $lines.Count -ge 2 -and $lines[0] -ceq $noInstalledMatch -and
+                $lines[1] -ceq 'The following packages have an upgrade available, but require explicit targeting for upgrade:') {
+                $tableStart = 2
             }
-            $header = [regex]::Match($lines[0], '\AName +(?<id>Id) +(?<version>Version)(?: +(?<available>Available))?(?: +(?<source>Source))? *\z')
-            $rowCount = $lines.Count
-            if ($upgrades -and $rowCount -eq 4 -and $lines[3].Trim() -ceq '1 upgrades available.') { $rowCount-- }
-            if (-not $header.Success -or $rowCount -ne 3 -or $lines[1].Trim() -cnotmatch '\A-{3,}\z') {
+            $tableLines = $lines.Count - $tableStart
+            if ($upgrades -and $tableStart -eq 0 -and $tableLines -eq 4 -and $lines[3].Trim() -ceq '1 upgrades available.') {
+                $tableLines--
+            }
+            if ($tableLines -ne 3 -or $lines[$tableStart + 1].Trim() -cnotmatch '\A-{3,}\z') {
+                throw "WinGet $arguments returned an ambiguous or unrecognized list. $(Format-WinGetDiagnostic $text)"
+            }
+            $header = [regex]::Match($lines[$tableStart], '\AName +(?<id>Id) +(?<version>Version)(?: +(?<available>Available))?(?: +(?<source>Source))? *\z')
+            if (-not $header.Success) {
                 throw "WinGet $arguments returned an ambiguous or unrecognized list. $(Format-WinGetDiagnostic $text)"
             }
 
-            $line = $lines[2]
+            $line = $lines[$tableStart + 2]
             $idStart = $header.Groups['id'].Index
             $versionStart = $header.Groups['version'].Index
             $idColumn = Get-WinGetColumn $line $header 'id' 'version'
@@ -124,7 +138,7 @@ internal static class WinGetPackageScript
                 $line[$versionStart - 1] -cne ' ' -or -not $line.Substring(0, $idStart).Trim() -or
                 $idColumn -cne $id -or $installed -cnotmatch $versionPattern -or
                 ($available -and ($available -cnotmatch $versionPattern -or $available -ieq 'Unknown' -or $available -ceq $installed)) -or
-                ($upgrades -and -not $available) -or ($source -and $source -cne 'winget')) {
+                ($upgrades -and (-not $available -or $installed -ieq 'Unknown')) -or ($source -and $source -cne 'winget')) {
                 throw "WinGet $arguments returned an unrecognized package row. $(Format-WinGetDiagnostic $line)"
             }
             return @{ Id = $id; Installed = $installed; Available = $available }
@@ -199,9 +213,14 @@ internal static class WinGetPackageScript
                 if ($pin) { $arguments += " --version $pin" }
             }
             $result = Invoke-WinGetNative $arguments 600
+            if ($result.TimedOut) {
+                $global:LASTEXITCODE = $mutationTimeoutExitCode
+                return
+            }
             if ($result.ExitCode -ne 0 -or $result.ErrorText.Trim()) {
                 if ($pin -and $row.Installed -and $result.ExitCode -in @(0x8A15002B, 0x8A15004F)) {
-                    throw "WinGet cannot change $id from $($row.Installed) to $pin using a supported upgrade."
+                    $global:LASTEXITCODE = $unsupportedVersionExitCode
+                    return
                 }
                 Fail-WinGet $arguments $result
             }

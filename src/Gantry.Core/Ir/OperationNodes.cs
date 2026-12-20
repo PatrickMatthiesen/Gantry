@@ -38,6 +38,10 @@ public sealed record ShellCommand(
     /// </remarks>
     public IReadOnlyDictionary<string, SecretRef>? SecretBindings { get; init; }
 
+    /// <summary>Optional diagnostic hints keyed by exit code for an unsuppressed reconcile apply failure.</summary>
+    /// <remarks>Supply only static, public, non-sensitive display text from constants. Each hint must be a single line of at most 240 characters.</remarks>
+    public ImmutableDictionary<int, string>? ReconcileFailureHints { get; init; }
+
     /// <summary>Checks whether a name is valid for a per-command environment variable on either shell.</summary>
     public static bool IsValidEnvironmentName(string? name) => !string.IsNullOrEmpty(name) &&
         (char.IsAsciiLetter(name[0]) || name[0] == '_') &&

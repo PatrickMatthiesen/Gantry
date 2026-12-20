@@ -2,8 +2,10 @@ using System.Diagnostics;
 using System.Globalization;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
+using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Modules.Windows;
+using Gantry.Testing;
 using Xunit;
 
 namespace Gantry.Tests;
@@ -171,6 +173,46 @@ public sealed class WinGetPackageTests
     }
 
     [Theory]
+    [InlineData("explicit-upgrade", null)]
+    [InlineData("explicit-duplicate", "ambiguous or unrecognized")]
+    [InlineData("explicit-other-id", "unrecognized package row")]
+    [InlineData("explicit-conflict", "conflicting upgrade availability")]
+    [InlineData("explicit-unknown", "unrecognized package row")]
+    [InlineData("explicit-user-pin", "ambiguous or unrecognized")]
+    [InlineData("user-pin", "ambiguous or unrecognized")]
+    public async Task WindowsPowerShellAcceptsOnlyAnUnambiguousExplicitUpgrade(string mode, string? failure)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var shell = new WinGetShell();
+        await shell.InitializeAsync();
+        shell.Write("installed", "1.0");
+        shell.Write("available", "2.0");
+        shell.Write("mode", mode);
+        var node = Node(WinGetPackageState.Latest);
+        var probe = await shell.RunAsync(node.Probe.Windows!);
+
+        if (failure is not null)
+        {
+            Assert.NotEqual(0, probe.ExitCode);
+            Assert.Contains(failure, probe.StandardError);
+            Assert.All(shell.Commands, command => Assert.StartsWith("list ", command));
+            return;
+        }
+
+        Assert.True(probe.ExitCode == 0, probe.StandardError);
+        var plan = node.Evaluate(probe, null!);
+        Assert.True(plan.Changed);
+        var applied = await shell.RunAsync(node.BuildApply(plan.State, null!), winRm: true);
+        Assert.True(applied.ExitCode == 0, applied.StandardError);
+        Assert.True(node.Result!(applied).Changed);
+        Assert.Equal($"upgrade --id {Id} --exact --silent" + WinGetShell.CommonArguments,
+            Assert.Single(shell.Commands, command => !command.StartsWith("list ", StringComparison.Ordinal)));
+        Assert.False(node.Evaluate(await shell.RunAsync(node.Probe.Windows!), null!).Changed);
+    }
+
+    [Theory]
     [InlineData("source-error", "0x8A150012")]
     [InlineData("source-warning", "Failed to open source")]
     [InlineData("ambiguous", "ambiguous or unrecognized")]
@@ -218,8 +260,10 @@ public sealed class WinGetPackageTests
         Assert.All(shell.Commands, command => Assert.StartsWith("list ", command));
     }
 
-    [Fact]
-    public async Task ExactPinReportsUnsupportedDowngradeWithoutTryingAnotherMutation()
+    [Theory]
+    [InlineData("downgrade")]
+    [InlineData("version-not-newer")]
+    public async Task ExactPinReportsUnsupportedDowngradeWithoutTryingAnotherMutation(string mode)
     {
         if (!OperatingSystem.IsWindows())
             return;
@@ -227,15 +271,65 @@ public sealed class WinGetPackageTests
         using var shell = new WinGetShell();
         await shell.InitializeAsync();
         shell.Write("installed", "3.0");
-        shell.Write("mode", "downgrade");
-        var node = Node(version: "2.0");
+        shell.Write("mode", mode);
+        var pipeline = PackagePipeline(version: "2.0");
+        var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
         var probe = await shell.RunAsync(node.Probe.Windows!);
-        var result = await shell.RunAsync(node.BuildApply(node.Evaluate(probe, null!).State, null!), winRm: true);
+        var apply = node.BuildApply(node.Evaluate(probe, null!).State, null!);
+        var result = await shell.RunAsync(apply, winRm: true);
 
-        Assert.NotEqual(0, result.ExitCode);
-        Assert.Contains("cannot change Gantry.Sample from 3.0 to 2.0", result.StandardError);
+        Assert.Equal(125, result.ExitCode);
+        await AssertApplyFailure(pipeline, node, probe, apply, result,
+            "WinGet could not apply the requested version through a supported upgrade.");
         Assert.Equal("upgrade --id Gantry.Sample --exact --silent --version 2.0" + WinGetShell.CommonArguments,
             Assert.Single(shell.Commands, command => !command.StartsWith("list ", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("stall-process")]
+    [InlineData("stall-pipes")]
+    public async Task MutationTimeoutReportsIndeterminateStateThroughTheEngine(string mode)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var shell = new WinGetShell();
+        await shell.InitializeAsync();
+        shell.Write("mode", mode);
+        var pipeline = PackagePipeline();
+        var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
+        var probe = await shell.RunAsync(node.Probe.Windows!);
+        var apply = node.BuildApply(node.Evaluate(probe, null!).State, null!);
+        var (originalWait, shortWait) = mode == "stall-process"
+            ? ("Invoke-WinGetNative $arguments 600", "Invoke-WinGetNative $arguments 1")
+            : ("@($stdout, $stderr), 5000)", "@($stdout, $stderr), 250)");
+        Assert.Contains(originalWait, apply.Script);
+        var shortened = apply.Script.Replace(originalWait, shortWait, StringComparison.Ordinal);
+        var result = await shell.RunAsync(apply with { Script = shortened }, winRm: true);
+
+        Assert.Equal(124, result.ExitCode);
+        await AssertApplyFailure(pipeline, node, probe, apply, result,
+            "WinGet timed out. An installer may still be running. Verify installer and package state before retrying.");
+        Assert.Equal(new[] { "list", "list", "install" }, shell.Commands.Select(command => command.Split(' ')[0]));
+    }
+
+    [Theory]
+    [InlineData("native-124")]
+    [InlineData("native-125")]
+    public async Task NativeExitCodesDoNotCollideWithScriptOwnedClassifications(string mode)
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        using var shell = new WinGetShell();
+        await shell.InitializeAsync();
+        shell.Write("mode", mode);
+        var node = Node();
+        var probe = await shell.RunAsync(node.Probe.Windows!);
+        var result = await shell.RunAsync(node.BuildApply(node.Evaluate(probe, null!).State, null!));
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("WinGet install", result.StandardError);
     }
 
     [Fact]
@@ -259,9 +353,30 @@ public sealed class WinGetPackageTests
         Assert.False(node.Evaluate(await shell.RunAsync(node.Probe.Windows!), null!).Changed);
     }
 
+    private static async Task AssertApplyFailure(
+        Pipeline pipeline, ReconcileNode node, CommandResult probe, ShellCommand apply, CommandResult nativeResult,
+        string expectedHint)
+    {
+        Assert.Equal("", nativeResult.StandardOutput);
+        Assert.Equal("", nativeResult.StandardError);
+        Assert.Null(node.Probe.Windows!.ReconcileFailureHints);
+        Assert.Contains(expectedHint, apply.ReconcileFailureHints![nativeResult.ExitCode]);
+        var fixture = new PipelineFixture().WithTarget(new TargetHost("windows", "localhost", TargetOs.Windows),
+            target => target.WithCommandResponse(node.Probe.Windows.Script, probe)
+                .WithCommandResponse(apply.Script, nativeResult));
+        var run = await fixture.ApplyAsync(pipeline);
+
+        Assert.False(run.Succeeded);
+        var diagnostic = Assert.Single(run.Diagnostics, item => item.Code == "RECONCILE_APPLY_FAILED");
+        Assert.Contains(expectedHint, diagnostic.Message);
+        fixture.Target("windows").AssertCommandInvoked(apply.Script, 1);
+    }
+
     private static ReconcileNode Node(WinGetPackageState state = WinGetPackageState.Present, string? version = null) =>
-        Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(PipelineBuilder.Build("WinGet",
-            graph => graph.EnsureWinGetPackage(Id, state, version)).Body));
+        Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(PackagePipeline(state, version).Body));
+
+    private static Pipeline PackagePipeline(WinGetPackageState state = WinGetPackageState.Present, string? version = null) =>
+        PipelineBuilder.Build("WinGet", graph => graph.EnsureWinGetPackage(Id, state, version));
 
     private static string Row(string installed, string available = "") => $"{Id}\t{installed}\t{available}\n";
     private static CommandResult Output(string text) => new(0, text, "");
@@ -353,7 +468,9 @@ public sealed class WinGetPackageTests
 
         private const string StubSource = """
             using System;
+            using System.Diagnostics;
             using System.IO;
+            using System.Threading;
 
             public static class Stub
             {
@@ -382,18 +499,56 @@ public sealed class WinGetPackageTests
                                 Console.WriteLine("No available upgrade found.");
                                 return 0;
                             }
+                            var explicitUpgrade = upgrades && mode.StartsWith("explicit-", StringComparison.Ordinal);
+                            if (explicitUpgrade || (upgrades && mode == "user-pin"))
+                                Console.WriteLine("No installed package found matching input criteria.");
+                            if (upgrades && mode == "user-pin")
+                            {
+                                Console.WriteLine("1 package(s) have pins that prevent upgrade. Use the 'winget pin' command to view and edit pins. Using the '--include-pinned' argument may show more results.");
+                                return 0;
+                            }
+                            if (explicitUpgrade)
+                            {
+                                Console.WriteLine();
+                                Console.WriteLine("The following packages have an upgrade available, but require explicit targeting for upgrade:");
+                                if (mode == "explicit-other-id") id = "Other.Sample";
+                                if (mode == "explicit-conflict") available = "3.0";
+                                if (mode == "explicit-unknown") installed = "Unknown";
+                            }
                             var format = "{0,-22} {1,-18} {2,-10} {3,-10} {4}";
                             Console.WriteLine(format, mode == "localized" ? "Nom" : "Name", "Id", "Version", "Available", "Source");
                             Console.WriteLine(new String('-', 70));
                             if (mode == "alias") id = "Other.Sample";
                             var row = String.Format(format, "Sample Gantry.Sample", id, installed, available, "");
                             Console.WriteLine(row);
-                            if (mode == "ambiguous") Console.WriteLine(row);
-                            if (upgrades) Console.WriteLine("1 upgrades available.");
+                            if (mode == "ambiguous" || (explicitUpgrade && mode == "explicit-duplicate")) Console.WriteLine(row);
+                            if (explicitUpgrade && mode == "explicit-user-pin")
+                                Console.WriteLine("1 package(s) have pins that prevent upgrade. Use the 'winget pin' command to view and edit pins. Using the '--include-pinned' argument may show more results.");
+                            if (upgrades && !explicitUpgrade) Console.WriteLine("1 upgrades available.");
                             return 0;
                         case "install":
                         case "upgrade":
+                            if (mode == "downgrade" || mode == "version-not-newer" || mode == "stall-process" || mode == "stall-pipes")
+                                Console.Error.WriteLine("Native installer diagnostic");
                             if (mode == "downgrade") return unchecked((int)0x8A15002B);
+                            if (mode == "version-not-newer") return unchecked((int)0x8A15004F);
+                            if (mode == "native-124") return 124;
+                            if (mode == "native-125") return 125;
+                            if (mode == "stall-process")
+                            {
+                                Thread.Sleep(5000);
+                                return 0;
+                            }
+                            if (mode == "stall-pipes")
+                            {
+                                var child = new ProcessStartInfo(
+                                    Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                                    "-NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"");
+                                child.UseShellExecute = false;
+                                child.WorkingDirectory = Environment.SystemDirectory;
+                                using (Process.Start(child)) { }
+                                return 0;
+                            }
                             File.WriteAllText("installed", versionIndex >= 0 ? args[versionIndex + 1] : "2.0");
                             File.WriteAllText("available", "");
                             return 0;

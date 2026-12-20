@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text.RegularExpressions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -18,6 +19,11 @@ public static class WinGetPackageExtensions
     private const string BeforeMarker = "gantry-winget-before";
     private const string AfterMarker = "gantry-winget-after";
     private const string VersionPattern = @"\A[A-Za-z0-9][A-Za-z0-9._+~-]{0,127}\z";
+    private const int MutationTimeoutExitCode = 124;
+    private const int UnsupportedVersionExitCode = 125;
+    private static readonly ImmutableDictionary<int, string> ApplyFailureHints = ImmutableDictionary<int, string>.Empty
+        .Add(MutationTimeoutExitCode, "WinGet timed out. An installer may still be running. Verify installer and package state before retrying.")
+        .Add(UnsupportedVersionExitCode, "WinGet could not apply the requested version through a supported upgrade. Review the installed and requested versions before changing the version manually.");
     private static readonly Regex PackageId = new(@"\A[A-Za-z0-9][A-Za-z0-9_+-]{0,31}(?:\.[A-Za-z0-9][A-Za-z0-9_+-]{0,31}){1,7}\z");
     private static readonly Regex Version = new(VersionPattern);
 
@@ -175,6 +181,8 @@ public static class WinGetPackageExtensions
               $desired = '{{state}}'
               $pin = '{{version}}'
               $versionPattern = '{{VersionPattern}}'
+              $mutationTimeoutExitCode = {{MutationTimeoutExitCode}}
+              $unsupportedVersionExitCode = {{UnsupportedVersionExitCode}}
               try {
                 {{WinGetPackageScript.Snapshot}}
                 {{body}}
@@ -189,7 +197,11 @@ public static class WinGetPackageExtensions
         // and gives each installer or uninstaller up to 10 minutes.
         var inventorySeconds = 46.0 * packages.Length * (state == WinGetPackageState.Latest ? 2 : 1);
         var timeout = apply ? 20 + 3 * inventorySeconds + 616.0 * packages.Length : 20 + inventorySeconds;
-        return new ShellCommand(script.ReplaceLineEndings("\n"), Timeout: TimeSpan.FromSeconds(timeout)) { PreserveShellState = false };
+        return new ShellCommand(script.ReplaceLineEndings("\n"), Timeout: TimeSpan.FromSeconds(timeout))
+        {
+            PreserveShellState = false,
+            ReconcileFailureHints = apply ? ApplyFailureHints : null
+        };
     }
 
     private static string BuildApply(PackageRow[] rows)

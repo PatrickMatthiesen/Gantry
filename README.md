@@ -454,7 +454,9 @@ scope.EnsureWinGetPackages(["Git.Git", "Microsoft.PowerToys"], WinGetPackageStat
 
 `EnsureWinGetPackage(string package, WinGetPackageState state = WinGetPackageState.Present, string? version = null, string? name = null)` takes an exact package ID from the `winget` source. `EnsureWinGetPackages(IEnumerable<string> packages, WinGetPackageState state = WinGetPackageState.Present, string? name = null)` applies one state to a batch of IDs. Both return `ValueRef<ChangeResult>`. The optional `name` labels the Gantry step.
 
-`Present` installs a missing package and accepts any installed version by default. Use `version` with `Present` to require an exact version. Gantry can install that version or use a supported upgrade. A downgrade requires manual intervention. `Latest` installs a missing package or upgrades an installed package when WinGet offers an upgrade. `Absent` removes the package if installed.
+`Present` installs a missing package and accepts any installed version, including `Unknown`, without a pin. Use `version` with `Present` to require an exact version. Gantry can install that version or use a supported upgrade. A downgrade requires manual intervention. `Latest` installs a missing package or upgrades an installed package when WinGet offers an upgrade. `Absent` removes the package if installed. For an installed package, `Absent`, `Latest`, and exact pins require WinGet to report a known installed version.
+
+Each WinGet install, upgrade, or uninstall invocation times out after 10 minutes. A separate installer or uninstaller process may continue running. Check the process and package state before retrying.
 
 The Windows session account needs App Installer registered and a preinitialized `winget` source. Gantry resolves `winget.exe` on the session's PATH first. If PATH omits it, Gantry uses the session account's `Microsoft\WindowsApps\winget.exe` alias under its LocalApplicationData known folder. Gantry passes `--output-locale en-US` for the English output it parses. This option requires WinGet 1.30 or later. [WinGet 1.30 release notes](https://github.com/microsoft/winget-cli/releases/tag/v1.30.320)
 
