@@ -26,6 +26,9 @@ public sealed partial class WinRmTargetTransport : IPreflightTargetTransport
     private readonly Func<TargetHost, Uri> _endpoint;
     private readonly Func<TargetHost, Uri, (Func<HttpMessageHandler> CreateHandler, ConnectionBinding? Binding)> _resolveHandler;
 
+    /// <summary>Load the Windows user profile for WinRS shells. Defaults to false.</summary>
+    public bool LoadUserProfile { get; init; }
+
     /// <summary>The selectors run once per root session, and their values remain fixed across child sessions and reboot replacements.</summary>
     public WinRmTargetTransport(Func<TargetHost, Uri> endpoint,
         Func<TargetHost, NetworkCredential> credentials,
@@ -206,7 +209,10 @@ public sealed partial class WinRmTargetTransport : IPreflightTargetTransport
                 await handoff.DisposeAsync().ConfigureAwait(false);
 
             var session = new WinRmTargetSession(target, endpoint, CreateClient, ReopenAsync,
-                rootClient: client, retainRootClient: retain is null ? null : retain.TryRetain);
+                rootClient: client, retainRootClient: retain is null ? null : retain.TryRetain)
+            {
+                LoadUserProfile = LoadUserProfile
+            };
             try
             {
                 await session.InitializeAsync(token).ConfigureAwait(false);

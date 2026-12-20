@@ -85,6 +85,15 @@ public sealed record HostSelector(string Host) : TargetSelector
     public override string ToString() => $"host '{Host}'";
 }
 
+/// <summary>Selects targets with the specified inventory operating system.</summary>
+public sealed record OsSelector(TargetOs Os) : TargetSelector
+{
+    public override IReadOnlyList<TargetHost> Resolve(IReadOnlyList<TargetHost> inventory) =>
+        inventory.Where(host => host.Os == Os).ToImmutableArray();
+
+    public override string ToString() => $"os '{Os.ToString().ToLowerInvariant()}'";
+}
+
 public sealed record UnionSelector : TargetSelector
 {
     public UnionSelector(params IEnumerable<TargetSelector> selectors)

@@ -21,12 +21,12 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
 
     public Task<PlanResult> PlanAsync(
         EngineRequest request, IProgress<ExecutionEvent>? events = null, CancellationToken cancellationToken = default) =>
-        PlanCoreAsync(request, events, cancellationToken, null);
+        PlanCoreAsync(request, events, cancellationToken, new ReconcileSelections(), null);
 
     private async Task<PlanResult> PlanCoreAsync(EngineRequest request, IProgress<ExecutionEvent>? events,
-        CancellationToken cancellationToken, PreflightConnections? connections)
+        CancellationToken cancellationToken, ReconcileSelections reconciles, PreflightConnections? connections)
     {
-        var (check, duration) = await CheckTimedAsync(request, cancellationToken).ConfigureAwait(false);
+        var (check, duration) = _checker.CheckTimed(request, reconciles, cancellationToken);
         if (!check.Succeeded)
         {
             ReportRejected(request, events, ExecutionPhase.Plan, check.Diagnostics, duration);
@@ -34,7 +34,7 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
         }
 
         using var run = new PipelineRun(request, transport, secrets, skipSecrets, ExecutionPhase.Plan, events, cancellationToken,
-            connections is null ? null : connections.OpenPreflightSessionAsync);
+            reconciles, connections is null ? null : connections.OpenPreflightSessionAsync);
         await run.ExecuteAsync().ConfigureAwait(false);
         // A recovered preflight failure can produce a warning and still allow apply.
         if (connections is not null && run.Diagnostics.Count != 0)
@@ -60,7 +60,8 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
         await using var connections = request.ApproveApplyAsync is null && transport is IPreflightTargetTransport reusable
             ? new PreflightConnections(reusable)
             : null;
-        var plan = await PlanCoreAsync(request, events, cancellationToken, connections).ConfigureAwait(false);
+        var reconciles = new ReconcileSelections();
+        var plan = await PlanCoreAsync(request, events, cancellationToken, reconciles, connections).ConfigureAwait(false);
         if (!plan.Succeeded)
             return new ApplyResult([], plan.Diagnostics);
 
@@ -79,7 +80,7 @@ public sealed class GantryEngine(ITargetTransport transport, ISecretResolver sec
 
         cancellationToken.ThrowIfCancellationRequested();
         using var run = new PipelineRun(request, transport, secrets, false, ExecutionPhase.Apply, events, cancellationToken,
-            connections is null ? null : connections.OpenApplySessionAsync);
+            reconciles, connections is null ? null : connections.OpenApplySessionAsync);
         await run.ExecuteAsync().ConfigureAwait(false);
         return new ApplyResult(run.AppliedSteps.ToArray(), [.. plan.Diagnostics, .. run.Diagnostics]);
     }

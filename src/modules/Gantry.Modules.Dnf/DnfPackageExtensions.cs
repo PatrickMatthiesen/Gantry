@@ -97,11 +97,17 @@ public static class DnfPackageExtensions
         if (packages.Length == 0)
             throw new ArgumentException("At least one package is required.", nameof(packages));
 
-        var exact = packages.Any(package => package.Version is not null);
+        var exactVersions = packages.Where(package => package.Version is not null)
+            .Select(package => $"{package.Name}={package.Version}").ToArray();
+        var exact = exactVersions.Length > 0;
+        var planDetails = exact
+            ? $"DNF exact versions: {string.Join(", ", exactVersions)}. Applying exact versions may downgrade installed packages."
+            : null;
         var script = SnapshotScript(packages, state, exact);
         return builder.Reconcile<string[]>(
             kind: "dnf",
             name: name ?? $"Ensure DNF packages {state}: {string.Join(", ", packages.Select(package => package.Name))}",
+            planDetails: planDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(Command(
                 script + $"read_snapshot --cacheonly || exit \"$?\"\nprint_snapshot '{BeforeMarker}'\n")),
             decide: (result, _) => Decide(packages, state, result),
@@ -197,9 +203,15 @@ public static class DnfPackageExtensions
             if [ "$#" -gt 0 ]; then
             """).Append('\n');
         // DNF5 rejects "--" after the subcommand. Selectors start with a validated RPM name.
-        script.Append(state == DnfPackageState.Absent
-            ? "    dnf -y --setopt=clean_requirements_on_remove=False remove \"$@\" >&2 || exit \"$?\"\n"
-            : "    dnf -y --best --setopt=obsoletes=False install \"$@\" >&2 || exit \"$?\"\n");
+        script.Append(state switch
+        {
+            DnfPackageState.Absent =>
+                "    dnf -y --setopt=clean_requirements_on_remove=False remove \"$@\" >&2 || exit \"$?\"\n",
+            // DNF 4's multilib_policy=all skips upgrades through install when the architecture is installed.
+            DnfPackageState.Latest =>
+                "    dnf -y --best --setopt=obsoletes=False --setopt=multilib_policy=best install \"$@\" >&2 || exit \"$?\"\n",
+            _ => "    dnf -y --best --setopt=obsoletes=False install \"$@\" >&2 || exit \"$?\"\n"
+        });
         script.Append($"fi\nread_snapshot --cacheonly || exit \"$?\"\nprint_snapshot '{AfterMarker}'\n");
         return Command(script.ToString());
     }
@@ -207,11 +219,16 @@ public static class DnfPackageExtensions
     private static void AppendInstallSelectors(
         StringBuilder script, PackageRequest[] packages, DnfPackageState state, bool exact)
     {
+        var latest = state == DnfPackageState.Latest;
+        // Latest leaves EVR selection to the transaction. Singleton glob classes keep dashes literal in the name.
+        var formatSelector = latest
+            ? """spec=$1 "." $3; gsub(/-/, "[-]", spec)"""
+            : """spec=$1 "-" $2 "." $3""";
         script.Append($$"""
             pick_package() {
                 printf '%s\n' "$1" | awk -F '\t' -v name="$2" -v version="$3" -v preferred="$architecture" '
                     "name:" $1 == "name:" name && (version == "" || $2 == version) {
-                        spec=$1 "-" $2 "." $3
+                        {{formatSelector}}
                         if (selected == "") selected=spec
                         if ($3 == preferred) { selected=spec; exit }
                     }
@@ -224,7 +241,7 @@ public static class DnfPackageExtensions
                 current=$(pick_package "$installed" "$package" "$version") || return "$?"
                 selected=
             """).Append('\n');
-        if (state == DnfPackageState.Latest)
+        if (latest)
             script.Append("    selected=$(pick_package \"$upgrades\" \"$package\" '') || return \"$?\"\n");
 
         script.Append($$"""
@@ -267,9 +284,10 @@ public static class DnfPackageExtensions
             throw new InvalidOperationException("DNF package probe returned an invalid snapshot.");
 
         var pending = DriftingPackages(packages, state, ParseSnapshot(packages, state, lines[1..]));
-        return new ReconcilePlan<string[]>(pending.Length != 0, pending, pending.Length == 0
+        var summary = pending.Length == 0
             ? "DNF packages already match the desired state."
-            : $"DNF packages requiring {state}: {string.Join(", ", pending)}.");
+            : $"DNF packages requiring {state}: {string.Join(", ", pending)}.";
+        return new ReconcilePlan<string[]>(pending.Length != 0, pending, summary);
     }
 
     private static ChangeResult ApplyResult(PackageRequest[] packages, DnfPackageState state, CommandResult result)
@@ -335,11 +353,14 @@ public static class DnfPackageExtensions
 
     private static void ValidatePackage(string package, string parameter)
     {
-        if (package is null || !PackageName.IsMatch(package) || package == "gpg-pubkey")
+        if (!IsValidPackageName(package))
             throw new ArgumentException("Use a literal binary RPM package name.", parameter);
     }
 
-    private static string ValidateVersion(string version, string parameter)
+    internal static bool IsValidPackageName(string? package) =>
+        package is not null && PackageName.IsMatch(package) && package != "gpg-pubkey";
+
+    internal static string ValidateVersion(string version, string parameter)
     {
         if (!TryNormalizeVersion(version, out var normalized))
             throw new ArgumentException("Use an exact RPM version in [epoch:]version-release form.", parameter);

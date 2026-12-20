@@ -41,9 +41,25 @@ internal static class DiscoveryCatalog
                 ["var change = scope.Reconcile(\"example-file\", \"Ensure example\", scope.Platform.Linux(new ShellCommand(\"test -f /tmp/example\")), (result, _) => new ReconcilePlan<bool>(result.ExitCode != 0, true), (_, _) => new ShellCommand(\"touch /tmp/example\"));"],
                 [
                     "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
+                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, string? planDetails, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
                     "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ShellCommand probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
                     "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ValueRef<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)"
                 ]),
+            new("ReconcileByTarget", "StepBuilder", "Selects one reconcile variant for each target from its effective inventory entry. Each variant must add one reconcile with a static probe and no dependencies.",
+                "The selected reconcile determines when each target changes. The selector must be pure and return the exact key of a configured variant for each target in the scope.",
+                "Offline validation resolves the variant for each target. Plan runs the selected variant's read-only probe and reports drift.",
+                [
+                    "var variants = new Dictionary<string, Action<StepBuilder>>",
+                    "{",
+                    "    [\"linux\"] = linux => linux.Reconcile(\"example-file\", \"Ensure example\", linux.Platform.Linux(new ShellCommand(\"test -f /tmp/example\")), (result, _) => new ReconcilePlan<bool>(result.ExitCode != 0, true), (_, _) => new ShellCommand(\"touch /tmp/example\"))",
+                    "};",
+                    "scope.WhenOs(linux: linux => linux.ReconcileByTarget(\"example-file\", \"Ensure example\", variants, target => target.Os == TargetOs.Linux ? \"linux\" : null));"
+                ],
+                ["ValueRef<ChangeResult> ReconcileByTarget(string kind, string name, IReadOnlyDictionary<string, Action<StepBuilder>> variants, Func<TargetHost, string?> select, string? selectionHint = null)"]),
+            new("WhenOs", "StepBuilder", "Runs a Linux or Windows branch according to the operating system configured in inventory. Supply at least one branch.",
+                "The operations inside each branch determine repeat behavior.", "Plan evaluates only the branch for each target's configured operating system.",
+                ["scope.WhenOs(linux: linux => linux.ReadFile(linux.Platform.Linux(\"/etc/hostname\")));"],
+                ["void WhenOs(Action<ScopeBuilder>? linux = null, Action<ScopeBuilder>? windows = null, string? name = null)"]),
             new("WaitUntil", "StepBuilder", "Polls a file, service, or read-only command until a predicate succeeds or the timeout expires.",
                 "The probe and predicate must be read-only.", "Plan reports the wait as deferred and leaves polling to apply.",
                 ["var ready = scope.WaitUntil(scope.Platform.Linux(\"/tmp/ready\"), bytes => bytes.HasValue, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30));"],
@@ -277,7 +293,37 @@ internal static class DiscoveryCatalog
                 [
                     "ValueRef<ChangeResult> EnsureDnfPackages(this StepBuilder builder, IEnumerable<string> packages, DnfPackageState state = DnfPackageState.Present, string? name = null)",
                     "ValueRef<ChangeResult> EnsureDnfPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, string? name = null)"
-                ])
+                ]),
+            new("ReadDnfRebootRequired", "DnfRebootExtensions", "Reports whether DNF 4 or DNF 5 recommends a reboot. Requires the needs-restarting plugin. DNF 5 needs cached metadata for enabled repositories, including advertised reboot advisories.",
+                "Read-only. Both Changed and RebootRequired are true when DNF recommends a reboot.", ReadProbe,
+                ["var pending = scope.ReadDnfRebootRequired();", "scope.Reboot(ifChanged: [pending]);"],
+                ["ValueRef<ChangeResult> ReadDnfRebootRequired(this StepBuilder builder, string? name = null)"])
+        ]),
+        new("packages", "Gantry.Modules.Packages", "Gantry.Modules.Packages", Targets, "Portable package reconciliation with APT or DNF on Linux and WinGet on Windows.",
+        [
+            new("EnsurePackage", "PackageExtensions", "Reconciles one package by a common name or by manager-specific names in PackageSpec. PackageLag selects the first release at or after the requested version offset that meets the minimum age. Supply each manager's native versions in newest-first order and UTC publication dates when using a minimum age.",
+                "Present installs a missing package, Absent removes an installed package, and Latest installs or upgrades without downgrading. APT and DNF exact pins may downgrade. WinGet exact pins require a fresh install or a supported upgrade.",
+                "Offline validation selects the operation by packageManager and checks that it matches the target OS. Plan uses the selected manager's read-only probe and cached metadata where required. Release selection runs when the pipeline is built.",
+                [
+                    "scope.EnsurePackage(\"curl\", PackageState.Latest);",
+                    "var git = new PackageSpec(Name: \"git\", WinGet: \"Git.Git\");",
+                    "scope.EnsurePackage(git);",
+                    "var lag = new PackageLag(VersionsBehind: 1, Apt: [new PackageRelease(\"1.3-1\"), new PackageRelease(\"1.2-1\")], Dnf: [new PackageRelease(\"1.3-1\"), new PackageRelease(\"1.2-1\")], WinGet: [new PackageRelease(\"1.3\"), new PackageRelease(\"1.2\")]);",
+                    "scope.EnsurePackage(git, lag);"
+                ],
+                [
+                    "ValueRef<ChangeResult> EnsurePackage(this StepBuilder builder, string package, PackageState state = PackageState.Present, string? name = null)",
+                    "ValueRef<ChangeResult> EnsurePackage(this StepBuilder builder, PackageSpec package, PackageState state = PackageState.Present, string? name = null)",
+                    "ValueRef<ChangeResult> EnsurePackage(this StepBuilder builder, PackageSpec package, PackageLag lag, string? name = null)"
+                ], RequiresQualifiedName: true),
+            new("EnsurePackages", "PackageExtensions", "Reconciles a list of common package names or PackageSpec mappings in one operation per target.",
+                "Present installs missing packages, Absent removes installed packages, and Latest installs or upgrades without downgrading.",
+                "Offline validation selects the operation by packageManager and checks that it matches the target OS. Every package must have a valid name for that manager. Plan uses the selected manager's read-only probe and cached metadata where required.",
+                ["scope.EnsurePackages([\"curl\", \"ca-certificates\"]);"],
+                [
+                    "ValueRef<ChangeResult> EnsurePackages(this StepBuilder builder, IEnumerable<string> packages, PackageState state = PackageState.Present, string? name = null)",
+                    "ValueRef<ChangeResult> EnsurePackages(this StepBuilder builder, IEnumerable<PackageSpec> packages, PackageState state = PackageState.Present, string? name = null)"
+                ], RequiresQualifiedName: true)
         ]),
         new("docker", "Gantry.Modules.Docker", "Gantry.Modules.Docker", Targets, "Docker Compose stack reconciliation.",
         [
@@ -296,6 +342,10 @@ internal static class DiscoveryCatalog
                 "Only drift in presence and managed group attributes triggers a mutation.", ReconcileProbe,
                 ["scope.EnsureLinuxGroup(\"reporting\");"],
                 ["ValueRef<ChangeResult> EnsureLinuxGroup(this StepBuilder builder, string group, LinuxResourceState state = LinuxResourceState.Present, int? gid = null, bool system = false, string? name = null)"]),
+            new("EnsureLinuxGroupMember", "LinuxGroupMembershipExtensions", "Adds or removes one local user in an existing local group. Changes require sufficient privileges and gpasswd from shadow-utils.",
+                "Matching membership produces no change. A primary group satisfies Present and cannot be removed by this operation.", ReconcileProbe,
+                ["scope.EnsureLinuxGroupMember(\"reporting\", \"reporter\");"],
+                ["ValueRef<ChangeResult> EnsureLinuxGroupMember(this StepBuilder builder, string group, string member, LinuxResourceState state = LinuxResourceState.Present, string? name = null)"]),
             new("EnsureLinuxUser", "LinuxAccountExtensions", "Ensures a local user exists with managed attributes, or is absent.",
                 "Only drift in presence and managed account attributes triggers a mutation. Home creation applies on account creation.", ReconcileProbe,
                 ["scope.EnsureLinuxUser(\"reporter\", primaryGroup: \"reporting\", home: \"/home/reporter\", createHome: true);"],
@@ -328,13 +378,23 @@ internal static class DiscoveryCatalog
                     "ValueRef<ChangeResult> EnsureSystemdTimer(this StepBuilder builder, string id, (string ServiceContent, string TimerContent) units, string? name = null)"
                 ])
         ]),
-        new("windows", "Gantry.Modules.Windows", "Gantry.Modules.Windows", Windows, "Windows installers, features, registry, scheduled tasks, accounts, firewall, certificates, and reboot detection.",
+        new("windows", "Gantry.Modules.Windows", "Gantry.Modules.Windows", Windows, "Windows installers, WinGet packages, features, registry, scheduled tasks, accounts, firewall, certificates, and reboot detection.",
         [
             new("EnsurePackage", "WindowsInstallerExtensions", "Installs a machine-wide MSI or EXE using a registry detection key.",
                 "An existing detection key satisfies the desired state. The key indicates presence.",
                 "Plan queries both machine-wide registry views. Apply runs the installer when the detection key is missing.",
                 ["scope.EnsurePackage(new WindowsInstaller(@\"C:\\Installers\\example.msi\") { ProductCode = productCode });"],
                 ["ValueRef<ChangeResult> EnsurePackage(this StepBuilder s, WindowsInstaller installer, string? name = null)"]),
+            new("EnsureWinGetPackage", "WinGetPackageExtensions", "Reconciles one Windows package by its exact WinGet ID. Present accepts an optional exact version.",
+                "Present installs a missing package, Absent removes an installed package, and Latest installs or upgrades. An exact version requires a fresh install or a supported upgrade if the installed version differs.",
+                "Plan probes with WinGet under the target session account. Requires a usable winget.exe and a prepared source.",
+                ["scope.EnsureWinGetPackage(\"7zip.7zip\", WinGetPackageState.Latest);"],
+                ["ValueRef<ChangeResult> EnsureWinGetPackage(this StepBuilder builder, string package, WinGetPackageState state = WinGetPackageState.Present, string? version = null, string? name = null)"]),
+            new("EnsureWinGetPackages", "WinGetPackageExtensions", "Reconciles a list of Windows packages by exact WinGet IDs in one operation per target.",
+                "Present installs missing packages, Absent removes installed packages, and Latest installs or upgrades.",
+                "Plan probes with WinGet under the target session account. Requires a usable winget.exe and a prepared source.",
+                ["scope.EnsureWinGetPackages([\"7zip.7zip\", \"Git.Git\"]);"],
+                ["ValueRef<ChangeResult> EnsureWinGetPackages(this StepBuilder builder, IEnumerable<string> packages, WinGetPackageState state = WinGetPackageState.Present, string? name = null)"]),
             new("ReadWindowsRebootRequired", "WindowsRebootExtensions", "Reads Windows servicing and update reboot markers and returns a change trigger.", ReadOnly, ReadProbe,
                 ["var pending = scope.ReadWindowsRebootRequired();", "scope.Reboot(ifChanged: [pending]);"],
                 ["ValueRef<ChangeResult> ReadWindowsRebootRequired(this StepBuilder builder, string? name = null)"]),
@@ -413,7 +473,8 @@ internal static class DiscoveryCatalog
             foreach (var operation in module.Operations)
             {
                 var method = operation.Name[(operation.Name.LastIndexOf('.') + 1)..];
-                if (Matches(operation.Name) || Matches(method) || Matches($"{module.Id}.{operation.Name}") ||
+                if ((!operation.RequiresQualifiedName && (Matches(operation.Name) || Matches(method))) ||
+                    Matches($"{module.Id}.{operation.Name}") ||
                     Matches($"{module.Namespace}.{operation.Name}") || Matches($"{operation.DeclaringType}.{method}") ||
                     Matches($"{module.Namespace}.{operation.DeclaringType}.{method}"))
                     yield return (module, operation);
@@ -428,7 +489,10 @@ internal sealed record DiscoveryModule(string Id, string Package, string Namespa
     string Summary, DiscoveryOperation[] Operations)
 {
     public string? InstallCommand => Id == "core" ? null : $"gantry add package {Package}";
+
+    public string LookupName(DiscoveryOperation operation) =>
+        operation.RequiresQualifiedName ? $"{Id}.{operation.Name}" : operation.Name;
 }
 
 internal sealed record DiscoveryOperation(string Name, string DeclaringType, string Summary, string Idempotency,
-    string Plan, string[] Examples, string[] Signatures, string[]? Platforms = null);
+    string Plan, string[] Examples, string[] Signatures, string[]? Platforms = null, bool RequiresQualifiedName = false);

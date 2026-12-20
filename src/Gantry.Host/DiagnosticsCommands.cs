@@ -125,6 +125,8 @@ internal sealed partial class DiagnosticsRuntime
             {
                 var groups = target.Groups.Count == 0 || graph ? "" : $" [{string.Join(", ", target.Groups)}]";
                 console.WriteLine($"    {target.Id}  {target.Address} port {target.Port}  {target.Os}{groups}");
+                if (target.PackageManager is { } packageManager)
+                    console.WriteLine($"      Package manager: {packageManager}");
                 if (target.RequiredProtocols.Count != 0)
                     console.WriteLine($"      Required protocols: {string.Join(", ", target.RequiredProtocols)}");
                 if (target.Proxy is { } proxy)
@@ -147,6 +149,7 @@ internal sealed record DiagnosticsCheck(string Code, string Status, string Messa
 
 internal sealed record InventorySnapshot(string? Project, InventoryTarget[] Targets, InventoryGroup[]? Groups);
 internal sealed record InventoryTarget(string Id, string Address, int Port, string Os, bool Elevate,
-    IReadOnlyList<string> Groups, IReadOnlyList<string> RequiredProtocols, InventoryProxy? Proxy, string? UnresolvedProxy);
+    IReadOnlyList<string> Groups, IReadOnlyList<string> RequiredProtocols, InventoryProxy? Proxy, string? UnresolvedProxy,
+    string? PackageManager);
 internal sealed record InventoryGroup(string Name, string[] Targets);
 internal sealed record InventoryProxy(string Id, string Kind, string Host, int Port);

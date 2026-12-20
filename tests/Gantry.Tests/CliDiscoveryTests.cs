@@ -6,6 +6,7 @@ using Gantry.Modules.Apt;
 using Gantry.Modules.Dnf;
 using Gantry.Modules.Docker;
 using Gantry.Modules.Linux;
+using Gantry.Modules.Packages;
 using Gantry.Modules.Windows;
 using Gantry.Secrets.CyberArk;
 using Gantry.Secrets.Infisical;
@@ -29,7 +30,8 @@ public sealed class CliDiscoveryTests
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"), "name: example\nhost: gantry.cs\n");
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.cs"), "#error Discovery must never build this host");
             var emptyPath = directory.CreateSubdirectory("empty-path");
-            string[][] requests = [["modules"], ["docs", "dnf.EnsureDnfPackage"], ["capabilities"], ["schema"], ["completion", "bash"]];
+            string[][] requests = [["modules"], ["docs", "dnf.EnsureDnfPackage"], ["docs", "packages.EnsurePackage"],
+                ["capabilities"], ["schema"], ["completion", "bash"]];
             foreach (var request in requests)
             {
                 var result = await CliLauncherTests.RunFromAsync(directory.FullName, [.. request, "--json"],
@@ -52,14 +54,24 @@ public sealed class CliDiscoveryTests
     {
         var modules = await RunJson("modules");
         var catalog = modules.GetProperty("modules").EnumerateArray().ToArray();
-        Assert.Equal(["apt", "core", "cyberark", "dnf", "docker", "infisical", "linux", "openbao", "passbolt", "windows"],
+        Assert.Equal(["apt", "core", "cyberark", "dnf", "docker", "infisical", "linux", "openbao", "packages", "passbolt", "windows"],
             catalog.Select(module => module.GetProperty("id").GetString()).Order(StringComparer.Ordinal));
         var dnf = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "dnf");
         Assert.Equal("Gantry.Modules.Dnf", dnf.GetProperty("package").GetString());
         Assert.Equal(["linux"], Strings(dnf.GetProperty("platforms")));
         Assert.Contains("EnsureDnfPackages", Strings(dnf.GetProperty("operations")));
+        Assert.Contains("ReadDnfRebootRequired", Strings(dnf.GetProperty("operations")));
+        var packages = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "packages");
+        Assert.Equal("Gantry.Modules.Packages", packages.GetProperty("package").GetString());
+        Assert.Equal("Gantry.Modules.Packages", packages.GetProperty("namespace").GetString());
+        Assert.Equal(["linux", "windows"], Strings(packages.GetProperty("platforms")));
+        Assert.Equal(["packages.EnsurePackage", "packages.EnsurePackages"], Strings(packages.GetProperty("operations")));
+        var linux = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "linux");
+        Assert.Contains("EnsureLinuxGroupMember", Strings(linux.GetProperty("operations")));
         var windows = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "windows");
         var windowsOperations = Strings(windows.GetProperty("operations"));
+        Assert.Contains("EnsureWinGetPackage", windowsOperations);
+        Assert.Contains("EnsureWinGetPackages", windowsOperations);
         Assert.Contains("ReadWindowsRebootRequired", windowsOperations);
         Assert.Contains("EnsureRegistryValue", windowsOperations);
         Assert.Contains("EnsureScheduledTask", windowsOperations);
@@ -77,11 +89,14 @@ public sealed class CliDiscoveryTests
         Assert.Contains("RenderJinja", coreOperations);
         Assert.Contains("ElevatedSession", coreOperations);
         Assert.Contains("RunAsSession", coreOperations);
+        Assert.Contains("WhenOs", coreOperations);
+        Assert.Contains("ReconcileByTarget", coreOperations);
 
         var (exitCode, output, terminal) = await Run("modules");
         Assert.Equal(0, exitCode);
         Assert.Empty(output);
         Assert.Contains("gantry add package Gantry.Modules.Dnf", terminal);
+        Assert.Contains("gantry add package Gantry.Modules.Packages", terminal);
         Assert.DoesNotContain("gantry add package Gantry.Core", terminal);
 
         var capabilities = await RunJson("capabilities");
@@ -147,9 +162,38 @@ public sealed class CliDiscoveryTests
     }
 
     [Theory]
+    [InlineData("EnsurePackage", "windows", "EnsurePackage", "WindowsInstallerExtensions", 1)]
+    [InlineData("windows.EnsurePackage", "windows", "EnsurePackage", "WindowsInstallerExtensions", 1)]
+    [InlineData("windows.EnsureWinGetPackage", "windows", "EnsureWinGetPackage", "WinGetPackageExtensions", 1)]
+    [InlineData("EnsureWinGetPackages", "windows", "EnsureWinGetPackages", "WinGetPackageExtensions", 1)]
+    [InlineData("packages.EnsurePackage", "packages", "EnsurePackage", "PackageExtensions", 3)]
+    [InlineData("Gantry.Modules.Packages.PackageExtensions.EnsurePackage", "packages", "EnsurePackage", "PackageExtensions", 3)]
+    [InlineData("packages.EnsurePackages", "packages", "EnsurePackages", "PackageExtensions", 2)]
+    [InlineData("linux.EnsureLinuxGroupMember", "linux", "EnsureLinuxGroupMember", "LinuxGroupMembershipExtensions", 1)]
+    [InlineData("dnf.ReadDnfRebootRequired", "dnf", "ReadDnfRebootRequired", "DnfRebootExtensions", 1)]
+    public async Task DocsFindsPackageAndLinuxOperations(string lookup, string module, string operation,
+        string declaringType, int signatureCount)
+    {
+        var docs = await RunJson("docs", lookup);
+        Assert.Equal(module, docs.GetProperty("module").GetString());
+        Assert.Equal(operation, docs.GetProperty("name").GetString());
+        Assert.Equal(declaringType, docs.GetProperty("declaringType").GetString());
+        Assert.Equal(signatureCount, docs.GetProperty("signatures").GetArrayLength());
+        string[] platforms = module switch
+        {
+            "packages" => ["linux", "windows"],
+            "windows" => ["windows"],
+            _ => ["linux"]
+        };
+        Assert.Equal(platforms, Strings(docs.GetProperty("platforms")));
+    }
+
+    [Theory]
     [InlineData("RenderJinja", "linux,windows", "trusted controller Python 3.8 or later with Jinja2 3.1.6", "runs Python on the controller")]
     [InlineData("ElevatedSession", "linux,windows", "non-interactive sudo", "verifies root or Administrator elevation")]
     [InlineData("RunAsSession", "linux", "non-interactive sudo as that account", "verifies the requested account")]
+    [InlineData("WhenOs", "linux,windows", "operating system configured in inventory", "only the branch for each target")]
+    [InlineData("ReconcileByTarget", "linux,windows", "static probe and no dependencies", "Offline validation resolves the variant")]
     public async Task CoreDocsDescribeDependenciesAndPlanBehavior(
         string operation, string platforms, string requirement, string plan)
     {
@@ -235,6 +279,13 @@ public sealed class CliDiscoveryTests
         Assert.Contains(directive, script);
         Assert.Contains(shell == "fish" ? "-l skip-secrets" : "--skip-secrets", script);
         Assert.Contains("EnsureDnfPackages", script);
+        Assert.Contains("EnsureWinGetPackages", script);
+        Assert.Matches(@"\bpackages\.EnsurePackage\b", script);
+        Assert.Contains("packages.EnsurePackages", script);
+        Assert.Contains("ReadDnfRebootRequired", script);
+        Assert.Contains("EnsureLinuxGroupMember", script);
+        Assert.Contains("WhenOs", script);
+        Assert.Contains("ReconcileByTarget", script);
         Assert.Contains("RenderJinja", script);
         Assert.Contains("ElevatedSession", script);
         Assert.Contains("RunAsSession", script);
@@ -306,7 +357,7 @@ public sealed class CliDiscoveryTests
     public void CatalogSignaturesMatchThePublishedApiAndExamplesCompile()
     {
         Type[] apiTypes = [typeof(StepBuilder), typeof(GantryHostBuilder), typeof(AptPackageExtensions),
-            typeof(DnfPackageExtensions), typeof(ComposeStackExtensions), typeof(LinuxAccountExtensions),
+            typeof(DnfPackageExtensions), typeof(PackageExtensions), typeof(ComposeStackExtensions), typeof(LinuxAccountExtensions),
             typeof(WindowsInstallerExtensions), typeof(CyberArkHostExtensions), typeof(InfisicalHostExtensions),
             typeof(OpenBaoHostExtensions), typeof(PassboltHostExtensions)];
         var platformAssemblies = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);

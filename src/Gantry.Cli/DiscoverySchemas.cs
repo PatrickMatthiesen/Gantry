@@ -91,6 +91,12 @@ internal static class DiscoverySchemas
             user = NonEmptyText,
             elevate = Boolean,
             groups = ArrayOf(NonEmptyText),
+            packageManager = new
+            {
+                type = "string",
+                pattern = "^[A-Za-z][A-Za-z0-9._-]*(?![\\s\\S])",
+                description = "Explicit package manager identifier. Portable packages use apt or dnf on Linux and winget on Windows. Omit to inherit a value from a lower layer."
+            },
             requiredProtocols = new
             {
                 type = "array",

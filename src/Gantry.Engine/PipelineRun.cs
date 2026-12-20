@@ -18,6 +18,7 @@ internal sealed partial class PipelineRun(
     ExecutionPhase phase,
     IProgress<ExecutionEvent>? events,
     CancellationToken cancellationToken,
+    ReconcileSelections reconciles,
     Func<TargetHost, CancellationToken, ValueTask<ITargetSession>>? openInitialSession = null) : IDisposable
 {
     private readonly ConcurrentDictionary<string, HostContext> _connected = new(StringComparer.Ordinal);
@@ -43,7 +44,7 @@ internal sealed partial class PipelineRun(
         string[] path = [request.Pipeline.Name];
         var inventory = _selection.Targets;
         var selected = new HashSet<string>(StringComparer.Ordinal);
-        CollectTargets(request.Pipeline.Body, inventory, selected);
+        CollectTargets(request.Pipeline.Body, inventory, _selection, selected);
         _targets = inventory.Where(target => selected.Contains(target.Id)).ToArray();
         Report(ExecutionEventKind.RunStarted, path);
         try
@@ -62,7 +63,7 @@ internal sealed partial class PipelineRun(
             {
                 var hosts = inventory.Where(target => _connected.ContainsKey(target.Id))
                     .Select(target => _connected[target.Id]).ToArray();
-                var result = await Block(request.Pipeline.Body, hosts, null, [], path, new FailurePolicy.Stop())
+                var result = await Block(request.Pipeline.Body, hosts, _selection, null, [], path, new FailurePolicy.Stop())
                     .ConfigureAwait(false);
                 foreach (var failure in result.Failures)
                     Record(failure, DiagnosticSeverity.Error);
@@ -107,7 +108,8 @@ internal sealed partial class PipelineRun(
     }
 
     private void CollectTargets(
-        IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> inventory, HashSet<string> selected)
+        IReadOnlyList<IrNode> nodes, IReadOnlyList<TargetHost> inventory, TargetSelection selection,
+        HashSet<string> selected)
     {
         foreach (var node in nodes)
         {
@@ -116,32 +118,49 @@ internal sealed partial class PipelineRun(
                 case LocalStepNode:
                     break;
                 case ScopeNode scope:
-                    var targets = _selection.Resolve(scope);
+                    var targets = selection.Resolve(scope);
+                    if (targets.Count == 0)
+                        break;
+
                     selected.UnionWith(targets.Select(target => target.Id));
-                    CollectTargets(scope.Body, targets, selected);
+                    CollectTargets(scope.Body, targets, selection, selected);
                     if (scope.OnFailure is FailurePolicy.Rescue rescue)
-                        CollectTargets(rescue.Body, targets, selected);
+                        CollectTargets(rescue.Body, targets, selection, selected);
+                    break;
+                case WhenNode { IsOsBranch: true } conditional:
+                    CollectOsBranch(conditional.ThenBody, TargetOs.Linux);
+                    CollectOsBranch(conditional.OtherwiseBody, TargetOs.Windows);
                     break;
                 case WhenNode conditional:
-                    CollectTargets(conditional.ThenBody, inventory, selected);
-                    CollectTargets(conditional.OtherwiseBody, inventory, selected);
+                    CollectTargets(conditional.ThenBody, inventory, selection, selected);
+                    CollectTargets(conditional.OtherwiseBody, inventory, selection, selected);
                     break;
                 case SessionNode session:
                     selected.UnionWith(inventory.Select(target => target.Id));
-                    CollectTargets(session.Init, inventory, selected);
-                    CollectTargets(session.Body, inventory, selected);
+                    CollectTargets(session.Init, inventory, selection, selected);
+                    CollectTargets(session.Body, inventory, selection, selected);
                     if (session.OnFailure is FailurePolicy.Rescue sessionRescue)
-                        CollectTargets(sessionRescue.Body, inventory, selected);
+                        CollectTargets(sessionRescue.Body, inventory, selection, selected);
                     break;
                 default:
                     selected.UnionWith(inventory.Select(target => target.Id));
                     break;
             }
         }
+
+        void CollectOsBranch(IReadOnlyList<IrNode> body, TargetOs os)
+        {
+            if (body.Count == 0)
+                return;
+
+            var cohort = inventory.Where(target => target.Os == os).ToArray();
+            if (cohort.Length > 0)
+                CollectTargets(body, cohort, selection.ForOs(os), selected);
+        }
     }
 
     private async Task<BlockResult> Block(IReadOnlyList<IrNode> nodes, HostContext[] hosts,
-        HostExclusions? excluded, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] parent, FailurePolicy policy)
     {
         var result = new BlockResult();
         HostExclusions? continuedExclusions = null;
@@ -155,9 +174,11 @@ internal sealed partial class PipelineRun(
             var step = node switch
             {
                 LocalStepNode local => await LocalStep(local, path).ConfigureAwait(false),
-                ScopeNode scope => await Scope(scope, hosts, excluded, limits, path).ConfigureAwait(false),
-                SessionNode session => await Session(session, hosts, excluded, limits, path).ConfigureAwait(false),
-                WhenNode conditional => await Conditional(conditional, hosts, excluded, limits, path, policy).ConfigureAwait(false),
+                ScopeNode scope => await Scope(scope, hosts, selection, excluded, limits, path).ConfigureAwait(false),
+                SessionNode session => await Session(session, hosts, selection, excluded, limits, path).ConfigureAwait(false),
+                WhenNode { IsOsBranch: true } conditional => await OsConditional(conditional, hosts, selection,
+                    excluded, limits, path, policy).ConfigureAwait(false),
+                WhenNode conditional => await Conditional(conditional, hosts, selection, excluded, limits, path, policy).ConfigureAwait(false),
                 _ => await Across(hosts, limits, host => host.Id, path, policy, host => Leaf(node, host, path))
                     .ConfigureAwait(false)
             };
@@ -180,9 +201,9 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Scope(ScopeNode scope, HostContext[] parentHosts,
-        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
-        var selected = _selection.Resolve(scope);
+        var selected = selection.Resolve(scope);
         var hosts = ScopeHosts(selected, parentHosts, excluded);
         if (hosts.Length == 0)
             return new BlockResult();
@@ -210,10 +231,10 @@ internal sealed partial class PipelineRun(
                     ? excluded
                     : ExcludeOtherHosts(excluded, cohortCandidates, cohort);
                 var forks = cohort.Select(host => host.Fork()).ToArray();
-                var block = await Block(scope.Body, forks, cohortExcluded,
+                var block = await Block(scope.Body, forks, selection, cohortExcluded,
                     narrowed, path, scope.OnFailure).ConfigureAwait(false);
                 if (!block.Succeeded && !Planning && scope.OnFailure is FailurePolicy.Rescue rescue)
-                    block = await Rescue(rescue, block, cohort, cohortExcluded, narrowed, path).ConfigureAwait(false);
+                    block = await Rescue(rescue, block, cohort, selection, cohortExcluded, narrowed, path).ConfigureAwait(false);
 
                 if (block.Succeeded && export is not null && values is not null)
                 {
@@ -270,7 +291,7 @@ internal sealed partial class PipelineRun(
     }
 
     private async Task<BlockResult> Session(SessionNode session, HostContext[] parents,
-        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
         var candidates = HostIds(parents);
         var opened = new ConcurrentDictionary<string, HostContext>(StringComparer.Ordinal);
@@ -311,7 +332,7 @@ internal sealed partial class PipelineRun(
             {
                 var initialCounts = _connected.Values.ToDictionary(host => host.Id,
                     host => (host.Plan.Mutations, host.Plan.DeferredChecks));
-                result.Merge(await Block(session.Init, children, sessionExcluded, limits, [.. path, "Init"], session.OnFailure)
+                result.Merge(await Block(session.Init, children, selection, sessionExcluded, limits, [.. path, "Init"], session.OnFailure)
                     .ConfigureAwait(false));
 
                 if (result.Succeeded || session.OnFailure is FailurePolicy.Continue)
@@ -325,11 +346,11 @@ internal sealed partial class PipelineRun(
                             host.Plan.DeferredChecks != initialCounts[host.Id].DeferredChecks);
                         var deferred = pendingCheck ? ready : ready.Where(child =>
                             child.Plan.Mutations != initialCounts[child.Id].Mutations).ToArray();
-                        DeferBlock(session.Body, deferred, ExcludeOtherHosts(sessionExcluded, candidates, deferred),
+                        DeferBlock(session.Body, deferred, selection, ExcludeOtherHosts(sessionExcluded, candidates, deferred),
                             path, "Pending session initialization.");
                         ready = ready.Except(deferred).ToArray();
                     }
-                    result.Merge(await Block(session.Body, ready, ExcludeOtherHosts(sessionExcluded, candidates, ready),
+                    result.Merge(await Block(session.Body, ready, selection, ExcludeOtherHosts(sessionExcluded, candidates, ready),
                         limits, path, session.OnFailure).ConfigureAwait(false));
                 }
             }
@@ -338,7 +359,7 @@ internal sealed partial class PipelineRun(
                 var parentsById = parents.ToDictionary(parent => parent.Id, StringComparer.Ordinal);
                 var rescueContexts = children.Select(child => parentsById[child.Id].Fork(child.ActiveSession, child.RootSession))
                     .ToArray();
-                result = await Rescue(rescue, result, rescueContexts, sessionExcluded, limits, path).ConfigureAwait(false);
+                result = await Rescue(rescue, result, rescueContexts, selection, sessionExcluded, limits, path).ConfigureAwait(false);
             }
             result.Merge(opening);
             return result;
@@ -372,8 +393,28 @@ internal sealed partial class PipelineRun(
             throw new StepException("ELEVATION_REQUIRED", "The elevated session could not verify elevation.");
     }
 
+    private async Task<BlockResult> OsConditional(WhenNode conditional, HostContext[] hosts,
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+    {
+        var result = await Branch(conditional.ThenBody, TargetOs.Linux, conditional.ThenLabel).ConfigureAwait(false);
+        if (result.Succeeded || policy is FailurePolicy.Continue)
+            result.Merge(await Branch(conditional.OtherwiseBody, TargetOs.Windows, conditional.OtherwiseLabel).ConfigureAwait(false));
+        return result;
+
+        Task<BlockResult> Branch(IReadOnlyList<IrNode> body, TargetOs os, string label)
+        {
+            if (body.Count == 0)
+                return Task.FromResult(new BlockResult());
+
+            var cohort = hosts.Where(host => host.Os == os).Select(host => host.Fork()).ToArray();
+            return cohort.Length == 0
+                ? Task.FromResult(new BlockResult())
+                : Block(body, cohort, selection.ForOs(os), excluded, limits, [.. path, label], policy);
+        }
+    }
+
     private async Task<BlockResult> Conditional(WhenNode conditional, HostContext[] hosts,
-        HostExclusions? excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] path, FailurePolicy policy)
     {
         var candidates = HostIds(hosts);
         var choices = new ConcurrentDictionary<string, bool>();
@@ -396,24 +437,24 @@ internal sealed partial class PipelineRun(
 
         var undetermined = hosts.Where(host => pending.ContainsKey(host.Id)).ToArray();
         var pendingExcluded = ExcludeOtherHosts(excluded, candidates, undetermined);
-        DeferBlock(conditional.ThenBody, undetermined, pendingExcluded, [.. path, "Then"], "Pending condition.");
-        DeferBlock(conditional.OtherwiseBody, undetermined, pendingExcluded, [.. path, "Otherwise"], "Pending condition.");
+        DeferBlock(conditional.ThenBody, undetermined, selection, pendingExcluded, [.. path, "Then"], "Pending condition.");
+        DeferBlock(conditional.OtherwiseBody, undetermined, selection, pendingExcluded, [.. path, "Otherwise"], "Pending condition.");
         var thenHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && choice)
             .Select(host => host.Fork()).ToArray();
         var otherwiseHosts = hosts.Where(host => choices.TryGetValue(host.Id, out var choice) && !choice)
             .Select(host => host.Fork()).ToArray();
 
-        var then = await Block(conditional.ThenBody, thenHosts, ExcludeOtherHosts(excluded, candidates, thenHosts),
+        var then = await Block(conditional.ThenBody, thenHosts, selection, ExcludeOtherHosts(excluded, candidates, thenHosts),
             limits, [.. path, "Then"], policy).ConfigureAwait(false);
         result.Merge(then);
         if (then.Succeeded || policy is FailurePolicy.Continue)
-            result.Merge(await Block(conditional.OtherwiseBody, otherwiseHosts, ExcludeOtherHosts(excluded, candidates, otherwiseHosts),
+            result.Merge(await Block(conditional.OtherwiseBody, otherwiseHosts, selection, ExcludeOtherHosts(excluded, candidates, otherwiseHosts),
                 limits, [.. path, "Otherwise"], policy).ConfigureAwait(false));
         return result;
     }
 
-    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, HostExclusions? excluded,
-        string[] parent, string reason)
+    private void DeferBlock(IReadOnlyList<IrNode> nodes, HostContext[] hosts, TargetSelection selection,
+        HostExclusions? excluded, string[] parent, string reason)
     {
         if (hosts.Length == 0)
             return;
@@ -423,28 +464,33 @@ internal sealed partial class PipelineRun(
             switch (node)
             {
                 case ScopeNode scope:
-                    var selected = _selection.Resolve(scope);
+                    var selected = selection.Resolve(scope);
                     var selectedHosts = ScopeHosts(selected, hosts, excluded);
                     var scopeExcluded = selected.Count == selectedHosts.Length
                         ? excluded
                         : ExcludeOtherHosts(excluded, HostIds(selected), selectedHosts);
-                    DeferBlock(scope.Body, selectedHosts, scopeExcluded, path, reason);
+                    DeferBlock(scope.Body, selectedHosts, selection, scopeExcluded, path, reason);
                     break;
                 case SessionNode session:
-                    DeferBlock(session.Init, hosts, excluded, [.. path, "Init"], reason);
-                    DeferBlock(session.Body, hosts, excluded, path, reason);
+                    DeferBlock(session.Init, hosts, selection, excluded, [.. path, "Init"], reason);
+                    DeferBlock(session.Body, hosts, selection, excluded, path, reason);
+                    break;
+                case WhenNode { IsOsBranch: true } conditional:
+                    DeferOsBranch(conditional.ThenBody, TargetOs.Linux, conditional.ThenLabel, path);
+                    DeferOsBranch(conditional.OtherwiseBody, TargetOs.Windows, conditional.OtherwiseLabel, path);
                     break;
                 case WhenNode conditional:
-                    DeferBlock(conditional.ThenBody, hosts, excluded, [.. path, "Then"], reason);
-                    DeferBlock(conditional.OtherwiseBody, hosts, excluded, [.. path, "Otherwise"], reason);
+                    DeferBlock(conditional.ThenBody, hosts, selection, excluded, [.. path, "Then"], reason);
+                    DeferBlock(conditional.OtherwiseBody, hosts, selection, excluded, [.. path, "Otherwise"], reason);
                     break;
-                case ReconcileNode reconcile:
+                case ReconcileNode or ReconcileByTargetNode:
                     foreach (var host in hosts)
                     {
-                        host.Defer(reconcile.Output);
-                        RecordPlannedChange(reconcile, host, PlanDisposition.Deferred);
-                        MarkMutation(reconcile, host);
-                        RecordPlan(host, path, PlanDisposition.Deferred, reason, reconcileKind: reconcile.Kind);
+                        host.Defer(OutputOf(node)!);
+                        RecordPlannedChange(node, host, PlanDisposition.Deferred);
+                        MarkMutation(node, host);
+                        RecordPlan(host, path, PlanDisposition.Deferred, reason,
+                            reconcileKind: ReconcileKindOf(node), reconcileDetails: PlanReconcileDetails(node, host));
                     }
                     break;
                 case WaitUntilNode wait:
@@ -473,13 +519,23 @@ internal sealed partial class PipelineRun(
                     break;
             }
         }
+
+        void DeferOsBranch(IReadOnlyList<IrNode> body, TargetOs os, string label, string[] path)
+        {
+            if (body.Count == 0)
+                return;
+
+            var cohort = hosts.Where(host => host.Os == os).ToArray();
+            if (cohort.Length > 0)
+                DeferBlock(body, cohort, selection.ForOs(os), excluded, [.. path, label], reason);
+        }
     }
 
     private async Task<BlockResult> Rescue(FailurePolicy.Rescue rescue, BlockResult original, HostContext[] hosts,
-        HostExclusions? excluded, ScopeLimit[] limits, string[] path)
+        TargetSelection selection, HostExclusions? excluded, ScopeLimit[] limits, string[] path)
     {
         string[] rescuePath = [.. path, "Rescue"];
-        var result = await Block(rescue.Body, hosts.Select(host => host.Fork()).ToArray(),
+        var result = await Block(rescue.Body, hosts.Select(host => host.Fork()).ToArray(), selection,
             excluded, limits, rescuePath, new FailurePolicy.Continue()).ConfigureAwait(false);
         if (rescue.Report != RescueReport.Recovered || !result.Succeeded)
         {
@@ -616,30 +672,33 @@ internal sealed partial class PipelineRun(
     }
 
     private void RecordPlan(HostContext host, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null, string? reconcileKind = null) =>
-        RecordPlan(host.Id, path, disposition, summary, duration, diff, reconcileKind: reconcileKind);
+        TimeSpan? duration = null, string? diff = null, string? reconcileKind = null, string? reconcileDetails = null) =>
+        RecordPlan(host.Id, path, disposition, summary, duration, diff, reconcileKind: reconcileKind, reconcileDetails: reconcileDetails);
 
     private void RecordPlan(string target, string[] path, PlanDisposition disposition, string? summary = null,
-        TimeSpan? duration = null, string? diff = null, bool isController = false, string? reconcileKind = null)
+        TimeSpan? duration = null, string? diff = null, bool isController = false, string? reconcileKind = null,
+        string? reconcileDetails = null)
     {
         PlannedSteps.Enqueue(new PlannedStep(_redactor.Redact(target), RedactPath(path), disposition, ReportSummary(summary))
         {
             Diff = _suppressSummaries ? null : diff,
             IsController = isController,
-            ReconcileKind = RedactText(reconcileKind)
+            ReconcileKind = RedactText(reconcileKind),
+            ReconcileDetails = ReportSummary(reconcileDetails)
         });
         Report(ExecutionEventKind.StepCompleted, path, target, duration: duration, disposition: disposition, summary: summary,
-            diff: diff, isController: isController, reconcileKind: reconcileKind);
+            diff: diff, isController: isController, reconcileKind: reconcileKind, reconcileDetails: reconcileDetails);
     }
 
     private void Report(ExecutionEventKind kind, string[] path, string? target = null, StepOutcome? outcome = null,
         TimeSpan? duration = null, Diagnostic? diagnostic = null, PlanDisposition? disposition = null, string? summary = null,
-        string? diff = null, bool isController = false, string? reconcileKind = null) =>
+        string? diff = null, bool isController = false, string? reconcileKind = null, string? reconcileDetails = null) =>
         events?.Report(new ExecutionEvent(DateTimeOffset.UtcNow, phase, kind, RedactPath(path), RedactText(target), outcome, duration,
             diagnostic, disposition)
         {
             Summary = ReportSummary(summary), Diff = _suppressSummaries ? null : diff,
-            IsController = isController, ReconcileKind = RedactText(reconcileKind)
+            IsController = isController, ReconcileKind = RedactText(reconcileKind),
+            ReconcileDetails = ReportSummary(reconcileDetails)
         });
 
     private string[] RedactPath(string[] path) => Array.ConvertAll(path, _redactor.Redact);

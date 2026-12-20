@@ -2,9 +2,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Gantry.Cli;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
+using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine.Testing;
 using Gantry.Host;
+using Gantry.Modules.Packages;
 using Spectre.Console;
 using Xunit;
 
@@ -71,6 +74,98 @@ public sealed class CliDiagnosticsTests
         Assert.Equal(0, text.ExitCode);
         Assert.Contains("Required protocols: ssh, winrm", text.Terminal);
         solution.AssertSafe(text);
+    }
+
+    [Fact]
+    public async Task InventoryShowsTheConfiguredPackageManagerInJsonAndText()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/envs/dev.yaml", "targets: [{id: web, packageManager: dnf}]");
+
+        var json = await solution.RunAsync("inventory", ["--target", "web"]);
+        Assert.Equal(0, json.ExitCode);
+        using var report = JsonDocument.Parse(json.Output);
+        var views = report.RootElement.GetProperty("result").GetProperty("inventories");
+        Assert.False(views[0].GetProperty("targets")[0].TryGetProperty("packageManager", out _));
+        Assert.Equal("dnf", views[1].GetProperty("targets")[0].GetProperty("packageManager").GetString());
+        solution.AssertSafe(json);
+
+        var text = await solution.RunAsync("inventory", ["--project", "site", "--target", "web"], json: false);
+        Assert.Equal(0, text.ExitCode);
+        Assert.Contains("Package manager: dnf", text.Terminal);
+        solution.AssertSafe(text);
+    }
+
+    [Fact]
+    public async Task CheckAndShowUseThePackageManagerInheritedFromTheProject()
+    {
+        using var solution = new DiagnosticSolution();
+        const string projectFile = "projects/site/config.yaml";
+        solution.Write(projectFile, """
+            targets:
+              - id: web
+                packageManager: dnf
+            """);
+
+        var check = await solution.RunAsync("check", ["inspect", "--explain", "--redact"], configureHost: Configure);
+        Assert.Equal(0, check.ExitCode);
+        using var explained = JsonDocument.Parse(check.Output);
+        var policy = Assert.Single(explained.RootElement.GetProperty("provenance").EnumerateArray(),
+            entry => entry.GetProperty("key").GetString() == "packageManager");
+        Assert.Equal("targetPolicy:web", policy.GetProperty("scope").GetString());
+        Assert.Equal("dnf", policy.GetProperty("displayValue").GetString());
+        var origin = policy.GetProperty("origin");
+        Assert.Equal("project", origin.GetProperty("layer").GetString());
+        Assert.Equal(Path.GetFullPath(Path.Combine(solution.Root, projectFile)), origin.GetProperty("filePath").GetString());
+        Assert.Equal(3, origin.GetProperty("line").GetInt32());
+        solution.AssertSafe(check);
+
+        var show = await solution.RunAsync("show", ["inspect", "--redact"], configureHost: Configure);
+        Assert.Equal(0, show.ExitCode);
+        using var inspection = JsonDocument.Parse(show.Output);
+        var targets = inspection.RootElement.GetProperty("targets").EnumerateArray().ToArray();
+        var web = Assert.Single(targets, target => target.GetProperty("id").GetString() == "web");
+        var db = Assert.Single(targets, target => target.GetProperty("id").GetString() == "db");
+        Assert.Equal("dnf", web.GetProperty("packageManager").GetString());
+        Assert.Equal("site.invalid", web.GetProperty("address").GetString());
+        Assert.False(db.TryGetProperty("packageManager", out _));
+        solution.AssertSafe(show);
+
+        var text = await solution.RunAsync("show", ["inspect", "--redact", "--target", "web"], json: false,
+            configureHost: Configure);
+        Assert.Equal(0, text.ExitCode);
+        Assert.Contains("dnf", text.Terminal);
+        solution.AssertSafe(text);
+
+        var withoutPolicy = await solution.RunAsync("show", ["inspect", "--redact", "--target", "db"], json: false,
+            configureHost: Configure);
+        Assert.Equal(0, withoutPolicy.ExitCode);
+        Assert.DoesNotContain("Package manager", withoutPolicy.Terminal);
+        Assert.DoesNotContain("dnf", withoutPolicy.Terminal);
+
+        static void Configure(GantryHostBuilder builder) => builder.AddPipeline("inspect",
+            () => PipelineBuilder.Build("inspect", pipeline => pipeline.Scope(new AllTargets(),
+                scope => scope.ExecWrite(new ShellCommand("true")))), project: "site");
+    }
+
+    [Fact]
+    public async Task OfflineCheckSelectsWinGetOnAWindowsInventoryTarget()
+    {
+        using var solution = new DiagnosticSolution();
+        solution.Write("projects/site/config.yaml",
+            "targets: [{id: windows, address: windows.invalid, os: windows, packageManager: winget}]");
+
+        var result = await solution.RunAsync("check", ["packages", "--target", "windows", "--explain", "--redact"], configureHost: Configure);
+        Assert.Equal(0, result.ExitCode);
+        using var report = JsonDocument.Parse(result.Output);
+        var policy = Assert.Single(report.RootElement.GetProperty("provenance").EnumerateArray(),
+            entry => entry.GetProperty("key").GetString() == "packageManager");
+        Assert.Equal("winget", policy.GetProperty("displayValue").GetString());
+        solution.AssertSafe(result);
+
+        static void Configure(GantryHostBuilder builder) => builder.AddPipeline("packages",
+            () => PipelineBuilder.Build("packages", pipeline => pipeline.EnsurePackage(new PackageSpec(WinGet: "Git.Git"))),
+            project: "site");
     }
 
     [Theory]

@@ -21,7 +21,7 @@ Review the installer before running it. [Read install.sh](install.sh)
 Set `GANTRY_VERSION` to install a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.5.0 bash
+curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.6.0 bash
 ```
 
 ### Windows x64
@@ -53,20 +53,38 @@ If your version lacks the `update` command, rerun the installer for your platfor
 
 </details>
 
+### Upgrade from v0.5.0 to v0.6.0
+
+Run `gantry update` for an installer-managed standalone binary and confirm the version with `gantry --version`. Update your solution's `Gantry.Host` pin and any pinned Gantry module, transport, secret provider, and testing packages to `0.6.0` separately. Use the .NET 11 SDK on the controller. Gantry builds this release with SDK 11.0.101.
+
+For a file-based host, run `gantry add package Gantry.Host --version 0.6.0` and repeat for each Gantry package pinned in that host. For SDK-style projects, update the `PackageReference` versions in your project files or the `PackageVersion` entries in `Directory.Packages.props`. Rebuild any separately compiled modules against 0.6.0 and run `gantry check --all` from your solution root.
+
+- Install the optional `Gantry.Modules.Packages` NuGet package to share package steps across APT, DNF, and WinGet. Set `packageManager` on each participating target. Version lag policies require release lists supplied by your solution. An exact selection can downgrade an APT or DNF package. WinGet apply fails if the selection requires a downgrade. See [portable packages](docs/packages.md).
+- Use WinGet 1.30 or later with App Installer registered, the `winget` source initialized, and any required agreements prepared for the session account. Disable automatic source refresh on that account. For WinRM, opt in to `LoadUserProfile`. See [WinGet package management](#winget-package-management).
+- Use `OsSelector` and `WhenOs` for mixed inventories and `optional: true` for scopes that may be empty. Gantry validates each OS branch against its matching targets and shows optional scopes in console and JSON output. The DNF 5 reboot probe requires cached metadata for enabled repositories. See [target selectors](docs/selectors.md), the [group membership and conditional reboot sample](samples/portable/README.md), and [DNF reboot checks](docs/dnf.md#check-whether-to-reboot-with-dnf).
+- Windows modules add local accounts and groups, registry values, scheduled tasks, firewall rules, certificate stores, and pending reboot detection. Installers support configurable reboot exit codes. A Windows `ElevatedSession` requires a connection that already has Administrator elevation. See [operation discovery](docs/discovery.md), [Windows packages and features](#windows-packages-and-features), and [scoped elevation](docs/elevation.md).
+- The DSL adds runtime platform profiles, two-input rendering, `EnsureFileAccess`, and `ReconcileByTarget`. Commands can use `ShellCommand.SecretBindings` to receive paths to temporary secret files. See [rendering](docs/rendering.md) and [operation discovery](docs/discovery.md).
+- Use `gantry doctor --offline` to skip SSH credential and pin checks for a fixture. Invalid Jinja variables report `JINJA_VARIABLES_INVALID`. APT package and system upgrade operations can reuse fresh indexes with `cacheValidTime`, and `AptPackageState.UpgradeOnly` installs missing packages and upgrades only to newer candidates. See [offline doctor](docs/diagnostics.md#check-a-fixture-without-ssh), [Jinja templates](docs/jinja.md), and [APT package management](#apt-package-management).
+
+<details>
+<summary>Earlier upgrade instructions</summary>
+
 ### Upgrade from v0.4.0 to v0.5.0
 
-Run `gantry update` for an installer-managed standalone binary and confirm the version with `gantry --version`. Update your solution's `Gantry.Host` pin and any pinned Gantry module, transport, secret provider, and testing packages to `0.5.0` separately.
-
-For a file-based host, run `gantry add package Gantry.Host --version 0.5.0` to update its `#:package` directive and repeat for each Gantry package pinned in that host. For SDK-style projects, update the `PackageReference` versions in the `.csproj` files or the `PackageVersion` entries in `Directory.Packages.props` if you use central package management. Run `gantry check --all` from your solution root to validate the updated host and pipelines.
+These changes first appeared in v0.5.0. If you are updating a v0.4.0 solution to the current release, follow the 0.6.0 version instructions above as well.
 
 - Replace `gantry new project` and `gantry new module` with `gantry add project` and `gantry add module`. Replace `gantry add <package>` with `gantry add package <package>`.
 - Interactive `apply` shows the preflight plan and asks for approval before applying changes. Pass `--yes` for noninteractive runs and `apply --json`. A protected environment still requires explicit `--env <name>`. See [apply confirmation](docs/apply.md).
 - Run `gantry ping --env dev --target web-01` to check a live connection with the solution's deployment transport. Use an explicit environment and target or quoted target glob. See [connection diagnostics](docs/diagnostics.md#verify-explicitly-selected-targets).
 - New dev and prod scaffolds set `defaultElevate: false` so SSH sessions use the login user's permissions. If you have `defaultElevate: true` from a v0.4.0 scaffold, set it to `false` where you want unprivileged sessions. Use `elevate: true` for targets that need an elevated session or `ElevatedSession` for Linux steps that need root. See [scoped elevation](docs/elevation.md).
 
+</details>
+
 ## Guides
 
 - Explore [modules, operation examples and shell completions](docs/discovery.md).
+- Manage [packages across Linux and Windows](docs/packages.md).
+- Share [group membership and conditional reboot steps](samples/portable/README.md) across Linux and Windows.
 - Inspect [inventory and connectivity](docs/diagnostics.md), [select targets](docs/selectors.md) and [troubleshoot SSH](docs/ssh.md).
 - Configure [elevation](docs/elevation.md) and [redaction](docs/redaction.md).
 - Use [host facts](docs/facts.md) and [render configuration files](docs/rendering.md).
@@ -274,6 +292,8 @@ scope.ServiceEnsure(scope.Platform.Linux(new SystemdServiceSpec("nginx")),
 
 Use concrete binary package names without an architecture suffix. The module manages the target's native architecture and architecture-independent packages. `Present` accepts any installed version unless you specify an exact version. `Latest` uses the candidate in the target's current APT cache, including a downgrade selected by APT pinning. `Absent` removes an installed package. The `purge` option removes residual configuration, and `autoremove` removes unused dependencies during removal. To pin several packages to exact installed versions, pass a dictionary of package names and versions to `EnsureAptPackages`. Install and upgrade commands refuse package removals and preserve locally modified dpkg configuration files when dpkg has no default decision. Use an explicit Absent step before installing a conflicting package.
 
+`AptPackageState.UpgradeOnly` installs a missing package and upgrades an installed package only if the cached candidate is newer. It keeps an installed version when the cache offers an older version or has no candidate. The portable `PackageState.Latest` uses this behavior for APT.
+
 Plan reads the package database and cached indexes without changing them. Package helpers default to `updateCache: false`. With `updateCache: true`, Gantry runs `apt-get update` only before a required package change. If any index update fails, the package transaction stops. Each helper returns a change reference for service restarts or conditional reboots.
 
 For Ansible's `cache_valid_time: 3600`, pass `cacheValidTime: TimeSpan.FromSeconds(3600)` with `updateCache: true`. Gantry reuses indexes up to one hour old. Omitting the lifetime or passing zero keeps the usual refresh behavior. A lifetime alone never enables updates. `Latest` still checks the cached candidate, so refresh the indexes separately if you need to discover new versions before planning. [System upgrades](docs/concepts.md#upgrade-apt-systems) can refresh stale indexes even when the simulation finds no package changes.
@@ -413,11 +433,36 @@ s.Reboot(ifChanged: [reboot]);
 
 Both extensions return `ValueRef<ChangeResult>`. Server Manager can report that a reboot might be needed. Gantry treats that result as `RebootRequired = true` to avoid skipping a needed reboot. Use the returned values directly in `s.Reboot(ifChanged: [package, feature])` to reboot after any actual change instead. Neither operation automatically reboots. Plan probes state without installing or removing anything. Apply probes again before making a change.
 
-`EnsurePackage` supports machine-wide MSI and EXE installers. Supply exactly one MSI `ProductCode` or exact `UninstallKeyName` (not a display name). Gantry checks both registry views. Presence of the key is the desired state, not a version or installation health check. MSI always uses `/quiet /norestart`; supply additional public MSI properties as separate `NAME=value` strings. Redundant silent switches are accepted. Other MSI switches, reboot overrides, literal double quotes in property values and values containing whitespace with a trailing backslash are rejected. For an EXE, supply the vendor's silent arguments as separate strings. The default accepted exit codes are 0 and 3010. Gantry verifies the registry key after an ordinary successful installation. Code 3010 sets `RebootRequired` and permits the key to appear after reboot. Run another plan after reboot to verify convergence. Gantry reserves exit codes 65536 and 65537 for a rejected installer exit code of zero and an accepted ordinary exit with a missing registry key, respectively. If an installer itself returns either reserved code, Gantry reports 65538.
+`EnsurePackage` supports machine-wide MSI and EXE installers. Supply exactly one MSI `ProductCode` or exact `UninstallKeyName` (not a display name). Gantry checks both registry views. Presence of the key is the desired state, not a version or installation health check. MSI always uses `/quiet /norestart`; supply additional public MSI properties as separate `NAME=value` strings. Redundant silent switches are accepted. Other MSI switches, reboot overrides, literal double quotes in property values and values containing whitespace with a trailing backslash are rejected. For an EXE, supply the vendor's silent arguments as separate strings.
+
+The default `AcceptedExitCodes` are 0 and 3010. Gantry verifies the registry key after an ordinary successful installation. By default, code 3010 sets `RebootRequired` when accepted and permits the key to appear after reboot. Set `RebootRequiredExitCodes` to a subset of `AcceptedExitCodes` to classify vendor-specific codes, or use an empty list to disable the classification. Both properties accept Win32 exit codes from 0 through 65535. Run another plan after reboot to verify convergence. Gantry reserves exit codes 65536 and 65537 for a rejected installer exit code of zero and an accepted ordinary exit with a missing registry key, respectively. If an installer itself returns either reserved code, Gantry reports 65538.
 
 Use a trusted installer on a fixed local drive in a directory tree controlled by administrators. `RunAsAdmin = true` uses a temporary SYSTEM task from an already elevated administrator session. It does not bypass UAC. The installer must wait for completion, return its exit code, and suppress automatic reboot. Do not put secrets in arguments. The default installer timeout is 30 minutes. The scheduled task has an execution limit and expires. After a disconnected apply, verify state before retrying.
 
 `EnsureWindowsFeature` uses Server Manager by default. Set `Installed = false` to remove a feature. Use `IncludeManagementTools`, `IncludeAllSubFeature` and `Source` as installation options. Set `Backend = WindowsFeatureBackend.Dism` for Windows optional features, such as `NetFx3`. The DISM backend does not support the Server Manager management tools or subfeature switches. An elevated session with the selected feature API installed is required. Feature mutations have a 30-minute default `Timeout`, which you can override.
+
+#### WinGet package management
+
+Use the WinGet helpers from the `Gantry.Modules.Windows` NuGet package in a Windows target scope. In a file-based host, run `gantry add package Gantry.Modules.Windows --version 0.6.0`. In an SDK-style project, add a `PackageReference` at the same version as `Gantry.Host`.
+
+```csharp
+using Gantry.Modules.Windows;
+
+scope.EnsureWinGetPackage("7zip.7zip");
+scope.EnsureWinGetPackages(["Git.Git", "Microsoft.PowerToys"], WinGetPackageState.Latest);
+```
+
+`EnsureWinGetPackage(string package, WinGetPackageState state = WinGetPackageState.Present, string? version = null, string? name = null)` takes an exact package ID from the `winget` source. `EnsureWinGetPackages(IEnumerable<string> packages, WinGetPackageState state = WinGetPackageState.Present, string? name = null)` applies one state to a batch of IDs. Both return `ValueRef<ChangeResult>`. The optional `name` labels the Gantry step.
+
+`Present` installs a missing package and accepts any installed version, including `Unknown`, without a pin. Use `version` with `Present` to require an exact version. Gantry can install that version or use a supported upgrade. A downgrade requires manual intervention. `Latest` installs a missing package or upgrades an installed package when WinGet offers an upgrade. `Absent` removes the package if installed. For an installed package, `Absent`, `Latest`, and exact pins require WinGet to report a known installed version.
+
+Each WinGet install, upgrade, or uninstall invocation times out after 10 minutes. A separate installer or uninstaller process may continue running. Check the process and package state before retrying.
+
+The Windows session account needs App Installer registered and a preinitialized `winget` source. Gantry resolves `winget.exe` on the session's PATH first. If PATH omits it, Gantry uses the session account's `Microsoft\WindowsApps\winget.exe` alias under its LocalApplicationData known folder. Gantry passes `--output-locale en-US` for the English output it parses. This option requires WinGet 1.30 or later. [WinGet 1.30 release notes](https://github.com/microsoft/winget-cli/releases/tag/v1.30.320)
+
+Disable automatic source refresh for the session account by setting `source.autoUpdateIntervalInMinutes` to `0`. Prepare any required agreements before running Gantry. Gantry runs WinGet without interaction and never accepts source or package agreements automatically. Use an account with the permissions required by the package installer or uninstaller. For the shared package API, set `packageManager: winget` on Windows targets. See [portable packages](docs/packages.md) and [WinGet integration tests](docs/winget-feasibility.md).
+
+For WinGet over WinRM, set `WinRmTargetTransport.LoadUserProfile` to `true` so WinGet can access `LOCALAPPDATA` and the session account's App Installer files. See the [WinRM transport example for WinGet](docs/winget-feasibility.md#fixture-prerequisites).
 
 ## Unit test your pipelines with `Gantry.Testing`
 

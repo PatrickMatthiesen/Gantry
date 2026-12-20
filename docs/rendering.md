@@ -4,7 +4,7 @@ Gantry renders configuration on the controller during plan and apply. `RenderTex
 
 ## Render with C#
 
-Use `RenderText` for strings and `RenderBytes` for serializers or other renderers that return bytes. The renderer can take a typed `ValueRef<T>`, such as a target variable or a previous step's output. Use `Compute` to assemble a record or tuple when the renderer needs multiple inputs. Keep callbacks deterministic and free of side effects because Gantry can run them for several targets concurrently and reevaluates them during apply.
+Use `RenderText` for strings and `RenderBytes` for serializers or other renderers that return bytes. The renderer can take one or two typed `ValueRef<T>` inputs, such as a target variable and a previous step's output. For more inputs, use `Compute` to assemble a record or tuple. Keep callbacks deterministic and free of side effects because Gantry can run them for several targets concurrently and reevaluates them during apply.
 
 ```csharp
 using System.Text.Json;
@@ -55,7 +55,7 @@ var pipeline = PipelineBuilder.Build("configure", graph => graph.Scope(new AllTa
 }));
 ```
 
-Use `LiquidTemplate.Parse` for inline source. To use the same variables on every target, pass a dictionary to `RenderLiquid` directly. Gantry copies those variables when building the step. The overload that takes a `ValueRef<T>` projects variables when the target's inputs are available.
+Use `LiquidTemplate.Parse` for inline source. To use the same variables on every target, pass a dictionary to `RenderLiquid` directly. Gantry copies those variables when building the step. The overloads that take one or two `ValueRef<T>` inputs project variables when the target's inputs are available.
 
 Variable names are case-sensitive. Liquid accepts strings, booleans, numbers, `null`, nested `IReadOnlyDictionary<string, object?>` maps, and `IList` lists or arrays. Project records, inventory, and other application objects into this data explicitly. Use `WriteSecretFile` for secret material. Supply only non-secret data to either renderer because ordinary file plans can show rendered content in diffs.
 

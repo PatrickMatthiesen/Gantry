@@ -9,6 +9,8 @@ Pass a selector to `Scope` to choose which targets run its steps.
 | `new AllTargets()` | Every target in the applicable inventory. |
 | `new GroupSelector("web")` | Targets with the `web` group. |
 | `new HostSelector("web-01")` | The target with ID `web-01`. |
+| `new OsSelector(TargetOs.Linux)` | Targets with `os: linux`. Use `TargetOs.Windows` for `os: windows`. |
+| `TargetSelector.WhereVar("tier", "frontend")` | Targets with a matching effective inventory variable. |
 | `new UnionSelector(a, b)` | Targets that match any operand. |
 | `new IntersectSelector(a, b)` | Targets that match every operand. Requires at least two non-null operands. |
 | `new ExceptSelector(include, exclude)` | Targets that match `include` and do not match `exclude`. Requires two non-null operands. |
@@ -17,6 +19,34 @@ Pass a selector to `Scope` to choose which targets run its steps.
 Group selectors match group names and host selectors match target IDs, both with case sensitivity. You can nest selectors to combine them. For example, `new ExceptSelector(web, new UnionSelector(canary, maintenance))` removes both sets from `web`. Union, intersection and exclusion return each matching target ID once, in inventory order.
 
 Composite selectors evaluate their operands eagerly. A nested `ExactlyOneSelector` checks its own match count against the applicable inventory even if another operand has already made the result empty. Wrap the entire expression in `ExactlyOneSelector` to require one match in the final result.
+
+## Select or branch by operating system
+
+Use `OsSelector` to limit a scope to one operating system. Combine it with a group selector to select the Linux members of a mixed group.
+
+```csharp
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+
+pipeline.Scope(new IntersectSelector(new GroupSelector("web"), new OsSelector(TargetOs.Linux)),
+    linux => linux.ReadExec(new ShellCommand("uname -s")), optional: true);
+```
+
+Use `WhenOs` for operating system branches within the current scope. `StepBuilder.WhenOs(Action<ScopeBuilder>? linux = null, Action<ScopeBuilder>? windows = null, string? name = null)` requires at least one branch. Targets with an omitted branch skip the block.
+
+```csharp
+using Gantry.Core.Ir;
+
+pipeline.Scope(new GroupSelector("web"), scope => scope.WhenOs(
+    linux: linux => linux.ReadExec(linux.Platform.Linux(new ShellCommand("uname -s"))),
+    windows: windows => windows.ReadExec(windows.Platform.Windows(
+        new ShellCommand("[Environment]::OSVersion.VersionString"))),
+    name: "Read platform version"));
+```
+
+`gantry check` validates each `WhenOs` branch against the targets with the matching inventory OS. For an ordinary `When`, `check` validates both branches against the enclosing target set because the condition is evaluated during execution. Use `WhenOs` when a step requires an OS-specific platform profile.
+
+Keep distributions such as Debian and Fedora under `TargetOs.Linux`. Use a per-host `packageManager` policy for portable package operations or read `Facts.Distribution()` when a step depends on the running distribution. See [portable packages](packages.md) and [host facts](facts.md).
 
 ## Allow a group to be empty
 

@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Learn to write, plan and run C# infrastructure automation with Gantry v0.5.0.">
-<title>Gantry v0.5.0 Docs</title>
+<meta name="description" content="Learn to write, plan and run C# infrastructure automation with Gantry v0.6.0.">
+<title>Gantry v0.6.0 Docs</title>
 <style>
 :root {
   color-scheme:light;
@@ -371,8 +371,9 @@ body:has(dialog[open]) {overflow:hidden}
 <script>
 'use strict';
 const $ = selector => document.querySelector(selector);
-const version = '0.5.0';
+const version = '0.6.0';
 const release = `v${version}`;
+const previousRelease = 'v0.5.0';
 const github = 'https://github.com/PatrickMatthiesen/Gantry';
 const escapeText = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const paths = {
@@ -417,10 +418,10 @@ const groups = {
 };
 const modules = {
   Core:['Linux','Windows'], Apt:['Linux'], Dnf:['Linux'], Windows:['Windows'], Linux:['Linux'],
-  Docker:['Linux','Windows'], CyberArk:['Controller'], OpenBao:['Controller'],
+  Packages:['Linux','Windows'], Docker:['Linux','Windows'], CyberArk:['Controller'], OpenBao:['Controller'],
   Infisical:['Controller'], Passbolt:['Controller']
 };
-const newOperations = new Set([
+const operationsIntroducedInV05 = new Set([
   'EnsureAptSystemUpgrade','ReadAptRebootRequired','EnsureDnfPackage','EnsureDnfPackages',
   'EnsureLinuxGroup','EnsureLinuxUser','EnsureAuthorizedKeys','EnsureSudoersRule','EnsureCronJob',
   'EnsureSystemdTimer','EnsureComposeStack','Facts.Architecture','Facts.TotalMemory','Facts.Distribution',
@@ -430,7 +431,7 @@ const newOperations = new Set([
 const operations = [];
 function operation(group, module, name, summary, example, usage, result='ChangeResult', options={}) {
   operations.push({group,module,name,summary,example,usage,result,platforms:modules[module],
-    since:newOperations.has(name) ? release : '',...options});
+    since:operationsIntroducedInV05.has(name) ? 'v0.5.0' : '',...options});
 }
 operation('files','Core','WriteFile','Write a file when its contents or permissions change.',
 `var config = scope.WriteFile(
@@ -509,13 +510,48 @@ operation('commands','Core','Reconcile','Probe a resource and correct detected d
     },
     apply: (_, _) => new ShellCommand("apt-get install -y curl"));`,
 'Plan evaluates the decision without building the apply command. Apply probes again and runs the command only when Changed is true. Declare all value references the callbacks read in dependencies. This example requires APT.');
+operation('commands','Core','ReconcileByTarget','Select a reconcile operation for each target using inventory.',
+`// This scope contains only Linux targets.
+var variants = new Dictionary<string, Action<StepBuilder>>
+{
+    ["linux"] = linux => linux.Reconcile(
+        "example-file", "Ensure example",
+        linux.Platform.Linux(new ShellCommand("test -f /tmp/example")),
+        (result, _) => new ReconcilePlan<bool>(result.ExitCode != 0, true),
+        (_, _) => new ShellCommand("touch /tmp/example"))
+};
+
+var change = scope.ReconcileByTarget(
+    "example-file", "Ensure example", variants,
+    target => target.Os == TargetOs.Linux ? "linux" : null);`,
+'Each variant must add one <a href="#Reconcile">Reconcile</a> with a static probe and no dependencies. The selector must be pure and return an exact variant key for every target that reaches the operation. Offline validation selects the variant. Plan runs its read-only probe.', 'ChangeResult',
+{since:release,guide:'selectors',cli:'ReconcileByTarget'});
+operation('commands','Core','WhenOs','Run a branch based on the operating system configured in inventory.',
+`scope.WhenOs(
+    linux: linux => linux.ReadFile(linux.Platform.Linux("/etc/hostname")),
+    windows: windows => windows.ReadExec(windows.Platform.Windows(
+        new ShellCommand("[Environment]::OSVersion.VersionString"))));`,
+'Supply at least one branch. Targets with an omitted branch skip the block. Gantry checks each branch against the targets with its inventory OS.', 'void',
+{since:release,guide:'selectors',cli:'WhenOs'});
 operation('packages','Core','ArtifactInstall','Install an artifact after verifying its SHA-256 digest.',
 `scope.ArtifactInstall(scope.Platform.Linux(
     new ArtifactSpec(source, sha256, "/opt/myapp/app.bin")));`,
 'Supply source as a Uri and sha256 as a trusted hexadecimal digest string. Apply verifies the staged download before publication. Pass Extract: true for an archive and specify a destination directory.');
+operation('packages','Packages','Packages.EnsurePackage','Manage one package through the target\'s inventory package manager.',
+`var change = scope.EnsurePackage(new PackageSpec(Name: "git", WinGet: "Git.Git"),
+    PackageState.Latest);`,
+'Set packageManager to apt or dnf on Linux, or winget on Windows. Use a shared name or map names with PackageSpec. Present installs a missing package, Latest installs or upgrades without downgrading, and Absent removes it. Pass PackageLag to select from exact native versions. Use <a href="#ElevatedSession">ElevatedSession</a> when the manager requires root or Administrator privileges.', 'ChangeResult',
+{since:release,guide:'portable-packages',cli:'Packages.EnsurePackage'});
+operation('packages','Packages','Packages.EnsurePackages','Manage several packages with one desired state per target.',
+`var change = scope.EnsurePackages([
+    new PackageSpec(Name: "git", WinGet: "Git.Git"),
+    new PackageSpec(Name: "ripgrep", WinGet: "BurntSushi.ripgrep.MSVC")
+]);`,
+'Pass names or PackageSpec mappings and one shared state. Every package needs a valid name for the target\'s configured package manager. Use exact WinGet IDs. Offline validation checks the manager and names before plan probes the target.', 'ChangeResult',
+{since:release,guide:'portable-packages',cli:'Packages.EnsurePackages'});
 operation('packages','Apt','EnsureAptPackage','Install, pin, update or remove one APT package.',
 `scope.EnsureAptPackage("nginx", AptPackageState.Latest);`,
-'Present accepts any installed version unless you set version. Latest uses the cached APT candidate and can downgrade a package. Absent removes the package. Plan leaves the cache unchanged.');
+'Present accepts any installed version unless you set version. Latest uses the cached APT candidate and can downgrade a package. UpgradeOnly installs a missing package or upgrades when the candidate is newer. Absent removes the package. Plan leaves the cache unchanged.');
 operation('packages','Apt','EnsureAptPackages','Manage several packages in one APT transaction.',
 `scope.EnsureAptPackages(["curl", "ca-certificates"],
     updateCache: true);`,
@@ -548,12 +584,22 @@ scope.EnsureDnfPackages(new Dictionary<string, string>
     ["example-libs"] = "2.4.0-3.el9"
 });`,
 'Pass a list with one desired state, or a dictionary of exact versions. On a changed apply, Gantry resolves concrete RPMs before one transaction and verifies the requested state afterward.', 'ChangeResult', {guide:'dnf'});
+operation('packages','Dnf','ReadDnfRebootRequired','Check whether DNF recommends a reboot.',
+`var pending = scope.ReadDnfRebootRequired();
+scope.Reboot(ifChanged: [pending]);`,
+'Requires the needs-restarting plugin. DNF 5 uses cached metadata from enabled repositories. The probe reports the recommendation, and the Reboot step acts on it outside a named session.', 'ChangeResult', {since:release,guide:'dnf'});
 operation('packages','Windows','EnsurePackage','Install a machine-wide MSI or EXE package.',
 `scope.EnsurePackage(new WindowsInstaller(@"C:\\Installers\\app.msi")
 {
     ProductCode = "{C8FBEA5B-CF27-4DE9-A522-D36A41B9902B}"
 });`,
-'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.');
+'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.', 'ChangeResult', {guide:'portable-packages',cli:'Windows.EnsurePackage'});
+operation('packages','Windows','EnsureWinGetPackage','Install, pin, upgrade or remove a WinGet package.',
+`scope.EnsureWinGetPackage("7zip.7zip", WinGetPackageState.Latest);`,
+'Use an exact ID from the winget source. Present accepts an optional exact version. WinGet can install that version or use a supported upgrade. A downgrade requires manual intervention.', 'ChangeResult', {since:release,guide:'winget'});
+operation('packages','Windows','EnsureWinGetPackages','Manage a list of WinGet packages with one desired state.',
+`scope.EnsureWinGetPackages(["7zip.7zip", "Git.Git"]);`,
+'Use exact IDs from the winget source. WinGet applies package changes individually and Gantry verifies the requested state afterward.', 'ChangeResult', {since:release,guide:'winget'});
 operation('packages','Windows','EnsureWindowsFeature','Install or remove a Windows feature.',
 `scope.EnsureWindowsFeature(new WindowsFeature("Web-Server")
 {
@@ -566,7 +612,11 @@ operation('accounts','Linux','EnsureLinuxGroup','Create or remove a Linux group.
 operation('accounts','Linux','EnsureLinuxUser','Manage a Linux account and its group membership.',
 `scope.EnsureLinuxUser("reporter", primaryGroup: "reporting",
     home: "/home/reporter", createHome: true);`,
-'Gantry leaves unspecified settings alone on existing accounts. A supplementary group list replaces current membership. Changing the home path leaves existing files in place.');
+'Gantry leaves unspecified settings alone on existing accounts. A supplementary group list replaces current membership. Use <a href="#EnsureLinuxGroupMember">EnsureLinuxGroupMember</a> to manage membership in one group. Changing the home path leaves existing files in place.');
+operation('accounts','Linux','EnsureLinuxGroupMember','Add or remove one local user in an existing local group.',
+`scope.EnsureLinuxGroupMember("reporting", "reporter");`,
+'Both the user and group must exist locally. The default Present state adds the user while preserving other memberships. Pass LinuxResourceState.Absent to remove a supplementary membership. A primary group satisfies Present and cannot be removed by this operation. Changes require gpasswd from shadow-utils and sufficient privileges.', 'ChangeResult',
+{since:release,guide:'elevation',cli:'EnsureLinuxGroupMember'});
 operation('accounts','Linux','EnsureAuthorizedKeys','Manage SSH public keys for a user.',
 `scope.EnsureAuthorizedKeys("reporter", "reporting",
     "/home/reporter", publicKeys, exclusive: false);`,
@@ -587,12 +637,12 @@ operation('containers','Docker','EnsureComposeStack','Manage a Docker Compose pr
     projectName: "myapp", wait: true,
     waitTimeout: TimeSpan.FromMinutes(2));`,
 'Install Docker with the Compose v2 plugin on the target. Running is the default. Stopped keeps containers, while Absent removes the stack. Pass recreateOnChange to recreate containers after a managed configuration change.');
-operation('commands','Core','ElevatedSession','Run a named Linux shell and its operations with verified root privileges.',
+operation('commands','Core','ElevatedSession','Run a named session with verified root or Administrator privileges.',
 `scope.ElevatedSession("Configure system files", root =>
 {
     root.WriteFile(root.Platform.Linux("/etc/demo.conf"), "enabled=true\\n"u8.ToArray());
 });`,
-'Gantry opens and verifies a separate elevated connection in plan and apply, then closes it when the block ends. Default SSH uses passwordless sudo for a non-root login.', 'void', {platforms:['Linux'],guide:'elevation'});
+'Gantry verifies elevation in a separate connection during plan and apply. Linux SSH uses sudo for a non-root login. The Windows session account needs existing Administrator elevation.', 'void', {guide:'elevation',context:'This example runs in a Linux scope. ElevatedSession also supports Windows scopes.'});
 operation('commands','Core','RunAsSession','Run a named Linux shell and its operations as a specific account.',
 `graph.RunAsSession("Configure app", "appuser", session =>
 {
@@ -703,7 +753,7 @@ return await GantryHost.CreateBuilder(args)
 {package:'Gantry.Secrets.Passbolt',hostGuide:'passbolt'});
 const recipes = {
   'reload-nginx': {
-    name:'Reload Nginx after a configuration change', module:'Core', platform:'Linux', since:release,
+    name:'Reload Nginx after a configuration change', module:'Core', platform:'Linux', since:'v0.5.0',
     summary:'Use a file change to trigger a systemd reload.',
     setup:'Start with an installed Nginx service whose main configuration includes /etc/nginx/conf.d/*.conf in its http block. Review the directive for conflicts before applying it.',
     example:`var config = scope.WriteFile(
@@ -718,7 +768,7 @@ scope.ServiceEnsure(
     related:['WriteFile','ServiceEnsure']
   },
   'upgrade-apt': {
-    name:'Upgrade an APT host', module:'Apt', platform:'Linux', since:release,
+    name:'Upgrade an APT host', module:'Apt', platform:'Linux', since:'v0.5.0',
     summary:'Reboot only when the target has a reboot marker.',
     setup:'Use a Debian or Ubuntu target with package management privileges. Refresh the APT indexes before this run. Schedule a maintenance window for a possible reboot.',
     example:`scope.EnsureAptSystemUpgrade(updateCache: false);
@@ -744,14 +794,16 @@ scope.Reboot(ifChanged: [required]);`,
   }
 };
 const releaseGuides = {
-  upgrade:['Upgrade from v0.4.0','migration',`Update the standalone CLI and host packages to ${release}, then adapt deployment scripts.`],
+  upgrade:[`Upgrade from ${previousRelease}`,'migration',`Update the standalone CLI and host packages to ${release}.`],
   discovery:['CLI discovery','terminal','Look up modules, operation signatures, schemas and shell completion.'],
   diagnostics:['Inventory and connection diagnostics','server','Inspect YAML inventory, check controller prerequisites and test target connections.'],
-  selectors:['Target selectors','layers','Use intersections and exclusions to run canaries before the remaining hosts.'],
-  dnf:['Manage RPM packages with DNF','box','Install, pin, upgrade or remove RPM packages with DNF 4 and DNF5.'],
+  selectors:['Target selectors','layers','Select hosts by group or operating system and run canaries before the remaining hosts.'],
+  'portable-packages':['Portable packages','box','Manage packages across APT, DNF and WinGet with one pipeline.'],
+  winget:['Manage Windows packages with WinGet','box','Prepare the session account and manage packages by their exact WinGet IDs.'],
+  dnf:['Manage RPM packages with DNF','box','Manage RPM packages and check reboot recommendations with DNF 4 and DNF 5.'],
   facts:['Host facts','server','Read the target architecture, memory and operating system as typed values.'],
   rendering:['Render configuration','folder','Render with C#, Liquid or Jinja2 and pass the result to WriteFile.'],
-  elevation:['Scoped Linux identity','users','Run a named session as root or as a specific Linux account.'],
+  elevation:['Scoped elevation and Linux identity','users','Run a named session as root, as Administrator or as a specific Linux account.'],
   review:['Review and approve deployments','check','Confirm an interactive apply or require approval in CI.'],
   history:['Execution history','book','Write sanitized plan and apply records to local files or HTTPS log endpoints.'],
   performance:['Performance and scaling','layers','Tune connection and step concurrency and see when Gantry reuses connections.'],
@@ -795,7 +847,7 @@ function home() {
       </div>
       <div class="home-illustration">${$('#drawing').innerHTML}</div>
     </div>
-    <div class="version-note"><strong>Gantry ${release}.</strong> <a href="#upgrade">Upgrade from v0.4.0</a> for the new CLI syntax and apply confirmation.</div>
+    <div class="version-note"><strong>Gantry ${release}.</strong> <a href="#upgrade">Upgrade from ${previousRelease}</a> or see how to <a href="#portable-packages">manage packages across Linux and Windows</a>.</div>
     <section class="home-guides" aria-labelledby="guides-heading">
       <h2 id="guides-heading">Guides</h2>
       <div class="guide-grid">${cards}</div>
@@ -956,13 +1008,14 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
         ['File publication','GNU coreutils, Bash and flock','NTFS'],
         ['Services','systemd','Windows services, without reload'],
         ['APT','Debian or Ubuntu','Unsupported'],
-        ['DNF','DNF 4 or DNF5 and RPM','Unsupported'],
+        ['DNF','DNF 4 or DNF 5 and RPM','Unsupported'],
         ['Accounts and jobs','Linux account tools, cron or systemd','Unsupported'],
         ['Windows packages and features','Unsupported','MSI or EXE, Server Manager or DISM'],
+        ['Portable packages','APT or DNF selected in inventory','WinGet 1.30 or later with App Installer and a prepared source'],
         ['Compose','Compose v2','Compose v2']
       ])}
       <h2>Select a target path</h2><p>Use a platform profile to supply both values for a mixed scope. A Linux-only profile requires a scope that selects Linux targets.</p>
-      ${code(byName('EnsureDirectory').example)}${guideLinks('recipes')}`,
+      ${code(byName('EnsureDirectory').example)}${guideLinks('selectors','portable-packages','recipes')}`,
     recipes: () => `<p>Each recipe runs inside a target scope. Select a group with the required operating system and permissions.</p>${links(Object.entries(recipes).map(([id,r])=>[id,r.name,'recipe',[r.since,r.platform,r.summary].filter(Boolean).join(' · ')]))}`,
     migration: () => `<h2>Map the playbook</h2><p>Start with a play that manages a single service. Keep the existing Ansible tasks paused on your test host while Gantry manages the same files.</p>
       ${table(['Ansible','Gantry'],[['Playbook','A named C# pipeline'],['Inventory and host_vars','Project environment targets and variables'],['hosts: web','A scope with <code>new GroupSelector("web")</code>'],['Role','A reusable C# module'],['copy','<a href="#WriteFile">WriteFile</a> for known content'],['notify and a handler','A change reference passed to <a href="#ServiceEnsure">ServiceEnsure</a>']])}
@@ -991,23 +1044,25 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>For a project-based host, replace <code>MyPipelines.csproj</code> with the host project path. If your solution manages package versions centrally, update <code>Directory.Packages.props</code>.</p>
       ${shell(`dotnet add MyPipelines.csproj package Gantry.Host --version ${version}`)}
       <p>Update other Gantry package pins you use, including modules, transports, secret providers and <code>Gantry.Testing</code>, to ${version} in the files that declare them.</p>
-      <h2>Update CLI scripts</h2>
+      <h2>Update scripts written for v0.4.0</h2>
+      <p>Gantry v0.5.0 introduced the command forms and interactive apply prompt below.</p>
       ${table(['v0.4.0',release],[
         ['<code>gantry new project web</code>','<code>gantry add project web</code>'],
         ['<code>gantry new module provision</code>','<code>gantry add module provision</code>'],
         ['<code>gantry add Gantry.Modules.Apt</code>',`<code>gantry add package Gantry.Modules.Apt --version ${version}</code>`]
       ])}
-      <p>Interactive <code>apply</code> now prompts after the preflight. For CI and other noninteractive or JSON runs, pass <code>--yes</code> after approval. Keep <code>--env</code> explicit for protected environments. See <a href="#review">Review and approve deployments</a>.</p>
+      <p>Interactive <code>apply</code> prompts after the preflight. For CI and other noninteractive or JSON runs, pass <code>--yes</code> after approval. Keep <code>--env</code> explicit for protected environments. See <a href="#review">Review and approve deployments</a>.</p>
       <h2>Verify your existing solution</h2>
       <p>New projects select their project group. New dev and prod starter environments set <code>defaultElevate: false</code>. Review your existing selectors and elevation settings before adopting those defaults.</p>
       ${shell('gantry check --all')}
       <p>Run the check and your in-memory tests after restoring packages. Review a new plan for the intended environment and targets before applying.</p>
-      ${guideLinks('testing','templates')}`,
+      ${guideLinks('portable-packages','selectors','testing','templates')}`,
     discovery: () => `<h2>Find an operation</h2>
       <p>These commands read the CLI's bundled metadata. Run them in any directory without a solution, module packages, credentials, or target access.</p>
       ${shell(`gantry modules
 gantry docs WriteFile
 gantry docs Dnf.EnsureDnfPackage
+gantry docs Packages.EnsurePackage
 gantry docs Facts.OsVersion
 gantry capabilities --json`)}
       <p><code>modules</code> lists packages and their operations. <code>docs</code> shows C# overloads, examples, plan behavior and what happens on repeat runs. Names are case-insensitive. Qualify an operation by module, namespace, or declaring type if needed. <code>capabilities</code> reports supported platforms, transports, secret provider kinds, and shell and schema names. Check your solution's package references and host registrations to see which capabilities it uses.</p>
@@ -1083,9 +1138,59 @@ static void EnsureNginx(ScopeBuilder scope) =>
       <p>A nested scope can select hosts beyond its parent and run once per parent cohort. Include the parent's selector in the intersection or exclusion if the nested work belongs only on those hosts. <code>ScopeOutput</code> and <code>ScopeOutputs</code> resolve producers against the full inventory and require the target filter to include every producer.</p>
       ${shell('gantry show web-rollout --env prod --target web-02')}
       <p>After registering <code>web-rollout</code>, this displays <code>web-02</code> in the remaining web hosts scope. The exclusion remains valid because the canary group exists in the full inventory.</p>
-      ${guideLinks('inventory','diagnostics')}`,
+      <h2>Select or branch by operating system</h2>
+      <p>Use <code>OsSelector</code> with the inventory OS to limit a scope. Use <a href="#WhenOs"><code>WhenOs</code></a> to branch within a mixed scope. Supply at least one branch. Targets with an omitted branch skip the block.</p>
+      ${code(`using Gantry.Core.Dsl;
+using Gantry.Core.Ir;
+using Gantry.Core.Model;
+
+pipeline.Scope(new IntersectSelector(new GroupSelector("web"), new OsSelector(TargetOs.Linux)),
+    linux => linux.ReadExec(new ShellCommand("uname -s")), optional: true);
+
+pipeline.Scope(new GroupSelector("web"), scope => scope.WhenOs(
+    linux: linux => linux.ReadExec(linux.Platform.Linux(new ShellCommand("uname -s"))),
+    windows: windows => windows.ReadExec(windows.Platform.Windows(
+        new ShellCommand("[Environment]::OSVersion.VersionString")))));`)}
+      <p><code>gantry check</code> validates each <code>WhenOs</code> branch against the targets with its inventory OS. Use <a href="#ReconcileByTarget"><code>ReconcileByTarget</code></a> to select a reconcile variant using inventory. Use <code>packageManager</code> to select a package provider and <a href="#Facts.Distribution">Facts.Distribution</a> to read the running Linux distribution.</p>
+      ${guideLinks('inventory','diagnostics','portable-packages')}`,
+    'portable-packages': () => `<h2>Set the package manager per target</h2>
+      ${shell(`gantry add package Gantry.Modules.Packages --version ${version}`)}
+      <p>Set <code>packageManager: apt</code> or <code>packageManager: dnf</code> on Linux targets and <code>packageManager: winget</code> on Windows targets. Put the policy on the target record. A per-host YAML file needs the target <code>id</code> alongside <code>packageManager</code>.</p>
+      <p>Place targets with different package managers in the same group to run the same package steps. <code>gantry check &lt;pipeline&gt;</code> validates the policy and package mapping for targets that reach each step without connecting. <code>gantry show &lt;pipeline&gt;</code> lists each target's effective manager, and <code>gantry check &lt;pipeline&gt; --explain</code> traces the inventory source.</p>
+      <h2>Use a shared package step</h2>
+      ${code(`using Gantry.Core.Dsl;
+using Gantry.Modules.Packages;
+
+// Inside a scope that selects the package targets.
+scope.ElevatedSession("Manage packages", admin =>
+{
+    admin.EnsurePackage(new PackageSpec(Name: "git", WinGet: "Git.Git"),
+        PackageState.Latest);
+});`)}
+      <p><code>PackageSpec</code> accepts a common <code>Name</code> and overrides for <code>Apt</code>, <code>Dnf</code> and <code>WinGet</code>. Use exact WinGet IDs. <a href="#Packages.EnsurePackages"><code>EnsurePackages</code></a> applies one state to a list of names or specs. <code>Present</code> installs missing packages, <code>Latest</code> installs or upgrades without downgrading, and <code>Absent</code> removes packages. DNF removes all installed architectures of a package requested as <code>Absent</code>.</p>
+      <p>Use <a href="#ElevatedSession">ElevatedSession</a> for steps that need root or Administrator privileges. On Windows, the session account needs existing Administrator elevation.</p>
+      <h2>Select a version by rank or age</h2>
+      <p>Pass <code>PackageLag</code> to <a href="#Packages.EnsurePackage"><code>EnsurePackage</code></a> with a newest-first list of exact native versions for each manager in scope. Use <code>VersionsBehind</code> to start at a rank and <code>MinimumAge</code> to select the first old enough release. Age selection needs UTC publication dates. Use the same explicit <code>AsOfUtc</code> for separate plan and apply runs to keep the selection fixed.</p>
+      <p>The selected version must be installable when a change is needed. APT and DNF pins can downgrade a package. WinGet pins require a fresh install or a supported upgrade. Review the selected versions in the plan before applying.</p>
+      <p>See the <a href="${github}/blob/${release}/docs/packages.md">package guide on GitHub</a> for inventory and version policy examples.</p>
+      ${guideLinks('selectors','winget','dnf')}`,
+    winget: () => `<h2>Prepare the Windows session account</h2>
+      <p>Register App Installer and initialize the <code>winget</code> source for the account Gantry uses over SSH or WinRM. Use WinGet 1.30 or later for <code>--output-locale en-US</code>. Gantry checks PATH, then looks for the account's WindowsApps alias under LocalApplicationData.</p>
+      <p>Set the account's effective <code>source.autoUpdateIntervalInMinutes</code> to <code>0</code> and prepare any required source or package agreements before running Gantry. Gantry runs WinGet without interaction. The session needs the permissions required by the package installer or uninstaller.</p>
+      <p>For WinRM, set <code>LoadUserProfile = true</code> on the registered <code>WinRmTargetTransport</code> so WinGet can access the account's App Installer files. See the <a href="${github}/blob/${release}/docs/winget-feasibility.md#fixture-prerequisites">WinRM transport example</a>.</p>
+      <h2>Manage exact WinGet IDs</h2>
+      ${shell(`gantry add package Gantry.Modules.Windows --version ${version}`)}
+      ${code(`using Gantry.Modules.Windows;
+
+// Inside a Windows target scope.
+scope.EnsureWinGetPackage("BurntSushi.ripgrep.MSVC", version: "15.1.0");
+scope.EnsureWinGetPackages(["Git.Git", "Microsoft.PowerToys"], WinGetPackageState.Latest);`)}
+      <p>Use a version available in your source for an exact pin. A downgrade requires manual intervention. <code>Present</code> accepts any installed version, including <code>Unknown</code>, without a pin. <code>Latest</code> installs a missing package or upgrades an installed package when WinGet offers an upgrade. <code>Absent</code> removes the package if installed. For an installed package, <code>Absent</code>, <code>Latest</code>, and exact pins require WinGet to report a known installed version.</p>
+      <p>Plan reads package inventory. Apply runs the required changes and verifies the resulting state. Each WinGet install, upgrade, or uninstall invocation times out after 10 minutes. A separate installer or uninstaller process may continue running. Check the process and package state before retrying.</p>
+      ${links(['EnsureWinGetPackage','EnsureWinGetPackages'].map(name=>[name,name,'box',byName(name).summary]))}
+      ${guideLinks('portable-packages')}`,
     dnf: () => `<h2>Choose the package state</h2>
-      <p>Add <code>Gantry.Modules.Dnf</code> ${version} to the host and import that namespace. The Linux target needs <code>rpm</code> and DNF 4 or DNF5. Use a session with package management permissions for apply.</p>
+      <p>Add <code>Gantry.Modules.Dnf</code> ${version} to the host and import that namespace. The Linux target needs <code>rpm</code> and DNF 4 or DNF 5. Use a session with package management permissions for apply.</p>
       ${code(`using Gantry.Modules.Dnf;
 
 // Inside a Linux target scope.
@@ -1101,7 +1206,13 @@ scope.EnsureDnfPackage("example-agent", version: "1:2.4.0-3.el9");`)}
       <p>Supply literal binary RPM names. New installs resolve native or <code>noarch</code> packages and prefer native. Use native or <code>noarch</code> packages for exact versions and upgrades. Manage groups, module streams, file or URL installs, virtual provides and foreign architecture pins separately.</p>
       <h2>Plan against cached metadata</h2>
       <p>Plan reads the RPM database and uses DNF <code>--cacheonly</code> for <code>Latest</code>. Refresh stale or missing metadata through your normal DNF workflow. Apply probes again and, if needed, resolves concrete RPMs before one transaction using the configured repositories and signing policy. Gantry reports changes to the requested RPM identities and verifies their state afterward. Pass the <code>nginx</code> result to <code>restartOnChange: [nginx]</code> to act on a package change.</p>
-      ${links(['EnsureDnfPackage','EnsureDnfPackages'].map(name=>[name,name,'box',byName(name).summary]))}`,
+      <h2>Check whether to reboot</h2>
+      ${code(byName('ReadDnfRebootRequired').example)}
+      <p>The probe needs RPM-packaged DNF, the <code>needs-restarting</code> plugin and writable scratch space under <code>/var/tmp</code>. A root session uses <code>runuser</code> to run the check as <code>nobody</code>. Keep the reboot step outside a named session.</p>
+      <p>DNF 4 checks the installed RPM database with repositories disabled. DNF 5 uses cached advisory metadata from enabled repositories and runs without writing the reboot marker. The DNF 5 probe fails when all repositories are disabled or required metadata is missing. Populate the cache separately. A stale cache can omit newer advisories.</p>
+      ${shell('sudo dnf5 --refresh --setopt=optional_metadata_types=filelists,updateinfo makecache')}
+      ${links(['EnsureDnfPackage','EnsureDnfPackages','ReadDnfRebootRequired'].map(name=>[name,name,'box',byName(name).summary]))}
+      ${guideLinks('portable-packages')}`,
     facts: () => `<h2>Check requirements against the running host</h2>
       <p>Facts come from the target OS. Use them with <code>Compute</code>, <code>Assert</code>, or <code>When</code> when inventory values alone cannot answer a question.</p>
       ${code(`using System.Runtime.InteropServices;
@@ -1160,7 +1271,9 @@ scope.WriteFile(scope.Platform.Linux("/etc/app/config.json"), content,
 }, init: session => session.ReadExec(new ShellCommand("id -un")));`)}
       <p><a href="#RunAsSession">RunAsSession</a> uses the existing SSH login and starts shells through <code>sudo -n -u appuser --</code> with the default transport. The account must already exist and have permission to change the destination. Gantry verifies the effective username and user ID before operating. Use Linux SSH or a transport with explicit run-as support.</p>
       <p>Both blocks close their scoped connection and resume the previous session when they end. The optional <code>shell</code>, <code>init</code>, and <code>onFailure</code> control shell type, setup and recovery within that identity. <code>show</code> lists <code>elevatedSession</code> or <code>runAsSession</code> with <code>runAsUser</code> for the named account.</p>
-      <p>Keep reboots outside these sessions. Validation rejects Windows, nested scopes beyond the enclosing cohort, explicit service stop and restore operations, and service ensures that stop a service or change its systemd user or working directory.</p>
+      <h2>Use existing Administrator elevation on Windows</h2>
+      <p>On Windows, <code>ElevatedSession</code> opens an isolated session and verifies the account's existing Administrator elevation. The block fails if the session lacks elevation. <code>RunAsSession</code> requires Linux.</p>
+      <p>Keep reboots outside these sessions. Validation rejects nested scopes beyond the enclosing cohort, explicit service stop and restore operations, and service ensures that stop a service or change its systemd user or working directory.</p>
       ${guideLinks('diagnostics','selectors')}`,
     review: () => `<h2>Interactive apply confirmation</h2>
       ${shell('gantry apply deploy --env prod --target web-01')}
@@ -1267,6 +1380,7 @@ function detail(item) {
     ${code(item.example)}
     <h2>${isRecipe?'Verify the result':'Usage'}</h2><p>${item.usage || item.verify}</p>
     ${item.result && item.result!=='void'?`<p>This example returns <code>${item.returnType || 'ValueRef'}&lt;${escapeText(item.result)}&gt;</code>.</p>`:''}
+    ${item.cli?shell(`gantry docs ${item.cli}`):''}
     ${item.hostGuide?`<p>See the <a href="${github}/blob/${release}/docs/${item.hostGuide}.md">${item.module} configuration guide on GitHub</a> for settings and credential setup.</p>`:''}
     ${item.guide?guideLinks(item.guide):''}
     ${related.length?`<h2>Related operations</h2>${links(related.map(op=>[op.name,op.name,groups[op.group][1],op.summary]))}`:guideLinks('compatibility')}
@@ -1279,7 +1393,8 @@ const query = $('#query');
 const sectionIds = Object.keys(groups);
 const match = (text,q) => q.toLowerCase().trim().split(/\s+/).every(word => text.toLowerCase().includes(word));
 const modulePackage = item => item.package || (item.module==='Core' ? '' : 'Gantry.Modules.'+item.module);
-const keywords = op => [op.name,op.summary,op.module,modulePackage(op),op.module+'.'+op.name,
+const keywords = op => [op.name,op.summary,op.module,modulePackage(op),
+  op.name.startsWith(op.module+'.') ? '' : op.module+'.'+op.name,
   op.platforms.join(' '),groups[op.group][0],op.usage,op.example,op.since].join(' ');
 let lastSearch = '', lastPlatform = '';
 function filter() {
@@ -1345,7 +1460,7 @@ function navigate({restore=false,moveFocus=true}={}) {
   else if(op || recipe) main.innerHTML = detail(op || recipe);
   else if(page==='operations') reference(restore);
   else main.innerHTML = guide(page);
-  main.insertAdjacentHTML('beforeend', `<footer style="margin-top:32px;padding:18px 0;border-top:1px solid var(--line);font-size:13px;color:var(--dim)"><a style="text-decoration:underline" href="#quickstart">Gantry ${release}</a> · <a style="text-decoration:underline" href="#upgrade">Upgrade from v0.4.0</a></footer>`);
+  main.insertAdjacentHTML('beforeend', `<footer style="margin-top:32px;padding:18px 0;border-top:1px solid var(--line);font-size:13px;color:var(--dim)"><a style="text-decoration:underline" href="#quickstart">Gantry ${release}</a> · <a style="text-decoration:underline" href="#upgrade">Upgrade from ${previousRelease}</a></footer>`);
   document.title = `${$('h1').textContent} | Gantry ${release} Docs`;
   if(moveFocus) main.focus({preventScroll:true});
   if(category && !op && $('#group-'+category)) $('#group-'+category).scrollIntoView();

@@ -44,6 +44,20 @@ public abstract partial class StepBuilder
         Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
         Func<TState, IValueReader, ShellCommand> apply,
         IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
+        Func<CommandResult, ChangeResult>? result = null) =>
+        Reconcile(kind, name, null, probe, decide, apply, dependencies, redacted, result);
+
+    /// <summary>Probes target state and conditionally reconciles it with a shell command.</summary>
+    /// <remarks>
+    /// Supply static, public display text in <paramref name="planDetails"/> to show it in the plan even when
+    /// the probe is deferred. The text must contain no sensitive data or control characters.
+    /// Redaction and probe secret bindings suppress the details.
+    /// </remarks>
+    public ValueRef<ChangeResult> Reconcile<TState>(
+        string kind, string name, string? planDetails, PlatformProfile<ShellCommand> probe,
+        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
+        Func<TState, IValueReader, ShellCommand> apply,
+        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
         Func<CommandResult, ChangeResult>? result = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
@@ -51,9 +65,13 @@ public abstract partial class StepBuilder
         ArgumentNullException.ThrowIfNull(probe);
         ArgumentNullException.ThrowIfNull(decide);
         ArgumentNullException.ThrowIfNull(apply);
+        if (planDetails?.Any(char.IsControl) == true)
+            throw new ArgumentException("Reconcile plan details must not contain control characters.", nameof(planDetails));
+
         return AddOutput<ChangeResult>(name, name,
             output => new ReconcileNode<TState>(output.Name, kind, probe, decide, apply,
-                dependencies?.ToImmutableArray() ?? [], output) { Redacted = redacted, Result = result });
+                dependencies?.ToImmutableArray() ?? [], output)
+            { Redacted = redacted, Result = result, PlanDetails = planDetails });
     }
 
     /// <summary>Reconciles state with the same read-only probe on all platforms.</summary>

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Portable declarative package management for Gantry using APT, DNF, and WinGet.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
+    <ProjectReference Include="../Gantry.Modules.Apt/Gantry.Modules.Apt.csproj" />
+    <ProjectReference Include="../Gantry.Modules.Dnf/Gantry.Modules.Dnf.csproj" />
+    <ProjectReference Include="../Gantry.Modules.Windows/Gantry.Modules.Windows.csproj" />
+  </ItemGroup>
+</Project>

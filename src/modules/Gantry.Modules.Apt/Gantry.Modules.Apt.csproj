@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
+    <InternalsVisibleTo Include="Gantry.Modules.Packages" />
   </ItemGroup>
 </Project>

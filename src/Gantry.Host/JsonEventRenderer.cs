@@ -38,6 +38,7 @@ public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEv
         value.Summary,
         value.Diff,
         value.ReconcileKind,
+        value.ReconcileDetails,
         value.Changed
     });
 
