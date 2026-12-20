@@ -58,8 +58,11 @@ internal static class PipelineInspectionDetails
                     break;
                 case WriteFileNode write:
                     AddFileWrite(fields, write.Path, write.Access, write.Backup, write.ValidateCommand is not null);
-                    if (write.Content is Operand<ReadOnlyMemory<byte>>.Reference)
+                    if (write.Content is Operand<ReadOnlyMemory<byte>>.Reference reference)
+                    {
                         fields.Add("contentSource", Unresolved);
+                        fields.AddReferences("dependencies", [reference.Value]);
+                    }
                     break;
                 case TransformFileNode transform:
                     AddFileWrite(fields, transform.Path, transform.Access, transform.Backup, transform.ValidateCommand is not null);
@@ -131,6 +134,12 @@ internal static class PipelineInspectionDetails
     private static void AddVariants(DetailFields fields, ReconcileByTargetNode node, IReadOnlyList<TargetHost> hosts,
         ReconcileSelections? reconciles)
     {
+        if (reconciles is not null && hosts.Count == 0)
+        {
+            fields.Add("variantSelection", "none");
+            return;
+        }
+
         var selected = hosts.ToLookup(host => reconciles?.GetKey(node, host.Id));
         var hasSelections = selected.Any(group => group.Key is not null);
         var singleSelection = hasSelections && selected.Count == 1;
@@ -158,7 +167,7 @@ internal static class PipelineInspectionDetails
             fields.Add("probe", Unresolved, prefix);
         else if (reconcile.InspectionDetails is { } declared)
             foreach (var (key, value) in declared.OrderBy(pair => pair.Key, StringComparer.Ordinal))
-                fields.Add(key, value, prefix);
+                fields.Add(key, value, prefix, redactKey: true);
     }
 
     private static void AddFileWrite(DetailFields fields, PlatformProfile<string> path,
@@ -192,14 +201,22 @@ internal static class PipelineInspectionDetails
 
         public IReadOnlyDictionary<string, string>? Snapshot() => _values.Count == 0 ? null : new ReadOnlyDictionary<string, string>(_values);
 
-        public void Add(string key, string? value, string prefix = "")
+        public void Add(string key, string? value, string prefix = "", bool redactKey = false)
         {
             if (string.IsNullOrWhiteSpace(key) || key.Any(char.IsControl) || value is null || value.Any(char.IsControl))
                 return;
 
-            var redactedKey = JsonNamingPolicy.CamelCase.ConvertName(redaction.RedactText(key));
-            var displayKey = prefix.Length == 0 ? redactedKey : prefix + char.ToUpperInvariant(redactedKey[0]) + redactedKey[1..];
-            _values.TryAdd(redaction.RedactText(displayKey), redaction.RedactText(value));
+            var displayKey = JsonNamingPolicy.CamelCase.ConvertName(redactKey ? redaction.RedactText(key) : key);
+            if (prefix.Length != 0)
+                displayKey = char.ToUpperInvariant(displayKey[0]) + displayKey[1..];
+            if (redactKey)
+            {
+                var redactedKey = redaction.RedactText(displayKey);
+                // Mask metadata that completes a secret across the generated prefix boundary.
+                displayKey = prefix.Length != 0 && redaction.RedactText(prefix + displayKey) != redaction.RedactText(prefix) + redactedKey
+                    ? "[REDACTED]" : redactedKey;
+            }
+            _values.TryAdd(prefix + displayKey, redaction.RedactText(value));
         }
 
         public void AddReferences(string key, IEnumerable<ValueRef> references, string prefix = "") =>

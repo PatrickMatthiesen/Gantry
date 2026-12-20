@@ -90,11 +90,70 @@ public sealed class PipelineInspectionDetailsTests
             Assert.Equal("linux-apt-1, linux-apt-2", details["targets"]);
             Assert.DoesNotContain("fixture-rpm", details.Values);
         }
+    }
 
-        static TargetHost Target(string id, string manager) => new(id, $"{id}.example.test", TargetOs.Linux)
+    [Fact]
+    public void ValidatedDetailsKeepBothPackageVariantsWhenNumericInventoryValuesAreRedacted()
+    {
+        var pipeline = PipelineBuilder.Build("Packages", steps =>
         {
-            PackageManager = manager
+            steps.EnsurePackage(new PackageSpec("fixture-web", Apt: "fixture-deb", Dnf: "fixture-rpm"));
+            steps.Reconcile<int>("fixture", "Custom details", null,
+                new Dictionary<string, string> { ["fixture-key-1"] = "fixture-value-2" },
+                steps.Platform.Linux(new ShellCommand("probe")), (_, _) => throw Callback(), (_, _) => throw Callback());
+        });
+        var apt = Target("linux-apt", "apt") with { Variables = new Dictionary<string, object?> { ["rank"] = 1 } };
+        var dnf = Target("linux-dnf", "dnf") with { Variables = new Dictionary<string, object?> { ["rank"] = 2 } };
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [apt, dnf] })
+        {
+            RedactConfigurationValues = true
         };
+
+        var (check, inspection) = new PipelineChecker().CheckAndInspect(request, includeDetails: true);
+
+        Assert.True(check.Succeeded);
+        Assert.NotNull(inspection);
+        var variants = inspection.Tree[0].Details!;
+        Assert.Equal("apt", variants["variant1Name"]);
+        Assert.Equal("fixture-deb", variants["variant1Packages"]);
+        Assert.Equal("linux-apt", variants["variant1Targets"]);
+        Assert.Equal("dnf", variants["variant2Name"]);
+        Assert.Equal("fixture-rpm", variants["variant2Packages"]);
+        Assert.Equal("linux-dnf", variants["variant2Targets"]);
+        var custom = inspection.Tree[1].Details!;
+        Assert.Equal("fixture-value-[REDACTED]", custom["fixture-key-[REDACTED]"]);
+        Assert.DoesNotContain("fixture-key-1", custom.Keys);
+    }
+
+    [Fact]
+    public void ValidatedDetailsShowNoVariantsForAFilteredOutScope()
+    {
+        var pipeline = PipelineBuilder.Build("Packages", steps =>
+        {
+            steps.Scope(new HostSelector("linux-apt"), scope =>
+                scope.EnsurePackage(new PackageSpec("fixture-web", Apt: "fixture-deb", Dnf: "fixture-rpm")));
+            steps.Scope(new HostSelector("linux-dnf"), scope => scope.Assert(true));
+        });
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [Target("linux-apt", "apt"), Target("linux-dnf", "dnf")]
+        }) { TargetFilter = "linux-dnf" };
+
+        var (check, inspection) = new PipelineChecker().CheckAndInspect(request, includeDetails: true);
+
+        Assert.True(check.Succeeded);
+        Assert.NotNull(inspection);
+        var scope = inspection.Tree[0];
+        Assert.Empty(scope.TargetIds!);
+        var details = Assert.Single(scope.Body!).Details!;
+        Assert.Equal("none", details["variantSelection"]);
+        Assert.Single(details);
+
+        var declarations = PipelineInspector.InspectDetailed(request);
+        var declared = Assert.Single(declarations.Tree[0].Body!).Details!;
+        Assert.Equal("unresolved", declared["variantSelection"]);
+        Assert.Equal("fixture-deb", declared["variant1Packages"]);
+        Assert.Equal("fixture-rpm", declared["variant2Packages"]);
     }
 
     [Fact]
@@ -132,6 +191,49 @@ public sealed class PipelineInspectionDetailsTests
         var serialized = JsonSerializer.Serialize(result);
         Assert.DoesNotContain("literal-file-payload", serialized);
         Assert.DoesNotContain("opaque-validator-payload", serialized);
+    }
+
+    [Theory]
+    [InlineData(true, "Render config")]
+    [InlineData(false, "Compute config")]
+    public void WriteFileDetailsShowRedactedContentProducerWithoutEvaluatingIt(bool renderBytes, string producer)
+    {
+        const string privateLiteral = "fixture-private-literal";
+        const string payload = "fixture-generated-file-body";
+        var invocations = 0;
+        var pipeline = PipelineBuilder.Build("Configuration", steps =>
+        {
+            var name = $"{producer} {privateLiteral}";
+            var content = renderBytes ? steps.RenderBytes(Produce, name) : steps.Compute(Produce, name);
+            steps.WriteFile(steps.Platform.Linux("/etc/fixture.conf"), content, name: "Publish config");
+        });
+        var target = Target("linux", "apt") with
+        {
+            Variables = new Dictionary<string, object?> { ["fixturePrivate"] = privateLiteral }
+        };
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test") { Targets = [target] })
+        {
+            RedactConfigurationValues = true
+        };
+
+        var (check, inspection) = new PipelineChecker().CheckAndInspect(request, includeDetails: true);
+
+        Assert.True(check.Succeeded);
+        Assert.NotNull(inspection);
+        Assert.Equal(0, invocations);
+        var details = inspection.Tree[1].Details!;
+        Assert.Equal("unresolved", details["contentSource"]);
+        Assert.Equal($"{producer} [REDACTED]", details["dependencies"]);
+        Assert.DoesNotContain("content", details.Keys);
+        var serialized = JsonSerializer.Serialize(inspection);
+        Assert.DoesNotContain(privateLiteral, serialized);
+        Assert.DoesNotContain(payload, serialized);
+
+        ReadOnlyMemory<byte> Produce()
+        {
+            invocations++;
+            return System.Text.Encoding.UTF8.GetBytes(payload);
+        }
     }
 
     [Fact]
@@ -241,6 +343,11 @@ public sealed class PipelineInspectionDetailsTests
     {
         Targets = [new TargetHost("linux", "linux.example.test", TargetOs.Linux)]
     });
+
+    private static TargetHost Target(string id, string manager) => new(id, $"{id}.example.test", TargetOs.Linux)
+    {
+        PackageManager = manager
+    };
 
     private static InvalidOperationException Callback() => new("Inspection invoked a callback.");
 
