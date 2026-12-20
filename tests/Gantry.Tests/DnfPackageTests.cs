@@ -200,31 +200,33 @@ public sealed class DnfPackageTests
     }
 
     [Fact]
-    public async Task ShellLatestUsesCacheForPlanAndInstallsOnlyNewerOrMissingRpms()
+    public async Task ShellLatestUsesCacheForPlanAndResolvesVersionsInOneTransaction()
     {
         if (!OperatingSystem.IsLinux())
             return;
 
         using var shell = new PackageShell(
             inventory: "jq\t(none)\t1\t1\tx86_64\nagent\t2\t3\t1\tx86_64\n",
-            available: "libc++.tools\t0\t4\t1\tnoarch\n",
+            available: "libc++.tools\t0\t4\t1\tnoarch\nplugin-2-1\t0\t5\t1\tx86_64\n",
             upgrades: "jq\t1\t2\t3\tx86_64\nother-jq-provider\t0\t3\t1\tx86_64\n",
-            after: "jq\t1\t2\t3\tx86_64\nagent\t2\t3\t1\tx86_64\nlibc++.tools\t0\t4\t1\tnoarch\n");
+            after: "jq\t1\t3\t1\tx86_64\nagent\t2\t3\t1\tx86_64\nlibc++.tools\t0\t4\t1\tnoarch\nplugin-2-1\t0\t5\t1\tx86_64\n");
         var pipeline = PipelineBuilder.Build("DNF", graph =>
-            graph.EnsureDnfPackages(["jq", "libc++.tools", "agent"], DnfPackageState.Latest));
+            graph.EnsureDnfPackages(["jq", "libc++.tools", "plugin-2-1", "agent"], DnfPackageState.Latest));
 
         var probe = await shell.RunAsync(Probe(pipeline));
         Assert.Equal(0, probe.ExitCode);
         Assert.Contains("upgrade\tjq\t1:2-3\tx86_64", probe.StandardOutput);
         Assert.DoesNotContain("other-jq-provider", probe.StandardOutput);
         Assert.Contains("--cacheonly repoquery", Assert.Single(shell.Commands));
-        Assert.Contains("--whatprovides=jq,libc++.tools,agent", Assert.Single(shell.Commands));
+        Assert.Contains("--whatprovides=jq,libc++.tools,plugin-2-1,agent", Assert.Single(shell.Commands));
         Assert.Contains("%{arch}\\n", Assert.Single(shell.Commands));
         Assert.True(Node(pipeline).Evaluate(probe, null!).Changed);
 
         var applied = await shell.RunAsync(ApplyScript(pipeline, probe));
         Assert.True(applied.ExitCode == 0, applied.StandardError);
-        Assert.Contains(" install jq-1:2-3.x86_64 libc++.tools-0:4-1.noarch", shell.Commands[3]);
+        Assert.Equal(5, shell.Commands.Length);
+        Assert.Equal("-y --best --setopt=obsoletes=False --setopt=multilib_policy=best install " +
+            "jq.x86_64 libc++.tools.noarch plugin[-]2[-]1.x86_64", shell.Commands[3]);
         Assert.Contains("--cacheonly repoquery", shell.Commands[4]);
         Assert.True(Node(pipeline).Result!(applied).Changed);
         Assert.False(Node(pipeline).Evaluate(await shell.RunAsync(Probe(pipeline)), null!).Changed);
@@ -275,22 +277,25 @@ public sealed class DnfPackageTests
     }
 
     [Theory]
-    [InlineData("other-provider\t0\t2\t1\tx86_64\n")]
-    [InlineData("jq\t0\t2\t1\ti686\n")]
-    [InlineData("jq\t0\t2\t1\tx86_64\nother\n")]
-    public async Task ShellRejectsUnavailableOrMalformedConcretePackageBeforeInstallingAny(string rows)
+    [InlineData(DnfPackageState.Present, "other-provider\t0\t2\t1\tx86_64\n")]
+    [InlineData(DnfPackageState.Present, "jq\t0\t2\t1\ti686\n")]
+    [InlineData(DnfPackageState.Present, "jq\t0\t2\t1\tx86_64\nother\n")]
+    [InlineData(DnfPackageState.Latest, "jq-2-1.x86_64\t0\t3\t1\tx86_64\njq\t0\t2\t1\tx86_64\n")]
+    public async Task ShellRejectsUnavailableOrMalformedConcretePackageBeforeInstallingAny(DnfPackageState state, string rows)
     {
         if (!OperatingSystem.IsLinux())
             return;
 
         using var shell = new PackageShell(available: "curl\t0\t1\t1\tx86_64\n" + rows);
-        var pipeline = PipelineBuilder.Build("DNF", graph => graph.EnsureDnfPackages(["curl", "jq"]));
+        var package = state == DnfPackageState.Latest ? "jq-2-1" : "jq";
+        var pipeline = PipelineBuilder.Build("DNF", graph => graph.EnsureDnfPackages(["curl", package], state));
 
         var probe = await shell.RunAsync(Probe(pipeline));
         var applied = await shell.RunAsync(ApplyScript(pipeline, probe));
 
         Assert.NotEqual(0, applied.ExitCode);
-        Assert.Contains("repoquery", Assert.Single(shell.Commands));
+        Assert.Equal(state == DnfPackageState.Latest ? 3 : 1, shell.Commands.Length);
+        Assert.All(shell.Commands, command => Assert.Contains("repoquery", command));
         Assert.NotEmpty(applied.StandardError);
     }
 
@@ -418,7 +423,7 @@ public sealed class DnfPackageTests
         private void WriteCommand(string name, string script)
         {
             var path = Path.Combine(_directory, name);
-            File.WriteAllText(path, "#!/bin/sh\n" + script + "\n");
+            File.WriteAllText(path, "#!/bin/sh\n" + script.ReplaceLineEndings("\n") + "\n");
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
 

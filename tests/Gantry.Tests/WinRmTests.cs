@@ -77,6 +77,7 @@ public sealed class WinRmTests
         foreach (var h in handlers)
         {
             Assert.Equal(1, h.Actions.Count(a => a == WSManAction.Create));
+            Assert.Equal("TRUE", Assert.Single(h.NoProfileOptions));
             Assert.Equal(1, h.Actions.Count(a => a == WSManAction.Command));
             Assert.Equal(1, h.Actions.Count(a => a == WSManAction.Delete));
             Assert.Contains(WSManAction.Send, h.Actions);
@@ -770,7 +771,10 @@ public sealed class WinRmTests
                 var handler = new LocalWinRs { BootTicks = handlers.Count < 4 ? 100 : 200 };
                 handlers.Add(handler);
                 return handler;
-            });
+            })
+        {
+            LoadUserProfile = true
+        };
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = deadline.Token;
@@ -793,6 +797,7 @@ public sealed class WinRmTests
         Assert.Equal(1, credentialResolutions);
         Assert.Equal(1, pinResolutions);
         Assert.Equal(5, handlers.Count);
+        Assert.All(handlers, handler => Assert.Equal("FALSE", Assert.Single(handler.NoProfileOptions)));
         Assert.Equal(1, handlers[0].RebootRequests);
         Assert.All(handlers.Take(4), handler => Assert.True(handler.Disposed));
     }
@@ -1013,6 +1018,7 @@ public sealed class WinRmTests
         private Process? _process;
         public List<string> Actions { get; } = [];
         public List<Guid> ShellIds { get; } = [];
+        public List<string> NoProfileOptions { get; } = [];
         public Uri RequestUri { get; init; } = Endpoint;
         public Func<string, string>? TransformCreateResponse { get; init; }
         public Func<string, string, HttpResponseMessage?>? OverrideResponse { get; set; }
@@ -1049,6 +1055,9 @@ public sealed class WinRmTests
             {
                 case WSManAction.Create:
                     Assert.Null(_process);
+                    NoProfileOptions.AddRange(header.Descendants(wsman + "Option")
+                        .Where(option => (string?)option.Attribute("Name") == "WINRS_NOPROFILE")
+                        .Select(option => option.Value));
                     _shellId = Guid.NewGuid();
                     _commandId = Guid.NewGuid();
                     ShellIds.Add(_shellId);
@@ -1066,6 +1075,7 @@ public sealed class WinRmTests
                     break;
                 case WSManAction.Command:
                     Assert.Equal("powershell.exe", body.Element(rsp + "CommandLine")!.Element(rsp + "Command")!.Value);
+                    Assert.Contains("-NoProfile", body.Element(rsp + "CommandLine")!.Element(rsp + "Arguments")!.Value);
                     Assert.Null(_process);
                     var start = new ProcessStartInfo("pwsh", "-NoLogo -NoProfile -NonInteractive -Command -")
                     {

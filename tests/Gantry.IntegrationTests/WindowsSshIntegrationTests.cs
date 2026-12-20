@@ -14,11 +14,23 @@ namespace Gantry.IntegrationTests;
 [Trait("Category", "WindowsSsh")]
 public sealed class WindowsSshIntegrationTests(ITestOutputHelper output)
 {
+    private const string FixturePrefix = "GANTRY_TEST_WIN_";
+
+    [WinGetFact(FixturePrefix, "WINGET", "HOST", "USER", "KEY", "HOSTKEY")]
+    [Trait("Probe", "WinGet")]
+    public Task CanQueryWinGetWithoutInteraction() =>
+        WinGetFixture.VerifyAsync(new SshTargetTransport(), WinGetTarget(), output);
+
+    [WinGetFact(FixturePrefix, "WINGET_LIFECYCLE", "HOST", "USER", "KEY", "HOSTKEY")]
+    [Trait("Probe", "WinGetLifecycle")]
+    public Task CanReconcileWinGetPackageLifecycle() =>
+        WinGetFixture.VerifyLifecycleAsync(new SshTargetTransport(), WinGetTarget(), FixturePrefix, output);
+
     [WindowsSshFact]
     public async Task ElevatedShellUsesOneConnectionAndInheritsDestinationAclBeforeRename()
     {
         await using var proxy = new TcpFaultProxy(Setting("HOST"), 22);
-        var target = Target(proxy.Port);
+        var target = Target(proxy.Port, "127.0.0.1");
         await using var session = await new SshTargetTransport().OpenSessionAsync(target);
 
         Assert.True(await session.CheckElevationAsync());
@@ -261,14 +273,25 @@ public sealed class WindowsSshIntegrationTests(ITestOutputHelper output)
 
     private static string Literal(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
 
-    private static TargetHost Target(int port)
+    private static TargetHost WinGetTarget()
+    {
+        var port = Environment.GetEnvironmentVariable(FixturePrefix + "PORT");
+        if (string.IsNullOrWhiteSpace(port))
+            return Target(22);
+
+        Assert.True(int.TryParse(port, out var value) && value is >= 1 and <= 65535,
+            "GANTRY_TEST_WIN_PORT must be a TCP port from 1 through 65535.");
+        return Target(value);
+    }
+
+    private static TargetHost Target(int port, string? connectionHost = null)
     {
         var host = Setting("HOST");
         return new TargetHost("windows", host, TargetOs.Windows)
         {
             User = Setting("USER"),
             Elevate = true,
-            ResolvedProxy = new SshProxyConfig("single-session", SshProxyKind.PamProxy, port == 22 ? host : "127.0.0.1")
+            ResolvedProxy = new SshProxyConfig("single-session", SshProxyKind.PamProxy, connectionHost ?? host)
             {
                 Port = port,
                 IdentityKey = Setting("KEY"),
@@ -279,7 +302,7 @@ public sealed class WindowsSshIntegrationTests(ITestOutputHelper output)
         };
     }
 
-    private static string Setting(string name) => Environment.GetEnvironmentVariable("GANTRY_TEST_WIN_" + name)!;
+    private static string Setting(string name) => Environment.GetEnvironmentVariable(FixturePrefix + name)!;
 }
 
 internal sealed class WindowsSshFactAttribute : FactAttribute

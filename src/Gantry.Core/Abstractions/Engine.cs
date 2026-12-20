@@ -126,6 +126,8 @@ public sealed record PlannedStep(string TargetId, IReadOnlyList<string> Path, Pl
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
     public string? Diff { get; init; }
     public string? ReconcileKind { get; init; }
+    /// <summary>Sanitized static display text supplied by the reconcile operation for the plan.</summary>
+    public string? ReconcileDetails { get; init; }
     public bool? Changed => ReconcileKind is null ? null : Disposition switch
     {
         PlanDisposition.Change => true,
@@ -188,6 +190,8 @@ public sealed record ExecutionEvent(
     /// <summary>Sanitized, bounded file content diff for a definite plan change.</summary>
     public string? Diff { get; init; }
     public string? ReconcileKind { get; init; }
+    /// <summary>Sanitized static display text supplied by the reconcile operation for the plan.</summary>
+    public string? ReconcileDetails { get; init; }
     public bool? Changed => ReconcileKind is null ? null : (Disposition, Outcome) switch
     {
         (PlanDisposition.Change, _) or (_, StepOutcome.Changed) => true,

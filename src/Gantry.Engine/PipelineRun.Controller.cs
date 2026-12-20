@@ -127,6 +127,8 @@ internal sealed partial class PipelineRun
                     HasRedactedValue(conditional.OtherwiseBody),
                 ReadExecNode read => read.Redacted || HasSecretBindings(read.Command),
                 ReconcileNode reconcile => reconcile.Redacted || HasSecretBindings(reconcile.Probe),
+                ReconcileByTargetNode reconcile => reconcile.Variants.Values.Any(variant =>
+                    variant.Redacted || HasSecretBindings(variant.Probe)),
                 ExecWriteNode exec => HasSecretBindings(exec.Command),
                 WaitUntilNode { Probe: ReadExecNode read } => read.Redacted || HasSecretBindings(read.Command),
                 _ => false

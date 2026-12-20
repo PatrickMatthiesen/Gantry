@@ -1,6 +1,6 @@
 # Apply confirmation
 
-Interactive apply confirmation is available in v0.5.0. With a v0.4.0 host, apply proceeds after a successful preflight without a prompt. Update the [standalone CLI and host packages](../README.md#upgrade-from-v040-to-v050) to use confirmation in an existing solution.
+Interactive apply confirmation was introduced in v0.5.0. With a v0.4.0 host, apply proceeds after a successful preflight without a prompt. Update the standalone CLI and host packages to use confirmation in an existing solution. See [Update Gantry](../README.md#update-gantry).
 
 Run `gantry apply <pipeline>` in a terminal to review the selected environment, affected targets, and preflight plan before Gantry applies changes. The plan includes planned change and deferred step counts, step summaries, and available file diffs. Deferred steps can run during apply. Enter `y` to continue or press Enter to decline. A declined apply exits with status `1` before the apply phase starts.
 

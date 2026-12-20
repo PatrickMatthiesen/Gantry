@@ -38,8 +38,9 @@ internal sealed partial class WinRmTargetSession : ITargetSession
     }
 
     public TargetHost Target { get; }
+    internal bool LoadUserProfile { get; init; }
 
-    internal Task InitializeAsync(CancellationToken token) => _shell.InitializeAsync(token);
+    internal Task InitializeAsync(CancellationToken token) => _shell.InitializeAsync(LoadUserProfile, token);
 
     public async ValueTask<CommandResult> ExecuteAsync(ShellCommand command, CancellationToken cancellationToken = default)
     {
@@ -86,7 +87,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
         var channel = new Channel(_uri, _createClient());
         try
         {
-            await channel.InitializeAsync(token).ConfigureAwait(false);
+            await channel.InitializeAsync(LoadUserProfile, token).ConfigureAwait(false);
             _fileShell = channel;
             return channel;
         }
@@ -115,7 +116,10 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             if (_children.ContainsKey(name))
                 throw new InvalidOperationException("A child WinRM session with that name is already open.");
 
-            var child = new WinRmTargetSession(Target, _uri, _createClient, _reopen, isChild: true);
+            var child = new WinRmTargetSession(Target, _uri, _createClient, _reopen, isChild: true)
+            {
+                LoadUserProfile = LoadUserProfile
+            };
             try
             {
                 await child.InitializeAsync(cancellationToken).ConfigureAwait(false);
@@ -187,7 +191,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             _shell = new WinRSClient(new WSManClient(uri, EnvelopeSize, TimeSpan.FromSeconds(20), "en-US"), ShellUri);
         }
 
-        internal async Task InitializeAsync(CancellationToken cancellationToken)
+        internal async Task InitializeAsync(bool loadUserProfile, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -197,7 +201,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             {
                 var options = new OptionSet();
                 options.Add("WINRS_CODEPAGE", "65001");
-                options.Add("WINRS_NOPROFILE", "TRUE");
+                options.Add("WINRS_NOPROFILE", loadUserProfile ? "FALSE" : "TRUE");
                 var response = await ExchangeAsync<WSManCreateResponse>(_shell.Create(options: options), token).ConfigureAwait(false);
                 _shell.ProcessCreateResponse(response);
                 _created = true;

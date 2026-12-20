@@ -30,6 +30,21 @@ Plan reads the RPM database. For `Latest`, it also reads DNF's local metadata wi
 
 Apply probes again. With drift, it resolves concrete RPMs before one DNF transaction. Repository queries during a changed apply follow DNF's normal metadata expiration policy. DNF uses the configured repositories, package signing policy and dependency solver. An unavailable RPM, a failed transaction or a package that still fails the requested state check causes the step to fail.
 
+For `Latest`, Gantry checks the package name and architecture, then lets DNF choose the version during the transaction. This avoids requesting a stale version if another updater installed a newer RPM. Keep repository metadata stable during apply. If the candidate disappears between the query and the transaction, DNF can interpret `name.arch` as a literal package name. The final check detects a missing requested package but cannot undo the transaction.
+
 Use the returned `ValueRef<ChangeResult>` for downstream change triggers such as `restartOnChange: [nginx]`. It reports a change when the installed identities of requested RPMs differ across a successful apply. Repository metadata and changes to other packages do not count toward that result.
+
+## Check whether to reboot with DNF
+
+```csharp
+var pending = scope.ReadDnfRebootRequired();
+scope.Reboot(ifChanged: [pending]);
+```
+
+The probe requires RPM-packaged DNF 4 or DNF 5, its `needs-restarting` plugin and writable scratch space under `/var/tmp`. It uses the default `dnf` command when present. A root session uses `runuser` to run the check as `nobody`. The probe checks the exit code and the reboot recommendation together because a command error can also return exit code 1. Run the reboot step outside a session.
+
+DNF 4 reads the installed RPM database with all repositories disabled. DNF 5 checks advisories from enabled repositories. The unprivileged probe avoids writing the DNF 5 reboot marker at `/run/reboot-required`. Plan and apply use only cached metadata. The DNF 5 check fails if all repositories are disabled or an enabled repository lacks cached metadata that it advertises and the plugin requests. [DNF 5 reboot guidance](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/needs_restarting.8.html)
+
+To populate the DNF 5 system cache, run `sudo dnf5 --refresh --setopt=optional_metadata_types=filelists,updateinfo makecache` separately. Listing installed advisories alone can leave out the file lists required by the reboot check. Results reflect the cached data. A stale cache can omit newer advisories, and disabled repositories are outside the check.
 
 See the [DNF 4 command reference](https://dnf.readthedocs.io/en/latest/command_ref.html), the [DNF5 command reference](https://dnf5.readthedocs.io/en/latest/dnf5.8.html), and the [RPM version format](https://rpm.org/docs/6.0.x/man/rpm-version.7).

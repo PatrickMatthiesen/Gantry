@@ -222,11 +222,12 @@ public sealed partial class SolutionLoader
     private static void MergeTarget(Dictionary<string, TargetHost> targets, Dictionary<string, ConfigOrigin> targetOrigins,
         YamlMappingNode map, string file, ConfigLayer layer, TargetDefaults defaults, string? fileId = null)
     {
-        string[] known = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy",
+        // Legacy host files can use packageManager as a bare variable.
+        string[] legacyTargetKeys = ["id", "address", "os", "port", "user", "elevate", "groups", "variables", "proxy",
             "requiredProtocols"];
-        var bareVariables = fileId is not null && !known.Any(key => Optional(map, key) is not null);
+        var bareVariables = fileId is not null && !legacyTargetKeys.Any(key => Optional(map, key) is not null);
         if (!bareVariables)
-            Keys(map, file, known);
+            Keys(map, file, [.. legacyTargetKeys, "packageManager"]);
 
         var id = OptionalString(map, "id", file) ?? fileId ?? RequiredString(map, "id", file);
         if (fileId is not null && id != fileId)
@@ -259,9 +260,13 @@ public sealed partial class SolutionLoader
 
         var groups = Optional(map, "groups") is { } groupNode ? Strings(groupNode, file) : [];
         var proxy = OptionalString(map, "proxy", file);
+        var packageManager = bareVariables ? null : Optional(map, "packageManager");
         targets[id] = new TargetHost(id, address, os)
         {
             User = OptionalString(map, "user", file) ?? previous?.User ?? defaults.User,
+            PackageManager = packageManager is null ? previous?.PackageManager : ReadPackageManager(packageManager, file),
+            PackageManagerOrigin = packageManager is null ? previous?.PackageManagerOrigin
+                : FieldOrigin(map, "packageManager", file, layer),
             Port = port,
             Elevate = Boolean(map, "elevate", file, previous?.Elevate ?? defaults.Elevate),
             Groups = previous is null ? groups : previous.Groups.Union(groups, StringComparer.Ordinal).ToArray(),
@@ -273,6 +278,17 @@ public sealed partial class SolutionLoader
             VariableOrigins = variables.Origins
         };
         targetOrigins.TryAdd(id, new ConfigOrigin(layer, file, Line(map.Start)));
+    }
+
+    private static string ReadPackageManager(YamlNode node, string file)
+    {
+        if (node is YamlScalarNode && Value(node, file) is string { Length: > 0 } name &&
+            char.IsAsciiLetter(name[0]) &&
+            name.All(character => char.IsAsciiLetterOrDigit(character) || character is '.' or '_' or '-'))
+            return name;
+
+        throw Invalid(file, Line(node.Start),
+            "'packageManager' must start with an ASCII letter and contain only ASCII letters, digits, dots, underscores or hyphens.");
     }
 
     private static IReadOnlyList<string> ReadRequiredProtocols(YamlNode node, string file)

@@ -83,4 +83,11 @@ public sealed record WhenNode(
     string Name,
     Operand<bool> Condition,
     IReadOnlyList<IrNode> ThenBody,
-    IReadOnlyList<IrNode> OtherwiseBody) : IrNode(Name);
+    IReadOnlyList<IrNode> OtherwiseBody) : IrNode(Name)
+{
+    /// <summary>Routes Linux targets to ThenBody and Windows targets to OtherwiseBody by inventory OS.</summary>
+    public bool IsOsBranch { get; internal init; }
+
+    internal string ThenLabel => IsOsBranch ? "Linux" : "Then";
+    internal string OtherwiseLabel => IsOsBranch ? "Windows" : "Otherwise";
+}

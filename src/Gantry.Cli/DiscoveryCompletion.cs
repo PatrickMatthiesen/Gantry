@@ -20,8 +20,9 @@ internal static class DiscoveryCompletion
         new("capabilities", typeof(DiscoveryOptions)),
         new("check", typeof(CheckOptions)),
         new("completion", typeof(DiscoveryCompletionOptions), () => [.. Shells, "pwsh"]),
-        new("docs", typeof(DiscoveryDocsOptions), () => DiscoveryCatalog.Modules.SelectMany(module => module.Operations)
-            .Select(operation => operation.Name).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray()),
+        new("docs", typeof(DiscoveryDocsOptions), () => DiscoveryCatalog.Modules
+            .SelectMany(module => module.Operations.Select(module.LookupName))
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray()),
         new("doctor", typeof(DoctorOptions)),
         new("init", typeof(InitOptions)),
         new("inventory", typeof(InventoryOptions)),

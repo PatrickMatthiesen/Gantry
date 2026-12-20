@@ -72,7 +72,7 @@ internal sealed class DiscoveryRuntime(IAnsiConsole console, TextWriter output)
             var modules = DiscoveryCatalog.Modules.Select(module => new
             {
                 module.Id, module.Package, module.Namespace, module.Platforms, module.Summary,
-                Operations = module.Operations.Select(operation => operation.Name)
+                Operations = module.Operations.Select(module.LookupName)
             });
             return Write("modules", new { modules });
         }
@@ -81,7 +81,7 @@ internal sealed class DiscoveryRuntime(IAnsiConsole console, TextWriter output)
         {
             console.WriteLine($"{module.Id} ({module.Package}) [{string.Join(", ", module.Platforms)}]");
             console.WriteLine($"  {module.Summary}");
-            console.WriteLine($"  {string.Join(", ", module.Operations.Select(operation => operation.Name))}");
+            console.WriteLine($"  {string.Join(", ", module.Operations.Select(module.LookupName))}");
             if (module.InstallCommand is { } installCommand)
                 console.WriteLine($"  {installCommand}");
         }

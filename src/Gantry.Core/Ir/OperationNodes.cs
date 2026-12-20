@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 
@@ -99,11 +100,21 @@ public abstract record ReconcileNode(
 {
     public bool Redacted { get; init; }
     public Func<CommandResult, ChangeResult>? Result { get; init; }
+    /// <summary>Static, public display text for the plan.</summary>
+    public string? PlanDetails { get; internal init; }
     public abstract bool HasDecide { get; }
     public abstract bool HasApply { get; }
     public abstract ReconcilePlan<object?> Evaluate(CommandResult probe, IValueReader values);
     public abstract ShellCommand BuildApply(object? state, IValueReader values);
 }
+
+internal sealed record ReconcileByTargetNode(
+    string Name,
+    string Kind,
+    ImmutableDictionary<string, ReconcileNode> Variants,
+    Func<TargetHost, string?> Select,
+    ValueRef<ChangeResult> Output,
+    string? SelectionHint = null) : IrNode(Name);
 
 /// <summary>Reconciles state computed from the current probe, without retaining state between plan and apply.</summary>
 public sealed record ReconcileNode<TState>(

@@ -87,6 +87,8 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
         }, (node, step) =>
         {
             RenderStepSummary(node, step.Summary);
+            if (step.ReconcileDetails is { } details)
+                node.AddNode(new Markup($"[grey]{Escape(details)}[/]"));
             RenderStepSummary(node, step.Diff);
         });
 
@@ -151,11 +153,16 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
     internal void Render(PipelineInspection inspection, IReadOnlyList<Diagnostic> diagnostics)
     {
         var targets = new Table().SimpleBorder().AddColumns("Target", "Address", "OS", "Groups", "Proxy", "Variables");
+        var showPackageManager = inspection.Targets.Any(target => target.PackageManager is not null);
+        if (showPackageManager)
+            targets.AddColumn("Package manager");
+
         foreach (var target in inspection.Targets)
         {
-            targets.AddRow(Escape(target.Id), Escape(target.Address), target.Os.ToString(),
+            string[] cells = [Escape(target.Id), Escape(target.Address), target.Os.ToString(),
                 Escape(string.Join(", ", target.Groups)), Escape(target.Proxy),
-                Escape(string.Join(", ", target.Variables.Select(entry => $"{entry.Key}={entry.Value}"))));
+                Escape(string.Join(", ", target.Variables.Select(entry => $"{entry.Key}={entry.Value}")))];
+            targets.AddRow(showPackageManager ? [.. cells, Escape(target.PackageManager ?? "")] : cells);
         }
         console.Write(targets);
 
@@ -202,9 +209,9 @@ public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionE
                         AddNodes(node.Init is null ? branch : branch.AddNode("Body"), body);
                 }
                 if (node.Then is { } then)
-                    AddNodes(branch.AddNode("Then"), then);
+                    AddNodes(branch.AddNode(node.ThenOs?.ToString() ?? "Then"), then);
                 if (node.Otherwise is { } otherwise)
-                    AddNodes(branch.AddNode("Otherwise"), otherwise);
+                    AddNodes(branch.AddNode(node.OtherwiseOs?.ToString() ?? "Otherwise"), otherwise);
                 if (node.TryRescue is { } rescue)
                     AddNodes(branch.AddNode($"Rescue ({rescue.Report})"), rescue.Rescue);
             }

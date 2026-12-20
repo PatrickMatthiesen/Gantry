@@ -8,17 +8,51 @@ namespace Gantry.Engine;
 
 public sealed record SecretProviderValidationError(string Message, string? Setting = null);
 
+// Created per request and populated before any target sessions are opened.
+internal sealed class ReconcileSelections
+{
+    private readonly Dictionary<(ValueRef<ChangeResult> Output, string TargetId), ReconcileNode?> _variants = [];
+
+    public ReconcileNode? Resolve(ReconcileByTargetNode node, TargetHost target, CancellationToken cancellationToken)
+    {
+        var entry = (node.Output, target.Id);
+        if (_variants.TryGetValue(entry, out var variant))
+            return variant;
+
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            if (node.Variants.Count > 0 && node.Select(target) is { } key)
+                node.Variants.TryGetValue(key, out variant);
+        }
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
+        {
+            // Inventory selectors can throw with arbitrary values in the exception message.
+        }
+
+        _variants.Add(entry, variant);
+        return variant;
+    }
+
+    public ReconcileNode? Get(ReconcileByTargetNode node, string targetId) =>
+        _variants.GetValueOrDefault((node.Output, targetId));
+}
+
 public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator = null)
 {
     public CheckResult Check(EngineRequest request, CancellationToken cancellationToken = default) =>
         CheckTimed(request, cancellationToken).Result;
 
     public (CheckResult Result, TimeSpan Duration) CheckTimed(
-        EngineRequest request, CancellationToken cancellationToken = default)
+        EngineRequest request, CancellationToken cancellationToken = default) =>
+        CheckTimed(request, new ReconcileSelections(), cancellationToken);
+
+    internal (CheckResult Result, TimeSpan Duration) CheckTimed(
+        EngineRequest request, ReconcileSelections reconciles, CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
         var selection = new TargetSelection(request);
-        var validation = new Validation(request.Environment, cancellationToken, providerValidator);
+        var validation = new Validation(request.Environment, cancellationToken, providerValidator, reconciles);
         validation.Check(request, selection);
         var source = EnvironmentSources.Find(request.Environment);
         using var redaction = new ConfigurationRedaction(request, selection.Targets);
@@ -64,6 +98,14 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                      key => redaction.MaskVariable(target, key)))
             yield return entry;
 
+        if (target.PackageManager is { } packageManager)
+        {
+            // Legacy host files can also declare a variable named packageManager.
+            yield return new ResolvedValueInfo("packageManager", $"targetPolicy:{target.Id}",
+                redaction.RedactText(packageManager),
+                target.PackageManagerOrigin ?? new ConfigOrigin(ConfigLayer.Target, null, null));
+        }
+
         var proxyId = SolutionLoader.SelectedProxyId(target, environment.DefaultProxy);
         var origin = target.ProxyOrigin ?? source?.Targets.GetValueOrDefault(target.Id);
         // For an implicit direct connection, the inventory entry is the only file location.
@@ -105,7 +147,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
         !string.IsNullOrWhiteSpace(spec.Destination);
 
     private sealed class Validation(EnvironmentConfig environment, CancellationToken cancellationToken,
-        Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator)
+        Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator,
+        ReconcileSelections? reconciles = null)
     {
         private readonly EnvironmentSource? _source = EnvironmentSources.Find(environment);
         private readonly HashSet<string> _providers = environment.SecretProviders.Select(provider => provider.Id)
@@ -285,9 +328,9 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                                     Error("SCOPE_EXPORT_OPTIONAL", $"{path} cannot be optional because it exports '{export.Output.Name}'.");
                                 var (producers, filteredProducers) = selection.ResolveExport(nested);
                                 selected = filteredProducers;
-                                if (export.IsSingle && producers.Count != 1)
+                                if (selection.IsActive && export.IsSingle && producers.Count != 1)
                                     Error("SCOPE_EXPORT_CARDINALITY", $"{path} exports a scalar value and must select exactly one target in the full inventory; found {producers.Count}.");
-                                else if (producers.Count == 0)
+                                else if (selection.IsActive && producers.Count == 0)
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");
                                 else if (selected.Count != producers.Count)
                                 {
@@ -299,8 +342,8 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             else
                             {
                                 selected = selection.Resolve(nested);
-                                if (selected.Count == 0 && !nested.Optional &&
-                                    (!selection.Filtered || nested.Targets.Resolve(environment.Targets).Count == 0))
+                                if (selection.IsActive && selected.Count == 0 && !nested.Optional &&
+                                    (!selection.Filtered || selection.ResolveUnfiltered(nested.Targets).Count == 0))
                                     Error("SELECTOR_EMPTY", $"{path} selects no targets.");
                             }
                         }
@@ -317,9 +360,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("ELEVATED_SESSION_SCOPE", $"{path} selects a target outside the enclosing elevated or run-as session.");
                         var inherited = staysInScope ? defined : [];
                         var scopeValues = new HashSet<ValueRef>(inherited);
-                        Block(nested.Body, selected, scopeValues, path, selection, inSession,
+                        var scopeSelection = selected.Count == 0 ? selection.WithoutTargets() : selection;
+                        Block(nested.Body, selected, scopeValues, path, scopeSelection, inSession,
                             inScopedIdentitySession: inScopedIdentitySession);
-                        Rescue(nested.OnFailure, selected, inherited, path, selection, inSession, inScopedIdentitySession);
+                        Rescue(nested.OnFailure, selected, inherited, path, scopeSelection, inSession, inScopedIdentitySession);
                         if (nested.Export is { } scopeExport)
                         {
                             if (!pipelineLevel)
@@ -368,6 +412,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Rescue(session.OnFailure, targets, defined, path, selection,
                             inSession: true, inScopedIdentitySession: scopedIdentity);
                         break;
+                    case WhenNode { IsOsBranch: true } conditional:
+                        CheckOsBranch(conditional.ThenBody, TargetOs.Linux, conditional.ThenLabel);
+                        CheckOsBranch(conditional.OtherwiseBody, TargetOs.Windows, conditional.OtherwiseLabel);
+                        break;
                     case WhenNode conditional:
                         Operand(conditional.Condition);
                         Block(conditional.ThenBody, targets, new HashSet<ValueRef>(defined), $"{path} / Then", selection,
@@ -410,10 +458,7 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Define(read.Output);
                         break;
                     case ReconcileNode reconcile:
-                        if (string.IsNullOrWhiteSpace(reconcile.Kind) || reconcile.Kind.Any(char.IsControl))
-                            Error("RECONCILE_KIND", $"{path} requires a nonblank reconcile kind without control characters.");
-                        if (string.IsNullOrWhiteSpace(reconcile.Name) || reconcile.Name.Any(char.IsControl))
-                            Error("RECONCILE_NAME", $"{path} requires a nonblank reconcile name without control characters.");
+                        CheckReconcileMetadata(reconcile.Kind, reconcile.Name);
                         if (reconcile.Probe is null)
                             Error("RECONCILE_PROBE", $"{path} requires a read-only probe profile.");
                         else
@@ -431,10 +476,13 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                             Error("RECONCILE_DEPENDENCIES", $"{path} requires non-null dependency references.");
                         else
                             Dependencies(reconcile.Dependencies);
-                        if (reconcile.Output is null || reconcile.Output.IsTargetValue)
-                            Error("RECONCILE_OUTPUT", $"{path} requires a non-inventory change output reference.");
-                        else
-                            Define(reconcile.Output);
+                        DefineReconcileOutput(reconcile.Output);
+                        break;
+                    case ReconcileByTargetNode byTarget:
+                        CheckReconcileMetadata(byTarget.Kind, byTarget.Name);
+                        foreach (var target in targets.Where(target => Enum.IsDefined(target.Os)))
+                            CheckReconcileVariant(byTarget, target);
+                        DefineReconcileOutput(byTarget.Output);
                         break;
                     case WaitUntilNode wait:
                         if (!wait.HasPredicate)
@@ -567,6 +615,54 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                 IEnumerable<TargetOs> OperatingSystems() =>
                     targets.Select(target => target.Os).Where(os => Enum.IsDefined(os)).Distinct();
 
+                void CheckReconcileMetadata(string kind, string name)
+                {
+                    if (string.IsNullOrWhiteSpace(kind) || kind.Any(char.IsControl))
+                        Error("RECONCILE_KIND", $"{path} requires a nonblank reconcile kind without control characters.");
+                    if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
+                        Error("RECONCILE_NAME", $"{path} requires a nonblank reconcile name without control characters.");
+                }
+
+                void DefineReconcileOutput(ValueRef<ChangeResult>? output)
+                {
+                    if (output is null || output.IsTargetValue)
+                        Error("RECONCILE_OUTPUT", $"{path} requires a non-inventory change output reference.");
+                    else
+                        Define(output);
+                }
+
+                void CheckReconcileVariant(ReconcileByTargetNode node, TargetHost target)
+                {
+                    var variant = reconciles!.Resolve(node, target, cancellationToken);
+                    var hint = string.IsNullOrWhiteSpace(node.SelectionHint) ? "" : $" {node.SelectionHint}";
+                    if (variant is null)
+                    {
+                        var message = node.Variants.Count == 0 ? "has no configured reconcile variants"
+                            : "could not select a configured reconcile variant";
+                        Error("RECONCILE_VARIANT", $"{path} {message} for target '{target.Id}'.{hint}");
+                    }
+                    else if (!variant.Probe.TrySelect(target.Os, out var probe))
+                    {
+                        Error("PLATFORM_MISSING", $"{path} has no {target.Os} profile in the selected reconcile variant for target '{target.Id}'.");
+                    }
+                    else
+                    {
+                        if (!ValidReconcileCommand(probe))
+                            Error("RECONCILE_PROBE", $"{path} requires a valid {target.Os} probe command for target '{target.Id}'.");
+                        CheckCommandSecretBindings(probe, target.Os);
+                    }
+                }
+
+                void CheckOsBranch(IReadOnlyList<IrNode> body, TargetOs os, string label)
+                {
+                    if (body.Count == 0)
+                        return;
+
+                    var cohort = targets.Where(target => target.Os == os).ToArray();
+                    Block(body, cohort, new HashSet<ValueRef>(defined), $"{path} / {label}",
+                        selection.ForOs(os, cohort.Length > 0), inSession, inScopedIdentitySession: inScopedIdentitySession);
+                }
+
                 void ServiceReload(PlatformProfile<ServiceSpec>? profile)
                 {
                     if (profile is null || !profile.HasLinux || targets.Count > 0 && targets.All(target => target.Os == TargetOs.Windows))
@@ -601,23 +697,29 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         return;
                     foreach (var os in OperatingSystems())
                     {
-                        if (!profile.TrySelect(os, out var command) || command.SecretBindings is not { Count: > 0 } bindings)
-                            continue;
+                        if (profile.TrySelect(os, out var command))
+                            CheckCommandSecretBindings(command, os);
+                    }
+                }
 
-                        var comparer = os == TargetOs.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
-                        var seen = new HashSet<string>(comparer);
-                        var envKeys = command.Environment?.Keys.ToHashSet(comparer);
-                        foreach (var (envName, secretRef) in bindings)
-                        {
-                            if (!ShellCommand.IsValidEnvironmentName(envName))
-                                Error("SECRET_BINDING_ENV", $"{path} has an invalid secret binding environment variable name '{envName}'.");
-                            else if (!seen.Add(envName))
-                                Error("SECRET_BINDING_ENV", $"{path} has duplicate secret binding environment variable name '{envName}' on {os}.");
-                            else if (envKeys?.Contains(envName) == true)
-                                Error("SECRET_BINDING_ENV", $"{path} secret binding '{envName}' collides with a plain environment variable.");
+                void CheckCommandSecretBindings(ShellCommand command, TargetOs os)
+                {
+                    if (command.SecretBindings is not { Count: > 0 } bindings)
+                        return;
 
-                            CheckSecret(secretRef, $"{path} secret binding '{envName}'", null);
-                        }
+                    var comparer = os == TargetOs.Windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+                    var seen = new HashSet<string>(comparer);
+                    var envKeys = command.Environment?.Keys.ToHashSet(comparer);
+                    foreach (var (envName, secretRef) in bindings)
+                    {
+                        if (!ShellCommand.IsValidEnvironmentName(envName))
+                            Error("SECRET_BINDING_ENV", $"{path} has an invalid secret binding environment variable name '{envName}'.");
+                        else if (!seen.Add(envName))
+                            Error("SECRET_BINDING_ENV", $"{path} has duplicate secret binding environment variable name '{envName}' on {os}.");
+                        else if (envKeys?.Contains(envName) == true)
+                            Error("SECRET_BINDING_ENV", $"{path} secret binding '{envName}' collides with a plain environment variable.");
+
+                        CheckSecret(secretRef, $"{path} secret binding '{envName}'", null);
                     }
                 }
 

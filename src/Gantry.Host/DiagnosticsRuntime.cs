@@ -274,7 +274,7 @@ internal sealed record InventoryConnection(string? Project, EnvironmentConfig En
             ? new InventoryProxy(resolved.Id, resolved.Kind == SshProxyKind.ProxyJump ? "proxyJump" : "pamProxy",
                 resolved.Host, resolved.Port) : null;
         return new(Target.Id, Target.Address, Target.Port, Target.Os.ToString().ToLowerInvariant(), Target.Elevate,
-            Target.Groups, Target.RequiredProtocols, proxy, proxy is null ? ProxyId : null);
+            Target.Groups, Target.RequiredProtocols, proxy, proxy is null ? ProxyId : null, Target.PackageManager);
     }
 
     public bool SameDestination(InventoryConnection other) =>

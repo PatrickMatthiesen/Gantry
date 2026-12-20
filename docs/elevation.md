@@ -1,6 +1,6 @@
-# Scoped elevation on Linux
+# Scoped elevation on Linux and Windows
 
-Use `ElevatedSession` for steps that need root access. Keep the target's `elevate` setting and its environment's `defaultElevate` setting false or omitted to run the surrounding pipeline as the SSH login user.
+Use `ElevatedSession` for steps that need Linux root access or a Windows Administrator session. On Linux, keep the target's `elevate` setting and its environment's `defaultElevate` setting false or omitted to run the surrounding pipeline as the SSH login user.
 
 ```csharp
 using Gantry.Core.Dsl;
@@ -23,7 +23,9 @@ Gantry opens a separate elevated connection for the block. It verifies elevation
 
 The default SSH transport uses `sudo -n` for a non-root login. The login must be allowed to start the elevated shell without a password prompt. A missing permission fails the block. Gantry does not retry ordinary permission failures with elevation. The inventory settings `elevate: true` and `defaultElevate: true` still request elevation for the entire target session.
 
-`show` lists the block as `elevatedSession`. `check` rejects Windows targets, `Reboot`, and nested scopes that select targets outside their enclosing cohort. It rejects `ServiceAction` with `Stop` or `RestoreIfStoppedByRun`, and `ServiceEnsure` that requests `Stopped` or configures the systemd user or working directory. These service operations can require a recovery connection beyond the block's lifetime.
+On Windows, Gantry opens an isolated session and verifies that the account already has Administrator elevation. The block fails if the session lacks elevation. Gantry does not prompt for UAC approval.
+
+`show` lists the block as `elevatedSession`. `check` rejects `Reboot` and nested scopes that select targets outside their enclosing cohort. It rejects `ServiceAction` with `Stop` or `RestoreIfStoppedByRun`, and `ServiceEnsure` that requests `Stopped` or configures the systemd user or working directory. These service operations can require a recovery connection beyond the block's lifetime.
 
 ## Run a block as a named account
 

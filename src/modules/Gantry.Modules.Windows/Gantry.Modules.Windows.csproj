@@ -4,6 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Gantry.Tests" />
+    <InternalsVisibleTo Include="Gantry.IntegrationTests" />
+    <InternalsVisibleTo Include="Gantry.Modules.Packages" />
     <ProjectReference Include="../../Gantry.Core/Gantry.Core.csproj" />
   </ItemGroup>
 </Project>

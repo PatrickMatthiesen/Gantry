@@ -12,7 +12,9 @@ public enum AptPackageState
 {
     Present,
     Latest,
-    Absent
+    Absent,
+    /// <summary>Installs missing packages and upgrades installed packages when the candidate is newer.</summary>
+    UpgradeOnly
 }
 
 public static class AptPackageExtensions
@@ -133,9 +135,15 @@ public static class AptPackageExtensions
         if (packages.Length == 0)
             throw new ArgumentException("At least one package is required.", nameof(packages));
 
+        var exactVersions = packages.Where(package => package.Version is not null)
+            .Select(package => $"{package.Name}={package.Version}").ToArray();
+        var planDetails = exactVersions.Length == 0
+            ? null
+            : $"APT exact versions: {string.Join(", ", exactVersions)}. Applying exact versions may downgrade installed packages.";
         return builder.Reconcile<PackagePlan>(
             kind: "apt",
             name: name ?? $"Ensure APT packages {state}: {string.Join(", ", packages.Select(package => package.Name))}",
+            planDetails: planDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildProbe(packages, state, cacheRefresh)),
             decide: (result, _) => Decide(packages, state, purge, cacheRefresh, result),
             apply: (plan, _) => BuildApply(packages, plan, state, cacheRefresh, noInstallRecommends, purge, autoremove),
@@ -150,56 +158,130 @@ public static class AptPackageExtensions
     {
         var script = new StringBuilder("export LC_ALL=C\n");
         cacheRefresh.AppendProbe(script);
-        AppendSnapshotFunction(script, packages, state);
+        AppendSnapshotFunction(script, packages, state, verifyApply: false);
         script.Append("snapshot\n");
         return new ShellCommand(script.ToString().ReplaceLineEndings("\n")) { PreserveShellState = false };
     }
 
-    private static void AppendSnapshotFunction(StringBuilder script, PackageRequest[] packages, AptPackageState state)
+    private static void AppendSnapshotFunction(
+        StringBuilder script, PackageRequest[] packages, AptPackageState state, bool verifyApply)
     {
         script.Append("""
             architecture=$(dpkg --print-architecture) || exit "$?"
             [ -n "$architecture" ] || exit 1
-            snapshot() {
             """).Append('\n');
-        foreach (var package in packages)
+        if (state == AptPackageState.UpgradeOnly)
         {
-            script.Append($$"""
-                package={{Quote(package.Name)}}
-                selector="$package:$architecture"
-                while :; do
-                    if installed=$(dpkg-query -W -f='${db:Status-Status}\t${Version}\n' -- "$selector" 2>&1); then
-                        break
-                    else
-                        status=$?
-                        if [ "$status" -ne 1 ] || [ "$installed" != "dpkg-query: no packages found matching $selector" ]; then
-                            printf '%s\n' "$installed" >&2
-                            exit "$status"
-                        fi
-                    fi
-                    if [ "$selector" = "$package:all" ]; then
-                        installed=$(printf 'missing\t')
-                        break
-                    fi
-                    selector="$package:all"
-                done
-                candidate=
-                """).Append('\n');
-            if (state == AptPackageState.Latest)
-            {
-                script.Append($$"""
-                    policy=$({{ReadOnlyCache}} policy -- {{Quote(AptSelector(package.Name))}}:"$architecture") || exit "$?"
-                    if [ -n "$policy" ]; then
-                        candidate=$(printf '%s\n' "$policy" | awk '/^  Candidate: / { if (NF != 2) exit 1; print $2; count++ } END { if (count != 1) exit 1 }') || exit "$?"
-                        if [ "$candidate" = '(none)' ]; then candidate=; fi
-                    fi
-                    """).Append('\n');
-            }
-            script.Append("printf '%s\\t%s\\t%s\\n' \"$package\" \"$installed\" \"$candidate\"\n");
+            AppendUpgradeOnlySnapshotFunction(script, packages, verifyApply);
+            return;
         }
 
+        script.Append("snapshot() {\n");
+        foreach (var package in packages)
+        {
+            script.Append($"package={Quote(package.Name)}\n");
+            AppendInstalledRead(script);
+            if (state == AptPackageState.Latest)
+                AppendCandidateRead(script, QualifiedSelector(package));
+            script.Append("printf '%s\\t%s\\t%s\\n' \"$package\" \"$installed\" \"$candidate\"\n");
+        }
         script.Append("}\n");
     }
+
+    private static void AppendUpgradeOnlySnapshotFunction(StringBuilder script, PackageRequest[] packages, bool verifyApply)
+    {
+        script.Append("""
+            tab=$(printf '\t')
+            compare_versions() {
+                compare_status=0
+                compare_output=$(dpkg --compare-versions "$1" gt "$2" 2>&1) || compare_status=$?
+                case "$compare_status:$compare_output" in
+                    0:) newer=true ;;
+                    1:) newer=false ;;
+                    *)
+                        printf 'APT version comparison failed for %s (exit %s). %s\n' "$package" "$compare_status" "$compare_output" >&2
+                        exit 2 ;;
+                esac
+            }
+            read_package() {
+                package=$1
+                apt_selector="$2:$architecture"
+            """).Append('\n');
+        AppendInstalledRead(script);
+        AppendCandidateRead(script, "\"$apt_selector\"");
+        script.Append("""
+                package_status=${installed%%"$tab"*}
+                installed_version=
+                case "$package_status" in
+                    missing|not-installed|config-files) ;;
+                    *) installed_version=${installed#*"$tab"} ;;
+                esac
+                newer=false
+                if [ -n "$installed_version" ] && [ -n "$candidate" ]; then
+                    compare_versions "$candidate" "$installed_version"
+                fi
+            }
+
+            snapshot() {
+            """).Append('\n');
+        for (var i = 0; i < packages.Length; i++)
+        {
+            AppendReadPackage(script, packages[i]);
+            script.Append("    printf '%s\\t%s\\t%s\\t%s\\n' \"$package\" \"$installed\" \"$candidate\" \"$newer\"\n");
+            if (verifyApply)
+            {
+                script.Append($$"""
+                        if [ "$1" = before ]; then
+                            before_version_{{i}}=$installed_version
+                        elif [ -n "$before_version_{{i}}" ]; then
+                            compare_versions "$before_version_{{i}}" "$installed_version"
+                            if [ "$newer" = true ]; then
+                                printf 'APT package %s fell below its pre-apply version.\n' "$package" >&2
+                                exit 1
+                            fi
+                        fi
+                    """).Append('\n');
+            }
+        }
+        script.Append("}\n");
+    }
+
+    private static void AppendInstalledRead(StringBuilder script) =>
+        script.Append("""
+            selector="$package:$architecture"
+            while :; do
+                if installed=$(dpkg-query -W -f='${db:Status-Status}\t${Version}\n' -- "$selector" 2>&1); then
+                    break
+                else
+                    status=$?
+                    if [ "$status" -ne 1 ] || [ "$installed" != "dpkg-query: no packages found matching $selector" ]; then
+                        printf '%s\n' "$installed" >&2
+                        exit "$status"
+                    fi
+                fi
+                if [ "$selector" = "$package:all" ]; then
+                    installed=$(printf 'missing\t')
+                    break
+                fi
+                selector="$package:all"
+            done
+            candidate=
+            """).Append('\n');
+
+    private static void AppendCandidateRead(StringBuilder script, string selector) =>
+        script.Append($$"""
+            policy=$({{ReadOnlyCache}} policy -- {{selector}}) || exit "$?"
+            if [ -n "$policy" ]; then
+                candidate=$(printf '%s\n' "$policy" | awk '/^  Candidate: / { if (NF != 2) exit 1; print $2; count++ } END { if (count != 1) exit 1 }') || exit "$?"
+                if [ "$candidate" = '(none)' ]; then candidate=; fi
+            fi
+            """).Append('\n');
+
+    private static void AppendReadPackage(StringBuilder script, PackageRequest package) =>
+        script.Append($"    read_package {Quote(package.Name)} {Quote(AptSelector(package.Name))}\n");
+
+    private static bool UsesCandidate(AptPackageState state) =>
+        state is AptPackageState.Latest or AptPackageState.UpgradeOnly;
 
     private static ReconcilePlan<PackagePlan> Decide(
         PackageRequest[] packages, AptPackageState state, bool purge, AptCacheRefresh cacheRefresh, CommandResult result)
@@ -226,22 +308,26 @@ public static class AptPackageExtensions
         if (rows.Length != packages.Length)
             throw new InvalidOperationException("APT package snapshot returned an unexpected number of package records.");
 
+        var upgradeOnly = state == AptPackageState.UpgradeOnly;
         var records = new PackageRecord[packages.Length];
         for (var i = 0; i < rows.Length; i++)
         {
             var package = packages[i];
             var fields = rows[i].TrimEnd('\r').Split('\t');
-            if (fields.Length != 4 || fields[0] != package.Name ||
+            if (fields.Length != (upgradeOnly ? 5 : 4) || fields[0] != package.Name ||
                 fields[1] is not ("missing" or "not-installed" or "config-files" or "half-installed" or
                     "unpacked" or "half-configured" or "triggers-awaited" or "triggers-pending" or "installed") ||
                 (fields[1] == "missing" && fields[2].Length > 0) ||
                 (fields[1] == "installed" && fields[2].Length == 0) ||
                 (fields[2].Length > 0 && !IsVersion(fields[2])) ||
                 (fields[3].Length > 0 && !IsVersion(fields[3])) ||
-                (state != AptPackageState.Latest && fields[3].Length > 0))
+                (!UsesCandidate(state) && fields[3].Length > 0) ||
+                (upgradeOnly && (fields[4] is not ("true" or "false") ||
+                    (fields[4] == "true" && (fields[2].Length == 0 || fields[3].Length == 0 ||
+                        fields[1] is "missing" or "not-installed" or "config-files")))))
                 throw new InvalidOperationException($"APT package snapshot returned invalid status for {package.Name}.");
 
-            records[i] = new PackageRecord(fields[1], fields[2], fields[3]);
+            records[i] = new PackageRecord(fields[1], fields[2], fields[3], upgradeOnly && fields[4] == "true");
         }
 
         return records;
@@ -254,7 +340,7 @@ public static class AptPackageExtensions
         for (var i = 0; i < packages.Length; i++)
         {
             var package = packages[i];
-            var (status, version, candidate) = records[i];
+            var (status, version, candidate, newer) = records[i];
             var installed = status == "installed";
             if (state == AptPackageState.Latest && installed && candidate.Length == 0)
                 throw new InvalidOperationException($"APT has no cached candidate for installed package {package.Name}.");
@@ -262,6 +348,7 @@ public static class AptPackageExtensions
             {
                 AptPackageState.Present => !installed || (package.Version is not null && version != package.Version),
                 AptPackageState.Latest => !installed || candidate != version,
+                AptPackageState.UpgradeOnly => !installed || newer,
                 AptPackageState.Absent => status is not ("missing" or "not-installed") &&
                                           (purge || status != "config-files"),
                 _ => throw new ArgumentOutOfRangeException(nameof(state))
@@ -298,35 +385,66 @@ public static class AptPackageExtensions
         bool noInstallRecommends, bool purge, bool autoremove)
     {
         var script = new StringBuilder("export LC_ALL=C DEBIAN_FRONTEND=noninteractive\n");
-        AppendSnapshotFunction(script, packages, state);
-        script.Append($"printf '%s\\n' '{BeforeMarker}'\nsnapshot\n");
+        var upgradeOnly = state == AptPackageState.UpgradeOnly;
+        AppendSnapshotFunction(script, packages, state, verifyApply: upgradeOnly);
+        script.Append($"printf '%s\\n' '{BeforeMarker}'\nsnapshot{(upgradeOnly ? " before" : "")}\n");
         if (plan.RefreshCache)
             cacheRefresh.AppendUpdate(script);
 
+        if (upgradeOnly)
+            AppendUpgradeOnlyTransaction(script, packages, noInstallRecommends);
+        else
+            AppendTransaction(script, packages, plan, state, noInstallRecommends, purge, autoremove);
+
+        script.Append($"printf '%s\\n' '{AfterMarker}'\nsnapshot{(upgradeOnly ? " after" : "")}\n");
+        return new ShellCommand(script.ToString().ReplaceLineEndings("\n")) { PreserveShellState = false };
+    }
+
+    private static void AppendUpgradeOnlyTransaction(StringBuilder script, PackageRequest[] packages, bool noInstallRecommends)
+    {
+        // A refresh can change any candidate. Recheck all requests in order and pin each selected version.
+        script.Append("install_upgrades() {\n    set --\n");
+        foreach (var package in packages)
+        {
+            AppendReadPackage(script, package);
+            script.Append("""
+                    if [ "$package_status" != installed ] || [ "$newer" = true ]; then
+                        requested_version=$candidate
+                        if [ -n "$installed_version" ] && [ "$newer" = false ]; then
+                            requested_version=$installed_version
+                        fi
+                        if [ -z "$requested_version" ]; then
+                            printf 'APT has no cached candidate for %s.\n' "$package" >&2
+                            exit 1
+                        fi
+                        dpkg --validate-version "$requested_version" || exit "$?"
+                        requested_selector="$apt_selector=$requested_version"
+                """).Append('\n');
+            AppendMetadataCheck(script, "\"$requested_selector\"", "\"$package\"", "\"$requested_version\"",
+                "\"APT has no concrete package metadata for $package=$requested_version.\"");
+            script.Append("        set -- \"$@\" \"$requested_selector\"\n    fi\n");
+        }
+
+        script.Append("    if [ \"$#\" -gt 0 ]; then\n        apt-get -y");
+        AppendInstallOptions(script, noInstallRecommends, AptPackageState.UpgradeOnly);
+        script.Append(" \"$@\" >&2 || exit \"$?\"\n    fi\n}\ninstall_upgrades\n");
+    }
+
+    private static void AppendTransaction(
+        StringBuilder script, PackageRequest[] packages, PackagePlan plan, AptPackageState state,
+        bool noInstallRecommends, bool purge, bool autoremove)
+    {
         // Keep all exact constraints in one transaction. Latest also requests all packages,
         // because refreshing the cache can change a previously satisfied candidate.
-        var transaction = state == AptPackageState.Latest || packages.Any(package => package.Version is not null)
-            ? packages : plan.ChangedPackages;
+        var exactVersions = packages.Any(package => package.Version is not null);
+        var transaction = state == AptPackageState.Latest || exactVersions ? packages : plan.ChangedPackages;
         if (state != AptPackageState.Absent)
         {
             foreach (var package in transaction)
             {
-                var selector = QualifiedSelector(package);
-                // APT can accept a virtual package by installing a provider. Require a
-                // concrete package record for the requested native/all package and version.
-                script.Append($$"""
-                    metadata=$({{ReadOnlyCache}} show --no-all-versions -- {{selector}}) || exit "$?"
-                    if ! printf '%s\n' "$metadata" | awk -v name={{Quote(package.Name)}} -v arch="$architecture" -v version={{Quote(package.Version ?? "")}} '
-                        /^Package: / { p=$2 }
-                        /^Architecture: / { a=$2 }
-                        /^Version: / { v=$2 }
-                        /^$/ { if (p == name && (a == arch || a == "all") && v != "" && (version == "" || ("v:" v) == ("v:" version))) found=1; p=a=v="" }
-                        END { if (p == name && (a == arch || a == "all") && v != "" && (version == "" || ("v:" v) == ("v:" version))) found=1; exit !found }
-                    '; then
-                        printf '%s\n' {{Quote($"APT has no concrete package metadata for {package.Name}{(package.Version is null ? "" : $"={package.Version}")}.")}} >&2
-                        exit 1
-                    fi
-                    """).Append('\n');
+                var nameAndVersion = package.Version is null ? package.Name : $"{package.Name}={package.Version}";
+                AppendMetadataCheck(script, QualifiedSelector(package), Quote(package.Name), Quote(package.Version ?? ""),
+                    Quote($"APT has no concrete package metadata for {nameAndVersion}."));
             }
         }
 
@@ -341,21 +459,44 @@ public static class AptPackageExtensions
         }
         else
         {
-            // Install requests must not remove an already satisfied package.
-            script.Append(" --no-remove");
-            if (noInstallRecommends)
-                script.Append(" --no-install-recommends");
-            if (state == AptPackageState.Latest || packages.Any(package => package.Version is not null))
-                script.Append(" --allow-downgrades");
-            script.Append(" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --");
+            AppendInstallOptions(script, noInstallRecommends, state, exactVersions);
         }
 
         foreach (var package in transaction)
             script.Append(' ').Append(QualifiedSelector(package));
 
         script.Append(" >&2 || exit \"$?\"\n");
-        script.Append($"printf '%s\\n' '{AfterMarker}'\nsnapshot\n");
-        return new ShellCommand(script.ToString().ReplaceLineEndings("\n")) { PreserveShellState = false };
+    }
+
+    private static void AppendMetadataCheck(StringBuilder script, string selector, string name, string version, string error)
+    {
+        // APT accepts virtual package names. Require concrete metadata for the named package and version.
+        script.Append($$"""
+            metadata=$({{ReadOnlyCache}} show --no-all-versions -- {{selector}}) || exit "$?"
+            if ! printf '%s\n' "$metadata" | awk -v name={{name}} -v arch="$architecture" -v version={{version}} '
+                /^Package: / { p=$2 }
+                /^Architecture: / { a=$2 }
+                /^Version: / { v=$2 }
+                /^$/ { if (p == name && (a == arch || a == "all") && v != "" && (version == "" || ("v:" v) == ("v:" version))) found=1; p=a=v="" }
+                END { if (p == name && (a == arch || a == "all") && v != "" && (version == "" || ("v:" v) == ("v:" version))) found=1; exit !found }
+            '; then
+                printf '%s\n' {{error}} >&2
+                exit 1
+            fi
+            """).Append('\n');
+    }
+
+    private static void AppendInstallOptions(
+        StringBuilder script, bool noInstallRecommends, AptPackageState state, bool exactVersions = false)
+    {
+        script.Append(" --no-remove");
+        if (noInstallRecommends)
+            script.Append(" --no-install-recommends");
+        if (state == AptPackageState.UpgradeOnly)
+            script.Append(" -o APT::Get::allow-downgrades=false -o APT::Get::force-yes=false");
+        else if (state == AptPackageState.Latest || exactVersions)
+            script.Append(" --allow-downgrades");
+        script.Append(" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install --");
     }
 
     private static string QualifiedSelector(PackageRequest package) =>
@@ -371,11 +512,14 @@ public static class AptPackageExtensions
 
     private static void ValidatePackage(string package, string parameter)
     {
-        if (package is null || !Regex.IsMatch(package, @"\A[a-z0-9][a-z0-9.+-]+\z"))
+        if (!IsValidPackageName(package))
             throw new ArgumentException("Use an unqualified Debian binary package name, not an APT selector.", parameter);
     }
 
-    private static void ValidateVersion(string version, string parameter)
+    internal static bool IsValidPackageName(string? package) =>
+        package is not null && Regex.IsMatch(package, @"\A[a-z0-9][a-z0-9.+-]+\z");
+
+    internal static void ValidateVersion(string version, string parameter)
     {
         if (version is null || !IsVersion(version))
             throw new ArgumentException("Use an exact Debian package version, not a pattern.", parameter);
@@ -405,5 +549,5 @@ public static class AptPackageExtensions
 
     private sealed record PackageRequest(string Name, string? Version);
     private sealed record PackagePlan(PackageRequest[] ChangedPackages, bool RefreshCache);
-    private sealed record PackageRecord(string Status, string Version, string Candidate);
+    private sealed record PackageRecord(string Status, string Version, string Candidate, bool Newer);
 }

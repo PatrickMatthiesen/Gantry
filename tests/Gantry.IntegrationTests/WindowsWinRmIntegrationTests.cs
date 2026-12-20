@@ -22,6 +22,18 @@ namespace Gantry.IntegrationTests;
 [Trait("Category", "WindowsWinRm")]
 public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
 {
+    private const string FixturePrefix = "GANTRY_TEST_WINRM_";
+
+    [WinGetFact(FixturePrefix, "WINGET", "USER", "PASSWORD", "DOMAIN", "CERT_SHA256")]
+    [Trait("Probe", "WinGet")]
+    public Task CanQueryWinGetWithoutInteraction() =>
+        WinGetFixture.VerifyAsync(Transport(loadUserProfile: true), WinGetTarget(), output);
+
+    [WinGetFact(FixturePrefix, "WINGET_LIFECYCLE", "USER", "PASSWORD", "DOMAIN", "CERT_SHA256")]
+    [Trait("Probe", "WinGetLifecycle")]
+    public Task CanReconcileWinGetPackageLifecycle() =>
+        WinGetFixture.VerifyLifecycleAsync(Transport(loadUserProfile: true), WinGetTarget(), FixturePrefix, output);
+
     [WindowsWinRmFact]
     public async Task HttpsListenerCompletesTlsWithPinnedCertificate()
     {
@@ -364,22 +376,30 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
 
     private static string Literal(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
 
-    private static TargetHost Target() =>
-        new("windows-winrm", "127.0.0.1", TargetOs.Windows)
+    private static TargetHost WinGetTarget() =>
+        Target(Environment.GetEnvironmentVariable(FixturePrefix + "HOST")?.Trim() is { Length: > 0 } host
+            ? host
+            : "127.0.0.1");
+
+    private static TargetHost Target(string host = "127.0.0.1") =>
+        new("windows-winrm", host, TargetOs.Windows)
         {
             User = Setting("USER"),
             Elevate = true
         };
 
-    private static WinRmTargetTransport Transport() => new(
-        _ => new Uri("https://127.0.0.1:5986/wsman"),
+    private static WinRmTargetTransport Transport(bool loadUserProfile = false) => new(
+        target => new UriBuilder(Uri.UriSchemeHttps, target.Address, 5986, "wsman").Uri,
         _ => new NetworkCredential(Setting("USER"), Setting("PASSWORD"), Setting("DOMAIN")),
-        certificateSha256: _ => Setting("CERT_SHA256"));
+        certificateSha256: _ => Setting("CERT_SHA256"))
+    {
+        LoadUserProfile = loadUserProfile
+    };
 
     private static string Setting(string name) =>
-        Environment.GetEnvironmentVariable("GANTRY_TEST_WINRM_" + name) is { Length: > 0 } value
+        Environment.GetEnvironmentVariable(FixturePrefix + name) is { Length: > 0 } value
             ? value
-            : throw new InvalidOperationException("Missing GANTRY_TEST_WINRM_" + name + ".");
+            : throw new InvalidOperationException("Missing " + FixturePrefix + name + ".");
 }
 
 internal sealed class WindowsWinRmFactAttribute : FactAttribute

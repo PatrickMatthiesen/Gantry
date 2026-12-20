@@ -16,7 +16,7 @@ internal sealed partial class PipelineRun
     private async Task Leaf(IrNode node, HostContext host, string[] path)
     {
         var started = Stopwatch.GetTimestamp();
-        var reconcileKind = (node as ReconcileNode)?.Kind;
+        var reconcileKind = ReconcileKindOf(node);
         Report(ExecutionEventKind.StepStarted, path, host.Id,
             summary: !Planning && node is WaitUntilNode wait ? DescribeWait(wait) : null, reconcileKind: reconcileKind);
         try
@@ -28,7 +28,8 @@ internal sealed partial class PipelineRun
                 MarkMutation(node, host, result.Disposition != PlanDisposition.NoChange,
                     knownDirectory: node is EnsureDirectoryNode && result.Disposition == PlanDisposition.Change,
                     stopsService: result.StopsService);
-                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff, reconcileKind);
+                RecordPlan(host, path, result.Disposition, result.Summary, Stopwatch.GetElapsedTime(started), result.Diff,
+                    reconcileKind: reconcileKind, reconcileDetails: PlanReconcileDetails(node, host));
             }
             else
             {
@@ -44,8 +45,9 @@ internal sealed partial class PipelineRun
                 host.Plan.DeferredChecks++;
             RecordPlannedChange(node, host, PlanDisposition.Deferred);
             MarkMutation(node, host);
-            RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.", Stopwatch.GetElapsedTime(started),
-                reconcileKind: reconcileKind);
+            RecordPlan(host, path, PlanDisposition.Deferred, "Pending a prior operation.",
+                Stopwatch.GetElapsedTime(started),
+                reconcileKind: reconcileKind, reconcileDetails: PlanReconcileDetails(node, host));
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -109,7 +111,11 @@ internal sealed partial class PipelineRun
                 host.Set(read.Output, command);
                 return new OperationResult(PlanDisposition.NoChange, summary, Redacted: redacted);
             case ReconcileNode reconcile:
-                return await Reconcile(reconcile, host, stepPath).ConfigureAwait(false);
+                return await Reconcile(reconcile, reconcile.Output, host, stepPath).ConfigureAwait(false);
+            case ReconcileByTargetNode byTarget:
+                var variant = reconciles.Get(byTarget, host.Id) ?? throw new StepException("RECONCILE_VARIANT",
+                    $"A reconcile variant was not selected for target '{host.Id}'.");
+                return await Reconcile(variant, byTarget.Output, host, stepPath).ConfigureAwait(false);
             case WaitUntilNode wait:
                 return await WaitUntil(wait, host, stepPath).ConfigureAwait(false);
             case WriteFileNode write:
@@ -167,7 +173,7 @@ internal sealed partial class PipelineRun
         }
     }
 
-    private async Task<OperationResult> Reconcile(ReconcileNode node, HostContext host, string[] path)
+    private async Task<OperationResult> Reconcile(ReconcileNode node, ValueRef<ChangeResult> output, HostContext host, string[] path)
     {
         // A probe can read arbitrary state. Unlike ReadExec, do not execute it if its result
         // could be provisional or if it depends on the shell state of a pending command.
@@ -189,7 +195,7 @@ internal sealed partial class PipelineRun
         var probeHasSecrets = probe.SecretBindings is { Count: > 0 };
         if (Planning && probeHasSecrets && skipSecrets)
         {
-            host.Defer(node.Output);
+            host.Defer(output);
             return new OperationResult(PlanDisposition.Deferred, "Unknown. Secret resolution was skipped.");
         }
         var probeResult = await ExecuteCommandWithSecretsAsync(host, probe, inActiveShell: true, path: path).ConfigureAwait(false);
@@ -215,7 +221,7 @@ internal sealed partial class PipelineRun
                     "The reconcile result callback returned no change result.");
         }
 
-        return SetChange(host, node.Output, change) with { Summary = summary };
+        return SetChange(host, output, change) with { Summary = summary };
     }
 
     private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
@@ -343,6 +349,21 @@ internal sealed partial class PipelineRun
             summary.Append($"Exit code {result.ExitCode}");
         }
         return SummarizeDisplayText(output, summary, showPrefixWhenBlank: result.ExitCode != 0);
+    }
+
+    private string? PlanReconcileDetails(IrNode node, HostContext host)
+    {
+        if (!Planning || _suppressSummaries)
+            return null;
+
+        var reconcile = node switch
+        {
+            ReconcileNode direct => direct,
+            ReconcileByTargetNode byTarget => reconciles.Get(byTarget, host.Id),
+            _ => null
+        };
+        return reconcile is { Redacted: false, PlanDetails: { } details } && !HasSecretBindings(reconcile.Probe)
+            ? details : null;
     }
 
     private string? SummarizeDisplayText(string output, StringBuilder summary, bool showPrefixWhenBlank = false)
@@ -1265,7 +1286,7 @@ internal sealed partial class PipelineRun
                 host.Plan.UnknownEffects = true;
                 host.Plan.PendingReboot = true;
                 break;
-            case ReconcileNode when potentiallyChanged:
+            case ReconcileNode or ReconcileByTargetNode when potentiallyChanged:
             case ExecWriteNode:
                 host.Plan.Mutations++;
                 host.Plan.UnknownEffects = true;
@@ -1422,6 +1443,7 @@ internal sealed partial class PipelineRun
         ReadExecNode read => read.Output,
         WaitUntilNode wait => wait.Output,
         ReconcileNode reconcile => reconcile.Output,
+        ReconcileByTargetNode reconcile => reconcile.Output,
         WriteFileNode write => write.Output,
         TransformFileNode transform => transform.Output,
         EnsureDirectoryNode directory => directory.Output,
@@ -1433,6 +1455,13 @@ internal sealed partial class PipelineRun
         RebootNode reboot => reboot.Output,
         ArtifactInstallNode artifact => artifact.Output,
         ExecWriteNode exec => exec.Output,
+        _ => null
+    };
+
+    private static string? ReconcileKindOf(IrNode node) => node switch
+    {
+        ReconcileNode reconcile => reconcile.Kind,
+        ReconcileByTargetNode reconcile => reconcile.Kind,
         _ => null
     };
 
