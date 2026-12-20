@@ -30,7 +30,7 @@ public sealed class DnfRebootTests
         Assert.Contains("as_reader sh -s -- \"$dnf\" <<'DNF5'", script);
         Assert.Contains("--cacheonly --quiet repo list --enabled", script);
         Assert.Contains("--cacheonly --quiet --setopt='*.skip_if_unavailable=false' needs-restarting", script);
-        Assert.Contains("runuser -u nobody", script);
+        Assert.Contains("runuser -u nobody -- env LC_ALL=C \"$@\"", script);
         var fixture = Fixture(script, new CommandResult(exitCode, stdout, ""));
 
         (await fixture.PlanAsync(pipeline)).AssertSucceeded()

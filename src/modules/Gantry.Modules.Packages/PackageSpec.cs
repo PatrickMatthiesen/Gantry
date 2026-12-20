@@ -35,5 +35,5 @@ public sealed record PackageLag(
     TimeSpan? MinimumAge = null,
     IReadOnlyList<PackageRelease>? Apt = null,
     IReadOnlyList<PackageRelease>? Dnf = null,
-    DateTimeOffset? AsOfUtc = null,
-    IReadOnlyList<PackageRelease>? WinGet = null);
+    IReadOnlyList<PackageRelease>? WinGet = null,
+    DateTimeOffset? AsOfUtc = null);

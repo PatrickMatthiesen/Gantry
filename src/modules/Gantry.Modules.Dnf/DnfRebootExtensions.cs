@@ -33,7 +33,7 @@ public static class DnfRebootExtensions
 
             as_reader() {
                 if [ "$uid" = 0 ]; then
-                    runuser -u nobody -- "$@"
+                    runuser -u nobody -- env LC_ALL=C "$@"
                 else
                     "$@"
                 fi
