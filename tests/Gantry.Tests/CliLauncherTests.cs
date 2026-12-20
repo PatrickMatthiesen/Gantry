@@ -94,6 +94,35 @@ public sealed class CliLauncherTests
     }
 
     [Fact]
+    public async Task ShowForwardsDetailsToTheSolutionHost()
+    {
+        using var consumer = new Consumer();
+        consumer.WriteEnvironment("offline");
+        var project = XElement.Load(consumer.ProjectPath);
+        var apt = Path.Combine(FindRepoRoot(), "src", "modules", "Gantry.Modules.Apt", "Gantry.Modules.Apt.csproj");
+        project.Add(new XElement("ItemGroup", new XElement("ProjectReference", new XAttribute("Include", apt))));
+        project.Save(consumer.ProjectPath);
+        File.WriteAllText(consumer.ProgramPath, """
+            using Gantry.Core.Dsl;
+            using Gantry.Host;
+            using Gantry.Modules.Apt;
+
+            return await GantryHost.CreateBuilder(args)
+                .DisableDefaultSshTransport()
+                .AddPipeline("packages", () => PipelineBuilder.Build("packages", pipeline =>
+                    pipeline.EnsureAptPackages(["fixture-tools"], name: "Install tools")))
+                .RunAsync();
+            """);
+
+        var result = await consumer.RunAsync(["show", "packages", "--details", "--json"]);
+        AssertSuccess(result);
+        using var output = JsonDocument.Parse(result.Output);
+        var step = Assert.Single(output.RootElement.GetProperty("tree").EnumerateArray());
+        Assert.Equal("Install tools", step.GetProperty("name").GetString());
+        Assert.Equal("fixture-tools", step.GetProperty("details").GetProperty("packages").GetString());
+    }
+
+    [Fact]
     public async Task ApplyUsesOnlyTheSelectedSolutionsPipelineAndInventory()
     {
         using var left = new Consumer();

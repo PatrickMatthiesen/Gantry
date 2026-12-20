@@ -92,9 +92,34 @@ public static class ComposeStackExtensions
 
         var options = new StackOptions(files, workingDirectory, projectName, envFile, enabledProfiles,
             state, pull, removeOrphans, wait, waitTimeout, removeVolumes);
+        var inspectionDetails = new Dictionary<string, string>
+        {
+            ["composeFiles"] = string.Join(", ", files),
+            ["state"] = state.ToString().ToLowerInvariant()
+        };
+        if (projectName is not null)
+            inspectionDetails.Add("projectName", projectName);
+        if (workingDirectory is not null)
+            inspectionDetails.Add("workingDirectory", workingDirectory);
+        if (enabledProfiles.Length > 0)
+            inspectionDetails.Add("profiles", string.Join(", ", enabledProfiles));
+        if (state is ComposeStackState.Running)
+        {
+            inspectionDetails.Add("pull", pull.ToString().ToLowerInvariant());
+            inspectionDetails.Add("wait", wait.ToString().ToLowerInvariant());
+        }
+        if (waitTimeout is { } timeout)
+            inspectionDetails.Add("waitTimeout", timeout.ToString("c", CultureInfo.InvariantCulture));
+        if (state is not ComposeStackState.Stopped)
+            inspectionDetails.Add("removeOrphans", removeOrphans.ToString().ToLowerInvariant());
+        if (state is ComposeStackState.Absent)
+            inspectionDetails.Add("removeVolumes", removeVolumes.ToString().ToLowerInvariant());
+
         return s.Reconcile<ApplyState>(
             kind: "docker-compose",
             name: name ?? $"Ensure Compose stack {projectName ?? files[0]} {state}",
+            planDetails: null,
+            inspectionDetails: inspectionDetails,
             probe: PlatformProfile.Select(Probe(options, TargetOs.Linux), Probe(options, TargetOs.Windows)),
             decide: (result, values) => Decide(options, result, triggers.Any(trigger => values.Read(trigger).Changed)),
             apply: (decision, _) => Apply(options, decision),

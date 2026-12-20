@@ -106,6 +106,8 @@ public abstract record ReconcileNode(
     public Func<CommandResult, ChangeResult>? Result { get; init; }
     /// <summary>Static, public display text for the plan.</summary>
     public string? PlanDetails { get; internal init; }
+    /// <summary>Static, public declaration details for offline inspection.</summary>
+    public IReadOnlyDictionary<string, string>? InspectionDetails { get; internal init; }
     public abstract bool HasDecide { get; }
     public abstract bool HasApply { get; }
     public abstract ReconcilePlan<object?> Evaluate(CommandResult probe, IValueReader values);

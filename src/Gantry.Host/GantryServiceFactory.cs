@@ -37,8 +37,9 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
     internal SelectingTargetTransport CreateTargetTransport() =>
         new(_targetTransports, _useDefaultSshTransport ? new SshTargetTransport() : null);
 
-    internal CheckResult Check(EngineRequest request, CancellationToken cancellationToken) =>
-        new PipelineChecker(ValidateSecretProvider).Check(request, cancellationToken);
+    internal (CheckResult Check, PipelineInspection? Inspection) CheckAndInspect(
+        EngineRequest request, bool includeDetails, CancellationToken cancellationToken) =>
+        new PipelineChecker(ValidateSecretProvider).CheckAndInspect(request, includeDetails, cancellationToken);
 
     private SecretProviderValidationError? ValidateSecretProvider(SecretProviderConfig provider)
     {

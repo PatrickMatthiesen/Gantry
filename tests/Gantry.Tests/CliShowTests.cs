@@ -1,7 +1,10 @@
 using System.Text.Json;
+using Gantry.Cli;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
+using Gantry.Engine;
 using Gantry.Host;
+using Gantry.Modules.Apt;
 using Spectre.Console;
 using Xunit;
 
@@ -31,7 +34,7 @@ public sealed class CliShowTests
                     address: linux.home.test
                     os: linux
                     groups: [web]
-                    variables: {tier: api}
+                    variables: {tier: api, package: fixture-tools}
                   - id: windows
                     address: windows.home.test
                     os: windows
@@ -52,6 +55,7 @@ public sealed class CliShowTests
             Assert.Contains("Recover", terminal);
             Assert.Contains("waitUntil: Ready (every 2000 ms, timeout 10000 ms)", terminal);
             Assert.DoesNotContain("never-open", terminal);
+            Assert.DoesNotContain("packages: fixture-tools", terminal);
 
             using var json = JsonDocument.Parse(await RunAsync("--json"));
             var summary = json.RootElement;
@@ -79,31 +83,47 @@ public sealed class CliShowTests
             var rescue = scope.GetProperty("tryRescue");
             Assert.Equal("recovered", rescue.GetProperty("report").GetString());
             Assert.Equal("Recover", rescue.GetProperty("rescue")[0].GetProperty("name").GetString());
+            Assert.False(PackageStep(summary).TryGetProperty("details", out _));
+
+            var detailedTerminal = await RunAsync("--details");
+            Assert.Contains("reconcile: apt Install operating tools", detailedTerminal);
+            Assert.Contains("packages: fixture-tools", detailedTerminal);
+            Assert.Contains("condition: unresolved", detailedTerminal);
+            Assert.DoesNotContain("never-open", detailedTerminal);
+
+            using var detailedJson = JsonDocument.Parse(await RunAsync("--details", "--json"));
+            var package = PackageStep(detailedJson.RootElement);
+            Assert.Equal("Install operating tools", package.GetProperty("name").GetString());
+            Assert.Equal("fixture-tools", package.GetProperty("details").GetProperty("packages").GetString());
+            Assert.Equal("latest", package.GetProperty("details").GetProperty("state").GetString());
+
+            var redactedTerminal = await RunAsync("--details", "--redact");
+            Assert.Contains("packages: [REDACTED]", redactedTerminal);
+            Assert.DoesNotContain("fixture-tools", redactedTerminal);
+            var redactedOutput = await RunAsync("--details", "--redact", "--json");
+            Assert.DoesNotContain("fixture-tools", redactedOutput);
+            using var redactedJson = JsonDocument.Parse(redactedOutput);
+            Assert.Equal("[REDACTED]", PackageStep(redactedJson.RootElement).GetProperty("details").GetProperty("packages").GetString());
 
             using var invalid = JsonDocument.Parse(await RunAsync("--json", "--target", "missing"));
             Assert.Equal("show", invalid.RootElement.GetProperty("phase").GetString());
             Assert.Equal("TARGET_NO_MATCH", invalid.RootElement.GetProperty("diagnostics")[0].GetProperty("code").GetString());
             Assert.False(invalid.RootElement.TryGetProperty("tree", out _));
 
-            using var invalidShell = JsonDocument.Parse(await RunAsync("--json", "invalid"));
+            using var invalidShell = JsonDocument.Parse(await RunAsync("--details", "--json", "invalid"));
             Assert.Equal("show", invalidShell.RootElement.GetProperty("phase").GetString());
             Assert.Equal("SESSION_SHELL", invalidShell.RootElement.GetProperty("diagnostics")[0].GetProperty("code").GetString());
+            Assert.False(invalidShell.RootElement.TryGetProperty("tree", out _));
 
             async Task<string> RunAsync(params string[] options)
             {
                 using var terminalOutput = new StringWriter();
                 using var jsonOutput = new StringWriter();
-                var console = AnsiConsole.Create(new AnsiConsoleSettings
-                {
-                    Ansi = AnsiSupport.No,
-                    ColorSystem = ColorSystemSupport.NoColors,
-                    Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
-                    Interactive = InteractionSupport.No,
-                    Out = new AnsiConsoleOutput(terminalOutput)
-                });
-                console.Profile.Width = 120;
+                var console = ConsoleFor(terminalOutput);
                 var invalidPipeline = options.Contains("invalid");
                 var builder = GantryHost.CreateBuilder(["show", "--solution", manifest, .. options])
+                    .DisableDefaultSshTransport()
+                    .AddTargetTransport(_ => throw new InvalidOperationException("Show opened a target transport."))
                     .AddSecretProvider("test", _ => throw new InvalidOperationException("Show resolved a secret provider."))
                     .AddPipeline("tree", Build);
                 if (invalidPipeline)
@@ -135,11 +155,52 @@ public sealed class CliShowTests
                 body.WaitUntil(new ShellCommand("true"), _ => throw new InvalidOperationException("Show evaluated a predicate."),
                     TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(10), name: "Ready");
             });
-            scope.Scope(new GroupSelector("web"), nested => nested.ExecWrite(new ShellCommand("true"), name: "Prepare"),
-                new DispatchPolicy.Serial(), name: "Prepare Linux");
+            scope.Scope(new GroupSelector("web"), nested =>
+            {
+                nested.ExecWrite(new ShellCommand("true"), name: "Prepare");
+                nested.EnsureAptPackages(["fixture-tools"], AptPackageState.Latest, name: "Install operating tools");
+            }, new DispatchPolicy.Serial(), name: "Prepare Linux");
         }, new DispatchPolicy.Batch(2),
             onFailure: StepBuilder.Rescue(rescue => rescue.ExecWrite(new ShellCommand("true"), name: "Recover"),
                 RescueReport.Recovered),
             name: "Batch rollout");
     });
+
+    [Fact]
+    public void DetailsRenderMarkupLiterallyAndKeepJsonOnOneLine()
+    {
+        const string key = "[bold]key[/]";
+        const string value = "[value]\u001b[0m\nsecond Line";
+        var inspection = new PipelineInspection("example", [],
+            [new PipelineNode("reconcile", "Example") { Details = new Dictionary<string, string> { [key] = value } }]);
+
+        using var terminalOutput = new StringWriter();
+        new SpectreRenderer(ConsoleFor(terminalOutput)).Render(inspection, []);
+        var terminal = terminalOutput.ToString();
+        Assert.Contains("[bold]key[/]: [value][0msecond Line", terminal);
+        Assert.DoesNotContain('\u001b', terminal);
+
+        using var jsonOutput = new StringWriter();
+        new JsonEventRenderer(jsonOutput).Render(inspection, [], TimeSpan.Zero);
+        var line = Assert.Single(jsonOutput.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        using var json = JsonDocument.Parse(line);
+        Assert.Equal(value, json.RootElement.GetProperty("tree")[0].GetProperty("details").GetProperty(key).GetString());
+    }
+
+    private static JsonElement PackageStep(JsonElement summary) =>
+        summary.GetProperty("tree")[0].GetProperty("body")[1].GetProperty("body")[1];
+
+    private static IAnsiConsole ConsoleFor(TextWriter output)
+    {
+        var console = AnsiConsole.Create(new AnsiConsoleSettings
+        {
+            Ansi = AnsiSupport.No,
+            ColorSystem = ColorSystemSupport.NoColors,
+            Enrichment = new ProfileEnrichment { UseDefaultEnrichers = false },
+            Interactive = InteractionSupport.No,
+            Out = new AnsiConsoleOutput(output)
+        });
+        console.Profile.Width = 120;
+        return console;
+    }
 }

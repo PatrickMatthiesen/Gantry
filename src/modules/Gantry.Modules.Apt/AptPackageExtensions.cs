@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
@@ -137,13 +138,27 @@ public static class AptPackageExtensions
 
         var exactVersions = packages.Where(package => package.Version is not null)
             .Select(package => $"{package.Name}={package.Version}").ToArray();
+        var packageNames = string.Join(", ", packages.Select(package => package.Name));
         var planDetails = exactVersions.Length == 0
             ? null
             : $"APT exact versions: {string.Join(", ", exactVersions)}. Applying exact versions may downgrade installed packages.";
+        var inspectionDetails = new Dictionary<string, string>
+        {
+            ["packages"] = packageNames,
+            ["state"] = JsonNamingPolicy.CamelCase.ConvertName(state.ToString()),
+            ["noInstallRecommends"] = noInstallRecommends.ToString().ToLowerInvariant(),
+            ["purge"] = purge.ToString().ToLowerInvariant(),
+            ["autoremove"] = autoremove.ToString().ToLowerInvariant()
+        };
+        if (exactVersions.Length > 0)
+            inspectionDetails.Add("exactVersions", string.Join(", ", exactVersions));
+        cacheRefresh.AddInspectionDetails(inspectionDetails);
+
         return builder.Reconcile<PackagePlan>(
             kind: "apt",
-            name: name ?? $"Ensure APT packages {state}: {string.Join(", ", packages.Select(package => package.Name))}",
+            name: name ?? $"Ensure APT packages {state}: {packageNames}",
             planDetails: planDetails,
+            inspectionDetails: inspectionDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildProbe(packages, state, cacheRefresh)),
             decide: (result, _) => Decide(packages, state, purge, cacheRefresh, result),
             apply: (plan, _) => BuildApply(packages, plan, state, cacheRefresh, noInstallRecommends, purge, autoremove),

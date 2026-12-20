@@ -156,7 +156,9 @@ public static class LinuxConfigurationExtensions
                 fi
             )
             """);
-        return builder.Reconcile("linux-config-file", name, builder.Platform.Linux(probe),
+        return builder.Reconcile("linux-config-file", name, planDetails: null,
+            inspectionDetails: new Dictionary<string, string> { ["path"] = path, ["state"] = "absent" },
+            probe: builder.Platform.Linux(probe),
             (result, _) => result.ExitCode switch
             {
                 0 => new ReconcilePlan<bool>(true, true, "Managed file exists."),

@@ -11,37 +11,54 @@ public sealed record SecretProviderValidationError(string Message, string? Setti
 // Created per request and populated before any target sessions are opened.
 internal sealed class ReconcileSelections
 {
-    private readonly Dictionary<(ValueRef<ChangeResult> Output, string TargetId), ReconcileNode?> _variants = [];
+    private readonly Dictionary<(ValueRef<ChangeResult> Output, string TargetId), (string? Key, ReconcileNode? Variant)> _variants = [];
 
     public ReconcileNode? Resolve(ReconcileByTargetNode node, TargetHost target, CancellationToken cancellationToken)
     {
         var entry = (node.Output, target.Id);
-        if (_variants.TryGetValue(entry, out var variant))
-            return variant;
+        if (_variants.TryGetValue(entry, out var selection))
+            return selection.Variant;
 
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            if (node.Variants.Count > 0 && node.Select(target) is { } key)
-                node.Variants.TryGetValue(key, out variant);
+            if (node.Variants.Count > 0 && node.Select(target) is { } key && node.Variants.TryGetValue(key, out var variant))
+                selection = (key, variant);
         }
         catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
             // Inventory selectors can throw with arbitrary values in the exception message.
         }
 
-        _variants.Add(entry, variant);
-        return variant;
+        _variants.Add(entry, selection);
+        return selection.Variant;
     }
 
     public ReconcileNode? Get(ReconcileByTargetNode node, string targetId) =>
-        _variants.GetValueOrDefault((node.Output, targetId));
+        _variants.GetValueOrDefault((node.Output, targetId)).Variant;
+
+    public string? GetKey(ReconcileByTargetNode node, string targetId) =>
+        _variants.GetValueOrDefault((node.Output, targetId)).Key;
 }
 
 public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderValidationError?>? providerValidator = null)
 {
     public CheckResult Check(EngineRequest request, CancellationToken cancellationToken = default) =>
         CheckTimed(request, cancellationToken).Result;
+
+    /// <summary>Checks and describes a pipeline offline, reusing the variant selections made during validation.</summary>
+    public (CheckResult Check, PipelineInspection? Inspection) CheckAndInspect(
+        EngineRequest request, bool includeDetails, CancellationToken cancellationToken = default)
+    {
+        var reconciles = new ReconcileSelections();
+        var (check, _) = CheckTimed(request, reconciles, cancellationToken);
+        if (!check.Succeeded)
+            return (check, null);
+
+        return (check, includeDetails
+            ? PipelineInspector.InspectDetailed(request, reconciles, cancellationToken)
+            : PipelineInspector.Inspect(request, cancellationToken));
+    }
 
     public (CheckResult Result, TimeSpan Duration) CheckTimed(
         EngineRequest request, CancellationToken cancellationToken = default) =>
