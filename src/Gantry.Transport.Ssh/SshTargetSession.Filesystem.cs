@@ -127,6 +127,7 @@ public sealed partial class SshTargetSession
             parent=$(dirname -- "$path") || exit $?
             walk_directory "$parent" 1 || exit $?
             if [ "$changed" = 1 ]; then printf '%s\n' unchanged; exit 0; fi
+            (verify_parent "$parent") || exit 45
             test -x "$parent" || exit 45
             {{(apply ? """exec 7<"$parent" && flock -x 7 || exit $?""" : "")}}
             if kind=$(LC_ALL=C stat -c '%F' -- "$path" 2>&1); then

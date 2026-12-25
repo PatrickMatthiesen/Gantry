@@ -41,18 +41,24 @@ Load the template once when building the pipeline and supply its variables expli
 ```csharp
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
+using Gantry.Host;
 
-var template = LiquidTemplate.Load("templates/app.conf.liquid");
-var pipeline = PipelineBuilder.Build("configure", graph => graph.Scope(new AllTargets(), scope =>
-{
-    var serverName = scope.TargetVar<string>("serverName");
-    var bytes = scope.RenderLiquid(template, serverName, name => new Dictionary<string, object?>
+return await GantryHost.CreateBuilder(args)
+    .AddPipeline("configure", () =>
     {
-        ["server_name"] = name,
-        ["ports"] = new[] { 80, 443 }
-    });
-    scope.WriteFile(scope.Platform.Linux("/etc/app/app.conf"), bytes, backup: true);
-}));
+        var template = LiquidTemplate.Load("templates/app.conf.liquid");
+        return PipelineBuilder.Build("configure", graph => graph.Scope(new AllTargets(), scope =>
+        {
+            var serverName = scope.TargetVar<string>("serverName");
+            var bytes = scope.RenderLiquid(template, serverName, name => new Dictionary<string, object?>
+            {
+                ["server_name"] = name,
+                ["ports"] = new[] { 80, 443 }
+            });
+            scope.WriteFile(scope.Platform.Linux("/etc/app/app.conf"), bytes, backup: true);
+        }));
+    })
+    .RunAsync();
 ```
 
 Use `LiquidTemplate.Parse` for inline source. To use the same variables on every target, pass a dictionary to `RenderLiquid` directly. Gantry copies those variables when building the step. The overloads that take one or two `ValueRef<T>` inputs project variables when the target's inputs are available.

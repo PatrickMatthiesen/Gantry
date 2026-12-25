@@ -1,0 +1,9 @@
+targets:
+  - id: lab-admin01
+    address: lab-admin01.lab.arpa
+    os: windows
+    elevate: false
+    groups: [sharepoint]
+    variables:
+      ip: 192.168.2.30
+      fqdn: lab-admin01.lab.arpa

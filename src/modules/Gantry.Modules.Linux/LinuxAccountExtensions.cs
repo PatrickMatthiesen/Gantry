@@ -44,12 +44,6 @@ public static class LinuxAccountExtensions
             probeScope: AccountProbeScope);
     }
 
-    /// <summary>Ensures a Linux user using the original account creation defaults.</summary>
-    public static ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user,
-        LinuxResourceState state, int? uid, string? primaryGroup, IEnumerable<string>? groups,
-        string? home, string? shell, string? comment, bool system, string? name) =>
-        EnsureLinuxUser(builder, user, state, uid, primaryGroup, groups, home, shell, comment, system, name, createHome: null);
-
     /// <summary>Ensures a Linux user exists with the specified account attributes, or is absent.</summary>
     /// <remarks>Requires the Linux getent, GNU id and shadow account administration tools and sufficient privileges.
     /// Null attributes leave the corresponding fields unmanaged. Groups is the exact supplementary group set

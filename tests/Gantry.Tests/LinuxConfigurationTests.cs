@@ -26,21 +26,6 @@ public sealed class LinuxConfigurationTests
     private const string Validator = "visudo -cf \"$GANTRY_VALIDATION_PATH\"";
 
     [Fact]
-    public void AuthorizedKeysRetainsOriginalSignature()
-    {
-        var method = typeof(LinuxConfigurationExtensions).GetMethod(nameof(LinuxConfigurationExtensions.EnsureAuthorizedKeys),
-            [typeof(StepBuilder), typeof(string), typeof(string), typeof(string), typeof(IEnumerable<string>),
-                typeof(LinuxResourceState), typeof(string)]);
-        Assert.NotNull(method);
-        Assert.Equal(typeof(ValueRef<ChangeResult>), method.ReturnType);
-        Assert.All(method.GetParameters(), parameter => Assert.False(parameter.IsOptional));
-
-        var builder = new PipelineBuilder("Original signature");
-        builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], LinuxResourceState.Present, "Keys");
-        Assert.IsType<WriteFileNode>(builder.Build().Body[1]);
-    }
-
-    [Fact]
     public async Task AuthorizedKeysCreatesExactFileAndRepairsDrift()
     {
         var fixture = Fixture();

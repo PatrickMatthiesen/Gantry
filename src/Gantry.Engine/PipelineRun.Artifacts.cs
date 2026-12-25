@@ -30,10 +30,16 @@ internal sealed partial class PipelineRun
             ? await ReadReceipt(host, receipt).ConfigureAwait(false)
             : await ReadDigest(host, destination).ConfigureAwait(false);
         var changed = !DigestMatches(digest, artifact.Sha256);
-        if (Planning || !changed)
-            return SetChange(host, output, changed);
+        if (!changed)
+            return SetChange(host, output, false);
 
         var archive = StagePath(destination);
+        // Check the staging parent with the same guard used by cleanup before downloading or publishing.
+        if (await host.ControlSession.DeleteFileAsync(archive, apply: false, cancellationToken).ConfigureAwait(false))
+            throw new StepException("ARTIFACT_STAGE", "The artifact staging path is already occupied.");
+        if (Planning)
+            return SetChange(host, output, true);
+
         string? extracted = null;
         try
         {

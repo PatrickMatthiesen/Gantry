@@ -269,8 +269,23 @@ public sealed class PipelineInspectionDetailsTests
         Assert.Equal("omitted", operations[4].Details!["command"]);
         Assert.Equal("write", operations[4].Details!["access"]);
         Assert.Equal("true", operations[4].Details!["elevated"]);
-        var masked = PipelineInspector.InspectDetailed(Request(pipeline) with { RedactConfigurationValues = true });
-        Assert.All(masked.Tree[0].Body!, step => Assert.Equal("omitted", step.Details!["command"]));
+        var request = Request(pipeline);
+        var masked = PipelineInspector.InspectDetailed(request with
+        {
+            RedactConfigurationValues = true,
+            Environment = request.Environment with
+            {
+                Inputs = new Dictionary<string, object?>
+                {
+                    ["enabled"] = false, ["timeout"] = 4000, ["label"] = "omitted", ["mode"] = "write"
+                }
+            }
+        });
+        var maskedSteps = masked.Tree[0].Body!;
+        Assert.All(maskedSteps, step => Assert.Equal("omitted", step.Details!["command"]));
+        Assert.Equal("4000", maskedSteps[0].Details!["timeoutMs"]);
+        Assert.Equal("write", maskedSteps[1].Details!["access"]);
+        Assert.Equal("false", maskedSteps[1].Details!["preserveShellState"]);
         var serialized = JsonSerializer.Serialize(result);
         Assert.DoesNotContain("payload", serialized);
         Assert.DoesNotContain("PRIVATE_", serialized);

@@ -3,3 +3,6 @@ defaultUser: gantry
 defaultElevate: true
 inputs:
   dnsDomain: lab.arpa
+secretProviders:
+  - id: lab-env
+    kind: env

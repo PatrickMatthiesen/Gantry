@@ -15,12 +15,6 @@ public static class LinuxConfigurationExtensions
     private const UnixFileMode SudoersMode = UnixFileMode.UserRead | UnixFileMode.GroupRead;
     private const UnixFileMode CronMode = PrivateFile | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
 
-    /// <summary>Manages the entire authorized_keys file in the explicit home directory.</summary>
-    public static ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder,
-        string user, string group, string homePath, IEnumerable<string>? keys,
-        LinuxResourceState state, string? name) =>
-        EnsureAuthorizedKeys(builder, user, group, homePath, keys, state, name, exclusive: true);
-
     /// <summary>Manages authorized_keys in the explicit home directory.</summary>
     /// <remarks>Present ensures the .ssh directory and file and returns their combined change result. Absent removes only
     /// authorized_keys and leaves the directory and other files intact. Present accepts bare RSA, DSA,

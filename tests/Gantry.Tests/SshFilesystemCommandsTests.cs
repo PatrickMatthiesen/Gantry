@@ -27,8 +27,17 @@ public sealed class SshFilesystemCommandsTests
         File.CreateSymbolicLink(dangling, "missing");
         await using var session = LinuxSession();
 
+        var shared = Directory.CreateDirectory(Path.Combine(temp.Path, "shared")).FullName;
+        File.SetUnixFileMode(shared, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+        var sharedFile = Path.Combine(shared, "file");
+        File.WriteAllText(sharedFile, "keep");
+
         foreach (var apply in new[] { false, true })
         {
+            await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(sharedFile, apply).AsTask());
+            Assert.True(File.Exists(sharedFile));
             await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(directory, apply).AsTask());
             await Assert.ThrowsAsync<IOException>(() =>
                 session.DeleteFileAsync(Path.Combine(link, "child"), apply).AsTask());

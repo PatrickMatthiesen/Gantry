@@ -797,6 +797,25 @@ public sealed class EngineTests
     }
 
     [Fact]
+    public async Task ArtifactRejectsUntrustedStagingParentBeforeDownload()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Directories["/shared"] = 0;
+        host.Modes["/shared"] = UnixFileMode.GroupWrite;
+        var commands = 0;
+        host.CommandHandler = (_, _, _) => { commands++; return Pass(); };
+        var artifact = new ArtifactSpec(new Uri("https://artifacts.example.test/release.zip"),
+            new string('a', 64), "/shared/app", Extract: true);
+        var pipeline = PipelineBuilder.Build("archive", graph => graph.ArtifactInstall(graph.Platform.Linux(artifact)));
+
+        Assert.False((await fixture.Engine.PlanAsync(fixture.Request(pipeline))).Succeeded);
+        Assert.False((await fixture.Engine.ApplyAsync(fixture.Request(pipeline))).Succeeded);
+        Assert.Equal(0, commands);
+        Assert.Empty(host.Files);
+    }
+
+    [Fact]
     public async Task ExtractedArtifactPreservesFilesOutsideTheArchive()
     {
         var fixture = new EngineFixture("a");

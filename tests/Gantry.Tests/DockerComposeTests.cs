@@ -248,13 +248,14 @@ public sealed class DockerComposeTests
     [InlineData("/private/env", true, true)]
     [InlineData("/private/env", false, true)]
     [InlineData("/app/relative-include.env", true, true)]
+    [InlineData("/app/runtime.env", false, true)]
     [InlineData("/app-other/relative-include.env", true, false)]
     public async Task PlanOnlyDefersForComposeInputs(string changedPath, bool setWorkingDirectory, bool deferred)
     {
         var pipeline = PipelineBuilder.Build("Compose inputs", graph =>
         {
             graph.WriteFile(graph.Platform.Linux(changedPath), "updated"u8.ToArray());
-            graph.EnsureComposeStack(["compose.yaml", "/override/extra.yaml"],
+            graph.EnsureComposeStack([setWorkingDirectory ? "compose.yaml" : "/app/compose.yaml", "/override/extra.yaml"],
                 workingDirectory: setWorkingDirectory ? "/app" : null, envFile: "/private/env", name: Name);
         });
         var fixture = Fixture(pipeline, Snapshot(containers: [Container()]));

@@ -119,23 +119,23 @@ internal static class PipelineInspectionDetails
 
         void AddShell(DetailFields fields, PlatformProfile<ShellCommand> command, string access, bool redacted)
         {
-            fields.Add("access", access);
-            fields.Add("elevated", scopedElevation is { } elevated ? Flag(elevated)
+            fields.AddMetadata("access", access);
+            fields.AddMetadata("elevated", scopedElevation is { } elevated ? Flag(elevated)
                 : hosts.Count == 0 ? Unresolved
                 : hosts.All(host => host.Elevate) ? "true"
                 : hosts.Any(host => host.Elevate) ? "mixed" : "false");
             if (command.Reference is not null)
             {
-                fields.Add("command", redacted || redaction.OmitCommands ? "omitted" : Unresolved);
-                fields.Add("timeoutMs", Unresolved);
-                fields.Add("preserveShellState", Unresolved);
+                fields.AddMetadata("command", redacted || redaction.OmitCommands ? "omitted" : Unresolved);
+                fields.AddMetadata("timeoutMs", Unresolved);
+                fields.AddMetadata("preserveShellState", Unresolved);
                 return;
             }
             fields.AddProfile("command", command, (shell, prefix) =>
             {
                 fields.AddCommand("command", shell.Script, prefix, redacted || shell.SecretBindings is { Count: > 0 });
-                fields.Add("timeoutMs", shell.Timeout is { } timeout ? Milliseconds(timeout) : "default", prefix);
-                fields.Add("preserveShellState", shell.PreserveShellState is { } preserve ? Flag(preserve) : "default", prefix);
+                fields.AddMetadata("timeoutMs", shell.Timeout is { } timeout ? Milliseconds(timeout) : "default", prefix);
+                fields.AddMetadata("preserveShellState", shell.PreserveShellState is { } preserve ? Flag(preserve) : "default", prefix);
             });
         }
     }
@@ -230,9 +230,17 @@ internal static class PipelineInspectionDetails
             _values.TryAdd(prefix + displayKey, redaction.RedactText(value));
         }
 
-        public void AddCommand(string key, string script, string prefix = "", bool omit = false) =>
-            Add(key, omit || redaction.OmitCommands ? "omitted"
-                : DisplayText.Summarize(redaction.RedactText(script), new()) ?? "", prefix);
+        // These are Gantry-generated flags and markers. Inventory literals like "false" can match them.
+        public void AddMetadata(string key, string value, string prefix = "") =>
+            _values.TryAdd(prefix.Length == 0 ? key : prefix + char.ToUpperInvariant(key[0]) + key[1..], value);
+
+        public void AddCommand(string key, string script, string prefix = "", bool omit = false)
+        {
+            if (omit || redaction.OmitCommands)
+                AddMetadata(key, "omitted", prefix);
+            else
+                Add(key, DisplayText.Summarize(redaction.RedactText(script), new()) ?? "", prefix);
+        }
 
         public void AddReferences(string key, IEnumerable<ValueRef> references, string prefix = "") =>
             AddList(key, references.Select(reference => reference.Name), prefix);

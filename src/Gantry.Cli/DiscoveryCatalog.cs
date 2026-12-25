@@ -388,18 +388,12 @@ internal static class DiscoveryCatalog
             new("EnsureLinuxUser", "LinuxAccountExtensions", "Ensures a local user exists with managed attributes, or is absent.",
                 "Only drift in presence and managed account attributes triggers a mutation. Home creation applies on account creation.", ReconcileProbe,
                 ["scope.EnsureLinuxUser(\"reporter\", primaryGroup: \"reporting\", home: \"/home/reporter\", createHome: true);"],
-                [
-                    "ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user, LinuxResourceState state, int? uid, string? primaryGroup, IEnumerable<string>? groups, string? home, string? shell, string? comment, bool system, string? name)",
-                    "ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user, LinuxResourceState state = LinuxResourceState.Present, int? uid = null, string? primaryGroup = null, IEnumerable<string>? groups = null, string? home = null, string? shell = null, string? comment = null, bool system = false, string? name = null, bool? createHome = null)"
-                ]),
+                ["ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user, LinuxResourceState state = LinuxResourceState.Present, int? uid = null, string? primaryGroup = null, IEnumerable<string>? groups = null, string? home = null, string? shell = null, string? comment = null, bool system = false, string? name = null, bool? createHome = null)"]),
             new("EnsureAuthorizedKeys", "LinuxConfigurationExtensions", "Manages an SSH authorized_keys file in an explicit home directory.",
                 "Exclusive mode reconciles the whole file. Additive mode preserves existing entries and adds missing keys.",
                 "Plan checks the file and managed access. Additive mode reads the existing entries to merge keys.",
                 ["scope.EnsureAuthorizedKeys(\"reporter\", \"reporting\", \"/home/reporter\", [publicKey], exclusive: false);"],
-                [
-                    "ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder, string user, string group, string homePath, IEnumerable<string>? keys, LinuxResourceState state, string? name)",
-                    "ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder, string user, string group, string homePath, IEnumerable<string>? keys = null, LinuxResourceState state = LinuxResourceState.Present, string? name = null, bool exclusive = true)"
-                ]),
+                ["ValueRef<ChangeResult> EnsureAuthorizedKeys(this StepBuilder builder, string user, string group, string homePath, IEnumerable<string>? keys = null, LinuxResourceState state = LinuxResourceState.Present, string? name = null, bool exclusive = true)"]),
             new("EnsureSudoersRule", "LinuxConfigurationExtensions", "Manages a dedicated sudoers drop-in and uses visudo to validate updates.",
                 "Matching content and access produce no change.", "Plan compares the drop-in. Apply validates a changed file before publishing it.",
                 ["scope.EnsureSudoersRule(\"old-reporting\", state: LinuxResourceState.Absent);"],

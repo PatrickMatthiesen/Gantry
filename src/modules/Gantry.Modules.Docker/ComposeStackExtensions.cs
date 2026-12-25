@@ -130,17 +130,17 @@ public static class ComposeStackExtensions
     private static ReconcileProbeScope ProbeScope(string[] files, string? envFile, string? workingDirectory)
     {
         List<string> inputs = [.. files.Select(FromWorkingDirectory)];
+        List<string> directories = workingDirectory is null ? [] : [workingDirectory];
+        // Compose resolves service env_file and other relative inputs from the first file's directory.
+        var separator = inputs[0].LastIndexOfAny(['/', '\\']);
+        if (separator >= 0)
+            directories.Add(inputs[0][..(separator + 1)]);
         if (envFile is not null)
             inputs.Add(FromWorkingDirectory(envFile));
         else
-        {
             inputs.Add(FromWorkingDirectory(".env"));
-            var separator = inputs[0].LastIndexOfAny(['/', '\\']);
-            if (separator >= 0)
-                inputs.Add(inputs[0][..(separator + 1)] + ".env");
-        }
 
-        return new ReconcileProbeScope(files: inputs, directories: workingDirectory is null ? [] : [workingDirectory]);
+        return new ReconcileProbeScope(files: inputs, directories: directories);
 
         string FromWorkingDirectory(string path) => workingDirectory is null || path.StartsWith('/') ||
             path.StartsWith('\\') || (path.Length >= 2 && path[1] == ':')

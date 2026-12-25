@@ -13,19 +13,6 @@ public sealed class LinuxAccountTests
     private const string Name = "Ensure account";
     private static readonly CommandResult Missing = Row("missing");
 
-    [Fact]
-    public void OriginalUserMethodSignatureRemainsAvailable()
-    {
-        var original = typeof(LinuxAccountExtensions).GetMethod(nameof(LinuxAccountExtensions.EnsureLinuxUser),
-            [typeof(StepBuilder), typeof(string), typeof(LinuxResourceState), typeof(int?), typeof(string),
-                typeof(IEnumerable<string>), typeof(string), typeof(string), typeof(string), typeof(bool), typeof(string)]);
-        Assert.NotNull(original);
-
-        var pipeline = PipelineBuilder.Build("User", graph =>
-            graph.EnsureLinuxUser("app", LinuxResourceState.Present, null, null, null, null, null, null, false, Name));
-        Assert.Contains("useradd -- 'app' >/dev/null", Apply(pipeline, Missing));
-    }
-
     [Theory]
     [InlineData("missing", "groupadd -g '1200' -r -- 'app'", "Create group app.")]
     [InlineData("app:x:1000:", "groupmod -g '1200' -- 'app'", "Update group app: GID.")]
