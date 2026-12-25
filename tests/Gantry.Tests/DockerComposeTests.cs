@@ -240,23 +240,25 @@ public sealed class DockerComposeTests
     }
 
     [Theory]
-    [InlineData("/etc/motd", true, false)]
-    [InlineData("/etc/motd", false, false)]
-    [InlineData("/app/compose.yaml", true, true)]
-    [InlineData("/app/compose.yaml", false, true)]
-    [InlineData("/override/extra.yaml", true, true)]
-    [InlineData("/private/env", true, true)]
-    [InlineData("/private/env", false, true)]
-    [InlineData("/app/relative-include.env", true, true)]
-    [InlineData("/app/runtime.env", false, true)]
-    [InlineData("/app-other/relative-include.env", true, false)]
-    public async Task PlanOnlyDefersForComposeInputs(string changedPath, bool setWorkingDirectory, bool deferred)
+    [InlineData("/etc/motd", "compose.yaml", "/app", false)]
+    [InlineData("/etc/motd", "/app/compose.yaml", null, false)]
+    [InlineData("/app/compose.yaml", "compose.yaml", "/app", true)]
+    [InlineData("/app/compose.yaml", "/app/compose.yaml", null, true)]
+    [InlineData("/override/extra.yaml", "compose.yaml", "/app", true)]
+    [InlineData("/private/env", "compose.yaml", "/app", true)]
+    [InlineData("/private/env", "/app/compose.yaml", null, true)]
+    [InlineData("/app/relative-include.env", "compose.yaml", "/app", true)]
+    [InlineData("/app/runtime.env", "/app/compose.yaml", null, true)]
+    [InlineData("runtime.env", "compose.yaml", null, true)]
+    [InlineData("/app-other/relative-include.env", "compose.yaml", "/app", false)]
+    public async Task PlanOnlyDefersForComposeInputs(string changedPath, string composeFile,
+        string? workingDirectory, bool deferred)
     {
         var pipeline = PipelineBuilder.Build("Compose inputs", graph =>
         {
             graph.WriteFile(graph.Platform.Linux(changedPath), "updated"u8.ToArray());
-            graph.EnsureComposeStack([setWorkingDirectory ? "compose.yaml" : "/app/compose.yaml", "/override/extra.yaml"],
-                workingDirectory: setWorkingDirectory ? "/app" : null, envFile: "/private/env", name: Name);
+            graph.EnsureComposeStack([composeFile, "/override/extra.yaml"],
+                workingDirectory: workingDirectory, envFile: "/private/env", name: Name);
         });
         var fixture = Fixture(pipeline, Snapshot(containers: [Container()]));
         var target = fixture.Target("node").WithFile(changedPath, "old");

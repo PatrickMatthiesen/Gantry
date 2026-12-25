@@ -133,8 +133,7 @@ public static class ComposeStackExtensions
         List<string> directories = workingDirectory is null ? [] : [workingDirectory];
         // Compose resolves service env_file and other relative inputs from the first file's directory.
         var separator = inputs[0].LastIndexOfAny(['/', '\\']);
-        if (separator >= 0)
-            directories.Add(inputs[0][..(separator + 1)]);
+        directories.Add(separator < 0 ? "." : inputs[0][..(separator + 1)]);
         if (envFile is not null)
             inputs.Add(FromWorkingDirectory(envFile));
         else
