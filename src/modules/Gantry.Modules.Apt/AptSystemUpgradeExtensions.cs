@@ -17,12 +17,6 @@ public enum AptUpgradeMode
 public static class AptSystemUpgradeExtensions
 {
     /// <summary>Upgrades the installed system packages using APT.</summary>
-    public static ValueRef<ChangeResult> EnsureAptSystemUpgrade(
-        this StepBuilder builder, AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean,
-        string? name) =>
-        EnsureAptSystemUpgrade(builder, mode, updateCache, autoremove, autoclean, name, cacheValidTime: null);
-
-    /// <summary>Upgrades the installed system packages using APT.</summary>
     /// <remarks>
     /// Safe uses apt-get upgrade and refuses new packages and package removal. Full uses apt-get dist-upgrade,
     /// which may install dependencies and remove packages. Explicit autoremove runs separately
@@ -54,7 +48,6 @@ public static class AptSystemUpgradeExtensions
         return builder.Reconcile<bool>(
             kind: "apt-system-upgrade",
             name: name ?? $"Ensure APT system upgrade ({mode})",
-            planDetails: null,
             inspectionDetails: inspectionDetails,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildCommand(mode, autoremove, autoclean, simulate: true, cacheRefresh: cacheRefresh)),
             decide: (result, _) => Decide(result, mode, cacheRefresh, autoremove, autoclean),
@@ -64,7 +57,8 @@ public static class AptSystemUpgradeExtensions
                 using var output = ReadOutput(result, simulate: false);
                 var operations = ReadOperations(output, mode, autoremove, autoclean, simulate: false);
                 return new ChangeResult(operations.PackagesChanged);
-            });
+            },
+            probeScope: AptCacheRefresh.ProbeScope);
     }
 
     private const string UpgradeMarker = "gantry-apt-upgrade";

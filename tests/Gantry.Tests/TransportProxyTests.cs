@@ -88,7 +88,7 @@ public sealed class TransportProxyTests
             new("::SetInheritedDacl($source, $file.SafeFileHandle)", "published"),
             new("::Move($source, $destination, 1)", "published"),
             new("[IO.Directory]::Delete(", ""),
-            new("[IO.File]::Delete($path)", ""),
+            new("[Gantry.FileRemoval]::Check($path, $true)", "changed"),
             new("ToBase64CharArray", ExitCode: 44),
             new("LastWriteTimeUtc", ExitCode: 44));
         await using var session = ShellSession(stream);
@@ -111,7 +111,7 @@ public sealed class TransportProxyTests
         Assert.True(await session.PublishStagedFileAsync(staged, destination, expected: null, preserveStagedAccess: true));
         Assert.DoesNotContain("::SetInheritedDacl($source, $file.SafeFileHandle)", stream.LastCommand);
         await session.DeleteStagedFileAsync(staged);
-        await session.DeleteFileAsync(destination);
+        Assert.True(await session.DeleteFileAsync(destination, apply: true));
         Assert.Null(await session.ReadFileAsync(destination));
         Assert.Null(await session.StatAsync(destination));
         Assert.Equal(0, stream.PendingCommands);
@@ -123,14 +123,14 @@ public sealed class TransportProxyTests
         var stream = new FileShellStream(
             new("CreatePrivateDirectory($directory", ExitCode: 1),
             new("CreatePrivateDirectory($directory", Payload: []),
-            new("[IO.File]::Delete($path)"));
+            new("[Gantry.FileRemoval]::Check($path, $true)", "unchanged"));
         await using var session = ShellSession(stream);
         const string destination = @"C:\deploy\file";
         var staged = await session.GetFileStagePathAsync(destination, Guid.Empty);
 
         await Assert.ThrowsAsync<IOException>(async () => await session.StageFileAsync(staged, "test"u8.ToArray()));
         await session.StageFileAsync(staged, ReadOnlyMemory<byte>.Empty);
-        await session.DeleteFileAsync(destination);
+        Assert.False(await session.DeleteFileAsync(destination, apply: true));
         Assert.Equal(0, stream.PayloadWrites);
         Assert.Equal(0, stream.PendingCommands);
     }

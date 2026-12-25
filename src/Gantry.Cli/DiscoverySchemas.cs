@@ -33,25 +33,19 @@ internal static class DiscoverySchemas
         return root;
     }
 
-    private static Dictionary<string, object> Solution()
+    private static Dictionary<string, object> Solution() => Object(new
     {
-        var schema = Object(new
-        {
-            name = NonEmptyText,
-            host = NonEmptyText,
-            environments = ArrayOf(NonEmptyText),
-            projects = ArrayOf(NonEmptyText),
-            pipelineProjects = ArrayOf(NonEmptyText),
-            defaultEnvironment = NonEmptyText,
-            defaults = Map,
-            environmentSchema = Reference("inputSchema"),
-            targetSchemas = ArrayOf(Reference("targetSchema")),
-            sshProxies = Proxies,
-            defaultProxy = NonEmptyText
-        }, "name");
-        schema["not"] = new { required = new[] { "projects", "pipelineProjects" } };
-        return schema;
-    }
+        name = NonEmptyText,
+        host = NonEmptyText,
+        environments = ArrayOf(NonEmptyText),
+        projects = ArrayOf(NonEmptyText),
+        defaultEnvironment = NonEmptyText,
+        defaults = Map,
+        environmentSchema = Reference("inputSchema"),
+        targetSchemas = ArrayOf(Reference("targetSchema")),
+        sshProxies = Proxies,
+        defaultProxy = NonEmptyText
+    }, "name");
 
     private static Dictionary<string, object> Environment() => Object(new
     {

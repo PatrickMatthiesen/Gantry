@@ -56,6 +56,12 @@ public static class LinuxGroupMembershipExtensions
         return builder.Reconcile<object?>(
             kind: "linux-group-member",
             name: name ?? $"Ensure Linux group {group} member {member} {state}",
+            inspectionDetails: new Dictionary<string, string>
+            {
+                ["group"] = group,
+                ["member"] = member,
+                ["state"] = desired
+            },
             probe: PlatformProfile<ShellCommand>.LinuxOnly(Command(setup + "membership\n")),
             decide: (result, _) =>
             {
@@ -94,7 +100,8 @@ public static class LinuxGroupMembershipExtensions
                 "changed" => new ChangeResult(true),
                 "unchanged" => new ChangeResult(false),
                 _ => throw new InvalidOperationException("Linux group membership verification returned an invalid status.")
-            });
+            },
+            probeScope: LinuxAccountExtensions.AccountProbeScope);
     }
 
     private static ShellCommand Command(string script) =>

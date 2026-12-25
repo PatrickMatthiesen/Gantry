@@ -1,0 +1,9 @@
+# Replace the example address with a reachable target before running plan or apply.
+targets:
+  - id: nginx-target-suffix
+    address: 192.0.2.24
+    os: linux
+    groups: [nginx]
+    variables:
+      ip: 192.0.2.24
+      fqdn: nginx-target-suffix.example.com

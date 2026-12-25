@@ -3,13 +3,12 @@ using System.Formats.Tar;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
-using Gantry.Cli;
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Samples.Homelab;
 using Gantry.Secrets;
+using Gantry.Testing;
 using Spectre.Console;
 using Xunit;
 
@@ -72,7 +71,8 @@ public sealed class EndToEndIntegrationTests
                 Out = new AnsiConsoleOutput(terminal),
                 Interactive = InteractionSupport.No
             });
-            var exit = await Program.RunAsync([command, .. arguments], fixture.Factory, console, output);
+            var exit = await HomelabPipelines.CreateBuilder([command, .. arguments])
+                .RunAsync(console, output, serviceFactory: fixture.Factory);
             var ndjson = output.ToString();
             Assert.True(exit == expectedExitCode, $"Unexpected exit code {exit} for {command}.\n{ndjson}\n{terminal}");
             Assert.Empty(terminal.ToString());
@@ -109,10 +109,6 @@ public sealed class EndToEndIntegrationTests
             }
 
             Solution = Path.GetFullPath(Path.Combine(_directory.FullName, SolutionLoader.DefaultFileName));
-            File.WriteAllText(Solution, File.ReadAllText(Solution)
-                .Replace("../../src/Gantry.Cli/Gantry.Cli.csproj", "Pipelines.csproj", StringComparison.Ordinal));
-            File.WriteAllText(Path.Combine(_directory.FullName, "Pipelines.csproj"),
-                "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
             var linux = Artifact(TargetOs.Linux);
             var windows = Artifact(TargetOs.Windows);
             File.WriteAllText(Path.Combine(_directory.FullName, "projects", "metrics", "config.yaml"), $"""

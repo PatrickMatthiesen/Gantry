@@ -1,0 +1,9 @@
+# Replace the example address with a reachable target before running plan or apply.
+targets:
+  - id: monitoring-target-suffix
+    address: 192.0.2.23
+    os: linux
+    groups: [monitoring]
+    variables:
+      ip: 192.0.2.23
+      fqdn: monitoring-target-suffix.example.com

@@ -70,6 +70,12 @@ main() (
     if [[ ! -L "$link" ]]; then
         ln -s "$binary" "$link"
     fi
+    template_archive="gantry-templates-$version.zip"
+    if awk -v name="$template_archive" '$2 == name || $2 == "*" name { found = 1 } END { exit !found }' "$tmp_dir/SHA256SUMS.txt"; then
+        if ! "$binary" templates update; then
+            printf 'Could not cache project templates. Retry with gantry templates update.\n' >&2
+        fi
+    fi
 
     printf 'Installed Gantry %s at %s\n' "$version" "$link"
     case ":${PATH:-}:" in

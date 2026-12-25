@@ -21,13 +21,6 @@ public enum AptPackageState
 public static class AptPackageExtensions
 {
     /// <summary>Ensures a binary package by name, optionally at an exact version.</summary>
-    public static ValueRef<ChangeResult> EnsureAptPackage(
-        this StepBuilder builder, string package, AptPackageState state, string? version, bool updateCache,
-        bool noInstallRecommends, bool purge, bool autoremove, string? name) =>
-        EnsureAptPackage(builder, package, state, version, updateCache, noInstallRecommends, purge, autoremove, name,
-            cacheValidTime: null);
-
-    /// <summary>Ensures a binary package by name, optionally at an exact version.</summary>
     /// <remarks>
     /// Latest compares the installed version with the target's cached APT candidate, allowing downgrades.
     /// purge and autoremove apply only to removal, and noInstallRecommends only to installation.
@@ -59,13 +52,6 @@ public static class AptPackageExtensions
     }
 
     /// <summary>Ensures several binary packages in one reconciliation.</summary>
-    public static ValueRef<ChangeResult> EnsureAptPackages(
-        this StepBuilder builder, IEnumerable<string> packages, AptPackageState state,
-        bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name) =>
-        EnsureAptPackages(builder, packages, state, updateCache, noInstallRecommends, purge, autoremove, name,
-            cacheValidTime: null);
-
-    /// <summary>Ensures several binary packages in one reconciliation.</summary>
     /// <remarks>
     /// Latest uses cached candidates, allowing downgrades.
     /// purge and autoremove apply only to removal, and noInstallRecommends only to installation.
@@ -93,12 +79,6 @@ public static class AptPackageExtensions
         return Ensure(builder, requests, state, new AptCacheRefresh(updateCache, cacheValidTime),
             noInstallRecommends, purge, autoremove, name);
     }
-
-    /// <summary>Ensures several binary packages at their respective exact versions, allowing downgrades.</summary>
-    public static ValueRef<ChangeResult> EnsureAptPackages(
-        this StepBuilder builder, IReadOnlyDictionary<string, string> versions,
-        bool updateCache, bool noInstallRecommends, string? name) =>
-        EnsureAptPackages(builder, versions, updateCache, noInstallRecommends, name, cacheValidTime: null);
 
     /// <summary>Ensures several binary packages at their respective exact versions, allowing downgrades.</summary>
     /// <remarks>
@@ -162,7 +142,8 @@ public static class AptPackageExtensions
             probe: PlatformProfile<ShellCommand>.LinuxOnly(BuildProbe(packages, state, cacheRefresh)),
             decide: (result, _) => Decide(packages, state, purge, cacheRefresh, result),
             apply: (plan, _) => BuildApply(packages, plan, state, cacheRefresh, noInstallRecommends, purge, autoremove),
-            result: result => ApplyResult(packages, state, purge, result));
+            result: result => ApplyResult(packages, state, purge, result),
+            probeScope: AptCacheRefresh.ProbeScope);
     }
 
     private const string ReadOnlyCache = "apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=";

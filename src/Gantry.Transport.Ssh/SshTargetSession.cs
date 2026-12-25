@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Transport.Shared;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 using Renci.SshNet.Sftp;
@@ -203,34 +204,6 @@ public sealed partial class SshTargetSession : ITargetSession
             throw new IOException("Could not replace the target file atomically.");
     }
 
-    public async ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default)
-    {
-        ThrowIfDisposed();
-        if (Target.Os == TargetOs.Linux)
-        {
-            await RequireFileCommandAsync(new ShellCommand($"rm -f -- {LinuxPath(path)}"), cancellationToken).ConfigureAwait(false);
-            return;
-        }
-        if (_sftp is null)
-        {
-            await DeleteWindowsShellAsync(path, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        try
-        {
-            var entry = await FindEntryAsync(_sftp, SftpFilePath(path), cancellationToken).ConfigureAwait(false);
-            if (entry?.IsDirectory == true)
-                throw new IOException("The path names a directory.");
-            if (entry is not null)
-                await entry.DeleteAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (SftpPathNotFoundException)
-        {
-            // Deleting an already absent path is safe to retry.
-        }
-    }
-
     // SSH.NET canonicalizes a path before GetAsync and DeleteFileAsync, which can
     // resolve the leaf symlink. Directory entries retain the actual leaf name.
     private async ValueTask<ISftpFile?> FindEntryAsync(SftpClient sftp, string path, CancellationToken cancellationToken)
@@ -266,14 +239,21 @@ public sealed partial class SshTargetSession : ITargetSession
     public ValueTask<CommandResult> ExecuteAsync(ShellCommand command, CancellationToken cancellationToken = default) =>
         ExecuteAsync(command, null, cancellationToken);
 
-    public ValueTask<CommandResult> ExecuteAsync(
+    public async ValueTask<CommandResult> ExecuteAsync(
         ShellCommand command, string? workingDirectory, CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         ArgumentNullException.ThrowIfNull(command);
         if (_preserveShellState && _shell.Shell == ShellKind.Sh && command.PreserveShellState is null)
             command = command with { PreserveShellState = true };
-        return _shell.ExecuteAsync(command, workingDirectory, cancellationToken);
+        try
+        {
+            return await _shell.ExecuteAsync(command, workingDirectory, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SshConnectionException exception)
+        {
+            throw new IOException("The SSH session disconnected during command execution.", exception);
+        }
     }
 
     public async ValueTask<bool> CheckElevationAsync(CancellationToken cancellationToken = default)

@@ -38,14 +38,20 @@ public static partial class WindowsAccountExtensions
             function Get-User { Get-LocalUser | Where-Object { $_.Name -ieq $name } }
             """;
         var label = name ?? $"Ensure local Windows user {user.Name} {user.State}";
+        var details = new Dictionary<string, string>
+        {
+            ["user"] = user.Name,
+            ["state"] = user.State.ToString().ToLowerInvariant()
+        };
         if (user.State == WindowsResourceState.Absent)
         {
             if (user.Description is not null || user.FullName is not null || user.Enabled is not null ||
                 user.PasswordNeverExpires is not null)
                 throw new ArgumentException("Local user attributes require Present state.", nameof(user));
-            return WindowsResourceScript.Reconcile(s, "win-local-user", label,
+            return WindowsResourceScript.Reconcile(s, "win-local-user", label, details,
                 setup + "\nfunction Test-State { return ($null -eq (Get-User)) }",
-                "$current = Get-User\nif ($null -ne $current) { Remove-LocalUser -SID $current.SID }");
+                "$current = Get-User\nif ($null -ne $current) { Remove-LocalUser -SID $current.SID }",
+                probeScope: LiveStateProbe);
         }
 
         var fields = "";
@@ -72,7 +78,10 @@ public static partial class WindowsAccountExtensions
                 """;
         }
         if (user.Enabled is { } enabled)
+        {
+            details["enabled"] = enabled ? "true" : "false";
             conditions += $"\nif ($current.Enabled -ne {Boolean(enabled)}) {{ return $false }}";
+        }
         setup += "\n" + $$"""
             $attributes = @{}
             {{fields}}
@@ -92,7 +101,7 @@ public static partial class WindowsAccountExtensions
         var enableGuard = user.Enabled == true
             ? "if (-not $current.Enabled -and ($null -eq $current.PasswordLastSet -or -not $current.PasswordRequired)) { throw 'Cannot enable a local user without a configured required password. Configure a password separately before enabling the account.' }"
             : "";
-        return WindowsResourceScript.Reconcile(s, "win-local-user", label, setup, $$"""
+        return WindowsResourceScript.Reconcile(s, "win-local-user", label, details, setup, $$"""
             $current = Get-User
             if ($null -eq $current) {
                 {{(user.Enabled == true ? "throw 'Cannot enable a newly created local user without a password. Set Enabled to false or null on creation, configure a password separately, and then enable the account.'" : """
@@ -110,7 +119,7 @@ public static partial class WindowsAccountExtensions
                 }
             }
             {{changeEnabled}}
-            """);
+            """, probeScope: LiveStateProbe);
     }
 
     /// <summary>Ensures a resolvable local or domain principal is a member of a local Windows group or is absent from it.</summary>
@@ -151,7 +160,13 @@ public static partial class WindowsAccountExtensions
         var command = state == WindowsResourceState.Present ? "Add-LocalGroupMember" : "Remove-LocalGroupMember";
         return WindowsResourceScript.Reconcile(s, "win-local-group-member",
             name ?? $"Ensure local Windows group {group} member {member} {state}",
-            setup, $"{command} -SID $group.SID -Member $sid -Confirm:$false");
+            new Dictionary<string, string>
+            {
+                ["group"] = group,
+                ["member"] = member,
+                ["state"] = state.ToString().ToLowerInvariant()
+            }, setup, $"{command} -SID $group.SID -Member $sid -Confirm:$false",
+            probeScope: LiveStateProbe);
     }
 
     /// <summary>Ensures a resolvable principal is assigned or removed from a local Windows user right.</summary>
@@ -208,7 +223,13 @@ public static partial class WindowsAccountExtensions
             if (@($entries | Where-Object { Test-Assignment $_ }).Count -eq 0) { $entries += $assignment }
             """ : "$entries = @($entries | Where-Object { -not (Test-Assignment $_) })";
         return WindowsResourceScript.Reconcile(s, "win-user-right",
-            name ?? $"Ensure Windows user right {right} for {principal} {state}", setup, $$"""
+            name ?? $"Ensure Windows user right {right} for {principal} {state}",
+            new Dictionary<string, string>
+            {
+                ["right"] = right,
+                ["principal"] = principal,
+                ["state"] = present ? "present" : "absent"
+            }, setup, $$"""
             $entries = @(Get-Assignments)
             {{update}}
             $policy = Join-Path $temp 'policy.inf'

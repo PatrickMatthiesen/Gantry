@@ -6,6 +6,6 @@ inputs:
   dnsDomain: home.arpa
 secretProviders:
   - id: homelab-vault
-    kind: azure-key-vault
+    kind: azureKeyVault
     settings:
       vaultUri: https://gantry-homelab.vault.azure.net/

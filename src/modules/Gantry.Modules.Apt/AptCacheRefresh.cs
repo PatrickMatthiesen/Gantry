@@ -1,10 +1,13 @@
 using System.Globalization;
 using System.Text;
+using Gantry.Core.Ir;
 
 namespace Gantry.Modules.Apt;
 
 internal readonly struct AptCacheRefresh(bool enabled, TimeSpan? cacheValidTime)
 {
+    internal static ReconcileProbeScope ProbeScope { get; } = new(directories: ["/etc/apt"]);
+
     private const string Marker = "gantry-apt-cache";
     private const string SuccessStamp = "/var/lib/apt/gantry-update-success-stamp";
     private readonly TimeSpan? _validTime = Validate(cacheValidTime);

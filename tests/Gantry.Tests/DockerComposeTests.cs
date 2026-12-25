@@ -240,6 +240,34 @@ public sealed class DockerComposeTests
     }
 
     [Theory]
+    [InlineData("/etc/motd", true, false)]
+    [InlineData("/etc/motd", false, false)]
+    [InlineData("/app/compose.yaml", true, true)]
+    [InlineData("/app/compose.yaml", false, true)]
+    [InlineData("/override/extra.yaml", true, true)]
+    [InlineData("/private/env", true, true)]
+    [InlineData("/private/env", false, true)]
+    [InlineData("/app/relative-include.env", true, true)]
+    [InlineData("/app-other/relative-include.env", true, false)]
+    public async Task PlanOnlyDefersForComposeInputs(string changedPath, bool setWorkingDirectory, bool deferred)
+    {
+        var pipeline = PipelineBuilder.Build("Compose inputs", graph =>
+        {
+            graph.WriteFile(graph.Platform.Linux(changedPath), "updated"u8.ToArray());
+            graph.EnsureComposeStack(["compose.yaml", "/override/extra.yaml"],
+                workingDirectory: setWorkingDirectory ? "/app" : null, envFile: "/private/env", name: Name);
+        });
+        var fixture = Fixture(pipeline, Snapshot(containers: [Container()]));
+        var target = fixture.Target("node").WithFile(changedPath, "old");
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertStep("node", Name, deferred ? PlanDisposition.Deferred : PlanDisposition.NoChange);
+
+        target.AssertCommandInvoked(Probe(pipeline), deferred ? 0 : 1);
+        target.AssertFile(changedPath, "old");
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

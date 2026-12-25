@@ -98,9 +98,9 @@ public sealed class PipelineInspectionDetailsTests
         var pipeline = PipelineBuilder.Build("Packages", steps =>
         {
             steps.EnsurePackage(new PackageSpec("fixture-web", Apt: "fixture-deb", Dnf: "fixture-rpm"));
-            steps.Reconcile<int>("fixture", "Custom details", null,
-                new Dictionary<string, string> { ["fixture-key-1"] = "fixture-value-2" },
-                steps.Platform.Linux(new ShellCommand("probe")), (_, _) => throw Callback(), (_, _) => throw Callback());
+            steps.Reconcile<int>("fixture", "Custom details", steps.Platform.Linux(new ShellCommand("probe")),
+                (_, _) => throw Callback(), (_, _) => throw Callback(),
+                inspectionDetails: new Dictionary<string, string> { ["fixture-key-1"] = "fixture-value-2" });
         });
         var apt = Target("linux-apt", "apt") with { Variables = new Dictionary<string, object?> { ["rank"] = 1 } };
         var dnf = Target("linux-dnf", "dnf") with { Variables = new Dictionary<string, object?> { ["rank"] = 2 } };
@@ -190,7 +190,9 @@ public sealed class PipelineInspectionDetailsTests
         Assert.Equal("Publish config", result.Tree[3].Details!["ifChanged"]);
         var serialized = JsonSerializer.Serialize(result);
         Assert.DoesNotContain("literal-file-payload", serialized);
-        Assert.DoesNotContain("opaque-validator-payload", serialized);
+        Assert.Equal("opaque-validator-payload %s", file["validateCommand"]);
+        var masked = PipelineInspector.InspectDetailed(Request(pipeline) with { RedactConfigurationValues = true });
+        Assert.Equal("omitted", masked.Tree[0].Details!["validateCommand"]);
     }
 
     [Theory]
@@ -237,13 +239,13 @@ public sealed class PipelineInspectionDetailsTests
     }
 
     [Fact]
-    public void ShellDetailsOmitScriptsAndEnvironmentAndMarkDynamicCommandsUnresolved()
+    public void ShellDetailsShowOnlyPublicCommandsAndNeverShowEnvironmentValues()
     {
         var pipeline = PipelineBuilder.Build("Shell", steps => steps.ElevatedSession("Root", shell =>
         {
-            shell.ReadExec(new ShellCommand("opaque read payload",
+            shell.ReadExec(new ShellCommand("hostname",
                 new Dictionary<string, string> { ["PRIVATE_ENV_NAME"] = "opaque environment payload" }, TimeSpan.FromSeconds(4)));
-            shell.ExecWrite(new ShellCommand("opaque write payload") { PreserveShellState = false });
+            shell.ExecWrite(new ShellCommand("systemctl restart fixture") { PreserveShellState = false });
             shell.ReadExec(new ValueRef<ShellCommand>("opaque dynamic reference name"));
             shell.ReadExec(new ShellCommand("explicitly redacted payload", Timeout: TimeSpan.FromSeconds(7)), redacted: true);
             shell.ExecWrite(new ShellCommand("secret binding payload")
@@ -255,18 +257,53 @@ public sealed class PipelineInspectionDetailsTests
         var result = PipelineInspector.InspectDetailed(Request(pipeline));
         var operations = Assert.Single(result.Tree).Body!;
         Assert.Equal("read", operations[0].Details!["access"]);
-        Assert.Equal("omitted", operations[0].Details!["command"]);
+        Assert.Equal("hostname", operations[0].Details!["command"]);
         Assert.Equal("4000", operations[0].Details!["timeoutMs"]);
         Assert.Equal("true", operations[0].Details!["elevated"]);
         Assert.Equal("write", operations[1].Details!["access"]);
         Assert.Equal("false", operations[1].Details!["preserveShellState"]);
         Assert.Equal("unresolved", operations[2].Details!["command"]);
-        Assert.Null(operations[3].Details);
-        Assert.Null(operations[4].Details);
+        Assert.Equal("systemctl restart fixture", operations[1].Details!["command"]);
+        Assert.Equal("omitted", operations[3].Details!["command"]);
+        Assert.Equal("7000", operations[3].Details!["timeoutMs"]);
+        Assert.Equal("omitted", operations[4].Details!["command"]);
+        Assert.Equal("write", operations[4].Details!["access"]);
+        Assert.Equal("true", operations[4].Details!["elevated"]);
+        var masked = PipelineInspector.InspectDetailed(Request(pipeline) with { RedactConfigurationValues = true });
+        Assert.All(masked.Tree[0].Body!, step => Assert.Equal("omitted", step.Details!["command"]));
         var serialized = JsonSerializer.Serialize(result);
         Assert.DoesNotContain("payload", serialized);
         Assert.DoesNotContain("PRIVATE_", serialized);
         Assert.DoesNotContain("opaque", serialized);
+    }
+
+    [Fact]
+    public void PublicCommandsAreRedactedBeforeTruncationAndSanitizedForDisplay()
+    {
+        const string secret = "sample-do-not-display";
+        var script = "echo\n\t" + new string('x', 221) + secret + new string('y', 80);
+        var pipeline = PipelineBuilder.Build("Shell", steps =>
+        {
+            steps.ExecWrite(new ShellCommand(script));
+            steps.ExecWrite(new ShellCommand("private"), redacted: true);
+            steps.TransformFile(steps.Platform.Linux("/tmp/a"), _ => throw Callback(), validateCommand: $"verify {secret} %s");
+        });
+        var request = Request(pipeline);
+        var result = PipelineInspector.InspectDetailed(request with
+        {
+            Environment = request.Environment with
+            {
+                Inputs = new Dictionary<string, object?> { ["hidden"] = secret },
+                EnvironmentSchema = new InputSchema([new InputField("hidden", InputFieldType.String) { Sensitive = true }])
+            }
+        });
+        var command = result.Tree[0].Details!["command"];
+        Assert.Equal(240, command.Length);
+        Assert.StartsWith("echo x", command);
+        Assert.Contains("[REDACTED]", command);
+        Assert.EndsWith("…", command);
+        Assert.Equal("omitted", result.Tree[1].Details!["command"]);
+        Assert.Equal("verify [REDACTED] %s", result.Tree[2].Details!["validateCommand"]);
     }
 
     [Fact]
@@ -286,8 +323,8 @@ public sealed class PipelineInspectionDetailsTests
                 (_, _) => throw Callback(), (_, _) => throw Callback());
 
             void AddReconcile(string name, ShellCommand command, IReadOnlyDictionary<string, string> metadata, bool redacted) =>
-                steps.Reconcile<int>("fixture", name, null, metadata, steps.Platform.Linux(command),
-                    (_, _) => throw Callback(), (_, _) => throw Callback(), redacted: redacted);
+                steps.Reconcile<int>("fixture", name, steps.Platform.Linux(command),
+                    (_, _) => throw Callback(), (_, _) => throw Callback(), redacted: redacted, inspectionDetails: metadata);
         });
         var inactive = new TargetHost("inactive", "inactive.example.test", TargetOs.Linux)
         {

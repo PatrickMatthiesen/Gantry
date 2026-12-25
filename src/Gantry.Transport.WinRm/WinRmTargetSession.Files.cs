@@ -170,10 +170,10 @@ internal sealed partial class WinRmTargetSession
             throw new IOException("Could not replace the target file atomically.");
     }
 
-    public async ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default)
+    public async ValueTask<bool> DeleteFileAsync(string path, bool apply, CancellationToken cancellationToken = default)
     {
         var literal = await WindowsPathAsync(path, cancellationToken, file: true).ConfigureAwait(false);
-        await RequireFileCommandAsync(WindowsFileCommands.DeleteFileCommand(literal), cancellationToken)
+        return await ExecuteEnsureAsync(WindowsFileCommands.DeleteFileCommand(literal, apply), cancellationToken)
             .ConfigureAwait(false);
     }
 

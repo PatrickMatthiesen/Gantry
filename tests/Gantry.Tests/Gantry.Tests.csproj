@@ -9,6 +9,7 @@
     <ProjectReference Include="../../src/Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <ProjectReference Include="../../src/Gantry.Transport.WinRm/Gantry.Transport.WinRm.csproj" />
     <ProjectReference Include="../../src/Gantry.Secrets/Gantry.Secrets.csproj" />
+    <ProjectReference Include="../../src/modules/Gantry.Secrets.AzureKeyVault/Gantry.Secrets.AzureKeyVault.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Secrets.CyberArk/Gantry.Secrets.CyberArk.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Secrets.Infisical/Gantry.Secrets.Infisical.csproj" />
     <ProjectReference Include="../../src/modules/Gantry.Secrets.OpenBao/Gantry.Secrets.OpenBao.csproj" />
@@ -25,6 +26,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../samples/ansible-migration/gantry/NginxPipeline.cs" Link="Fixtures/AnsibleMigration/NginxPipeline.cs" />
+    <Compile Include="../../samples/homelab/Pipelines/*.cs" Link="Fixtures/Homelab/%(Filename)%(Extension)" />
     <Compile Include="../../samples/portable/PortableMaintenance.cs" Link="Fixtures/Portable/PortableMaintenance.cs" />
     <None Include="../../samples/ansible-migration/gantry/gantry.solution.yaml" Link="Fixtures/AnsibleMigration/gantry.solution.yaml" CopyToOutputDirectory="PreserveNewest" />
     <None Include="../../samples/ansible-migration/gantry/environments/demo.yaml" Link="Fixtures/AnsibleMigration/environments/demo.yaml" CopyToOutputDirectory="PreserveNewest" />

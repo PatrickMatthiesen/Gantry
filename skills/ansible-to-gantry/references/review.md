@@ -8,12 +8,12 @@
 
    ```sh
    gantry list
-   gantry show web-config --env dev --target web-01 --redact
+   gantry show web-config --details --env dev --target web-01 --redact
    gantry check web-config --env dev --target web-01 --explain --redact
    gantry check --all
    ```
 
-4. Test the registered factory with `Gantry.Testing.PipelineFixture` and synthetic targets. Verify plan leaves state untouched, the first apply makes the expected changes, and the second leaves state and action counts unchanged. Cover excluded hosts, skipped branches, staged validation failure, and rescue where relevant. Mock probes for both apply's preflight and execution.
+4. Test the registered factory with `Gantry.Testing.PipelineFixture` and synthetic targets. Verify plan leaves state untouched, the first apply makes the expected changes, and the second leaves state and action counts unchanged. Cover excluded hosts, skipped branches, staged validation failure, and rescue where relevant. Simulate only probes owned by the pipeline. Inspect built-in module declarations with `gantry show --details` and reserve live behavior for authorized integration tests.
 5. Get separate authorization for a live plan and a live apply. Name the pipeline, environment, and targets. Review reachable probes and controller reads before either command because preflight connects and runs them. Where supported, `plan --skip-secrets` defers secret file resolution and comparison and can defer dependent steps. Record the resulting coverage gap. Apply resolves secrets.
 6. With apply confirmation support, interactive apply shows the preflight plan and defaults to declining. Declining skips the apply phase. JSON and noninteractive apply require `--yes` after separate live apply authorization. Verify support in the host as well as the CLI. Older hosts can apply immediately after preflight, and a custom engine without interactive approval support can require `--yes`. Always pass `--env` explicitly, as required for protected environments. Inspect every target matching the quoted `--target` glob, including any hosts needed for scope exports.
 

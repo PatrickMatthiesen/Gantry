@@ -6,7 +6,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Host;
 using Gantry.Secrets.Infisical;
 using Spectre.Console;

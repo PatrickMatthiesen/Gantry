@@ -4,10 +4,9 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
 using Gantry.Secrets;
 using Gantry.Testing;
-using Gantry.Transport.Ssh;
+using Gantry.Transport.Shared;
 using Xunit;
 
 namespace Gantry.Tests;

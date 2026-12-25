@@ -8,6 +8,7 @@ using Gantry.Modules.Docker;
 using Gantry.Modules.Linux;
 using Gantry.Modules.Packages;
 using Gantry.Modules.Windows;
+using Gantry.Secrets.AzureKeyVault;
 using Gantry.Secrets.CyberArk;
 using Gantry.Secrets.Infisical;
 using Gantry.Secrets.OpenBao;
@@ -54,7 +55,7 @@ public sealed class CliDiscoveryTests
     {
         var modules = await RunJson("modules");
         var catalog = modules.GetProperty("modules").EnumerateArray().ToArray();
-        Assert.Equal(["apt", "core", "cyberark", "dnf", "docker", "infisical", "linux", "openbao", "packages", "passbolt", "windows"],
+        Assert.Equal(["apt", "azureKeyVault", "core", "cyberark", "dnf", "docker", "infisical", "linux", "openbao", "packages", "passbolt", "windows"],
             catalog.Select(module => module.GetProperty("id").GetString()).Order(StringComparer.Ordinal));
         var dnf = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "dnf");
         Assert.Equal("Gantry.Modules.Dnf", dnf.GetProperty("package").GetString());
@@ -86,7 +87,7 @@ public sealed class CliDiscoveryTests
         var core = Assert.Single(catalog, module => module.GetProperty("id").GetString() == "core");
         var coreOperations = Strings(core.GetProperty("operations"));
         Assert.Contains("EnsureFileAccess", coreOperations);
-        Assert.Contains("RenderJinja", coreOperations);
+        Assert.Contains("DeleteFile", coreOperations);
         Assert.Contains("ElevatedSession", coreOperations);
         Assert.Contains("RunAsSession", coreOperations);
         Assert.Contains("WhenOs", coreOperations);
@@ -102,7 +103,7 @@ public sealed class CliDiscoveryTests
         var capabilities = await RunJson("capabilities");
         Assert.Equal(["linux", "windows"], Strings(capabilities.GetProperty("platforms")));
         Assert.Equal(["check", "plan", "apply"], Strings(capabilities.GetProperty("phases")));
-        Assert.Equal(["env", "file", "azureKeyVault"], Strings(capabilities.GetProperty("secretProviders")));
+        Assert.Equal(["env", "file", "azureKeyVault", "cyberark", "infisical", "openbao", "passbolt"], Strings(capabilities.GetProperty("secretProviders")));
         var transports = capabilities.GetProperty("transports").EnumerateArray().ToArray();
         Assert.Equal("ssh", Assert.Single(transports, transport => transport.GetProperty("default").GetBoolean())
             .GetProperty("name").GetString());
@@ -111,6 +112,7 @@ public sealed class CliDiscoveryTests
     }
 
     [Theory]
+    [InlineData("azureKeyVault", "AzureKeyVault")]
     [InlineData("infisical", "Infisical")]
     [InlineData("openbao", "OpenBao")]
     [InlineData("passbolt", "Passbolt")]
@@ -146,7 +148,7 @@ public sealed class CliDiscoveryTests
         var docs = await RunJson("docs", "Gantry.Modules.Apt.aptpackageextensions.ensureaptpackages");
         Assert.Equal("apt", docs.GetProperty("module").GetString());
         Assert.Equal("EnsureAptPackages", docs.GetProperty("name").GetString());
-        Assert.Equal(4, docs.GetProperty("signatures").GetArrayLength());
+        Assert.Equal(2, docs.GetProperty("signatures").GetArrayLength());
         Assert.Contains("IReadOnlyDictionary<string, string> versions", docs.GetProperty("signatures")[1].GetString());
         Assert.Contains("scope.EnsureAptPackages", docs.GetProperty("examples")[0].GetString());
         Assert.Contains("Converges", docs.GetProperty("idempotency").GetString());
@@ -189,7 +191,6 @@ public sealed class CliDiscoveryTests
     }
 
     [Theory]
-    [InlineData("RenderJinja", "linux,windows", "trusted controller Python 3.8 or later with Jinja2 3.1.6", "runs Python on the controller")]
     [InlineData("ElevatedSession", "linux,windows", "non-interactive sudo", "verifies root or Administrator elevation")]
     [InlineData("RunAsSession", "linux", "non-interactive sudo as that account", "verifies the requested account")]
     [InlineData("WhenOs", "linux,windows", "operating system configured in inventory", "only the branch for each target")]
@@ -231,7 +232,8 @@ public sealed class CliDiscoveryTests
         var solution = response.RootElement;
         Assert.Equal("https://json-schema.org/draft/2020-12/schema", solution.GetProperty("$schema").GetString());
         Assert.Equal(["name"], Strings(solution.GetProperty("required")));
-        Assert.Equal(["projects", "pipelineProjects"], Strings(solution.GetProperty("not").GetProperty("required")));
+        Assert.True(solution.GetProperty("properties").TryGetProperty("projects", out _));
+        Assert.False(solution.GetProperty("properties").TryGetProperty("pipelineProjects", out _));
 
         var environment = (await RunJson("schema", "environment")).GetProperty("schema");
         Assert.True(environment.GetProperty("properties").TryGetProperty("defaultElevate", out _));
@@ -286,7 +288,7 @@ public sealed class CliDiscoveryTests
         Assert.Contains("EnsureLinuxGroupMember", script);
         Assert.Contains("WhenOs", script);
         Assert.Contains("ReconcileByTarget", script);
-        Assert.Contains("RenderJinja", script);
+        Assert.Contains("DeleteFile", script);
         Assert.Contains("ElevatedSession", script);
         Assert.Contains("RunAsSession", script);
         Assert.Contains("AddInfisicalSecretProvider", script);
@@ -356,11 +358,33 @@ public sealed class CliDiscoveryTests
     }
 
     [Fact]
+    public void CatalogCoversEveryPublicBuilderOperationAndModuleExtension()
+    {
+        foreach (var module in DiscoveryCatalog.Modules)
+        {
+            var assembly = System.Reflection.Assembly.Load(module.Package);
+            var expected = assembly.GetExportedTypes()
+                .SelectMany(type => type.GetMethods(System.Reflection.BindingFlags.DeclaredOnly |
+                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static |
+                    System.Reflection.BindingFlags.Instance))
+                .Where(method => !method.IsSpecialName &&
+                    (method.IsDefined(typeof(System.Runtime.CompilerServices.ExtensionAttribute), false) ||
+                     method.DeclaringType == typeof(HostFactsBuilder) ||
+                     typeof(StepBuilder).IsAssignableFrom(method.DeclaringType) && method.Name != nameof(PipelineBuilder.Build)))
+                .Select(method => $"{method.DeclaringType!.Name}.{method.Name}")
+                .Distinct().Order(StringComparer.Ordinal);
+            var listed = module.Operations.Select(operation =>
+                $"{operation.DeclaringType}.{operation.Name.Split('.').Last()}").Order(StringComparer.Ordinal);
+            Assert.Equal(expected, listed);
+        }
+    }
+
+    [Fact]
     public void CatalogSignaturesMatchThePublishedApiAndExamplesCompile()
     {
         Type[] apiTypes = [typeof(StepBuilder), typeof(GantryHostBuilder), typeof(AptPackageExtensions),
             typeof(DnfPackageExtensions), typeof(PackageExtensions), typeof(ComposeStackExtensions), typeof(LinuxAccountExtensions),
-            typeof(WindowsInstallerExtensions), typeof(CyberArkHostExtensions), typeof(InfisicalHostExtensions),
+            typeof(WindowsInstallerExtensions), typeof(AzureKeyVaultHostExtensions), typeof(CyberArkHostExtensions), typeof(InfisicalHostExtensions),
             typeof(OpenBaoHostExtensions), typeof(PassboltHostExtensions)];
         var platformAssemblies = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator);
         var references = platformAssemblies.Concat(apiTypes.Select(type => type.Assembly.Location))
@@ -370,7 +394,10 @@ public sealed class CliDiscoveryTests
             new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary).WithNullableContextOptions(NullableContextOptions.Enable));
         Assert.Empty(compilation.GetDiagnostics().Where(diagnostic => diagnostic.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
 
-        var format = SymbolDisplayFormat.MinimallyQualifiedFormat
+        var format = new SymbolDisplayFormat(
+                typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypes,
+                genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+                miscellaneousOptions: SymbolDisplayMiscellaneousOptions.UseSpecialTypes)
             .WithMemberOptions(SymbolDisplayMemberOptions.IncludeType | SymbolDisplayMemberOptions.IncludeParameters |
                 SymbolDisplayMemberOptions.IncludeContainingType)
             .WithParameterOptions(SymbolDisplayParameterOptions.IncludeType | SymbolDisplayParameterOptions.IncludeName |

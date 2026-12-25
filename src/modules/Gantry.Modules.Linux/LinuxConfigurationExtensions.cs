@@ -51,7 +51,7 @@ public static class LinuxConfigurationExtensions
         {
             if (keys is not null)
                 throw new ArgumentException("Keys must be omitted when absent.", nameof(keys));
-            return RemoveFile(builder, path, stepName);
+            return RemoveAuthorizedKeys(builder, path, stepName);
         }
 
         ArgumentNullException.ThrowIfNull(keys);
@@ -85,7 +85,7 @@ public static class LinuxConfigurationExtensions
         {
             if (rule is not null)
                 throw new ArgumentException("Rule must be omitted when absent.", nameof(rule));
-            return RemoveFile(builder, path, stepName);
+            return builder.DeleteFile(builder.Platform.Linux(path), stepName);
         }
 
         ValidateLine(rule, nameof(rule));
@@ -122,7 +122,7 @@ public static class LinuxConfigurationExtensions
                 throw new ArgumentException("User must be omitted when absent.", nameof(user));
             if (command is not null)
                 throw new ArgumentException("Command must be omitted when absent.", nameof(command));
-            return RemoveFile(builder, path, stepName);
+            return builder.DeleteFile(builder.Platform.Linux(path), stepName);
         }
 
         ValidateSchedule(schedule);
@@ -138,7 +138,7 @@ public static class LinuxConfigurationExtensions
         builder.WriteFile(builder.Platform.Linux(path), Encoding.UTF8.GetBytes(content),
             builder.Platform.Linux(new PosixFileAccess(user, group, mode)), name, validateCommand);
 
-    private static ValueRef<ChangeResult> RemoveFile(StepBuilder builder, string path, string name)
+    private static ValueRef<ChangeResult> RemoveAuthorizedKeys(StepBuilder builder, string path, string name)
     {
         // The apply command checks the path again before removing the file.
         var check = LinuxManagedFileChecks.CheckFunction;
@@ -156,22 +156,23 @@ public static class LinuxConfigurationExtensions
                 fi
             )
             """);
-        return builder.Reconcile("linux-config-file", name, planDetails: null,
+        return builder.Reconcile("linux-config-file", name,
             inspectionDetails: new Dictionary<string, string> { ["path"] = path, ["state"] = "absent" },
             probe: builder.Platform.Linux(probe),
-            (result, _) => result.ExitCode switch
+            decide: (result, _) => result.ExitCode switch
             {
                 0 => new ReconcilePlan<bool>(true, true, "Managed file exists."),
                 44 => new ReconcilePlan<bool>(false, false, "Managed file is absent."),
                 _ => throw new IOException($"Could not inspect the managed file (exit code {result.ExitCode}).")
             },
-            (_, _) => apply,
+            apply: (_, _) => apply,
             result: result => result.StandardOutput.Trim() switch
             {
                 "removed" => new ChangeResult(true),
                 "absent" => new ChangeResult(false),
                 _ => throw new IOException("Unexpected managed file removal result.")
-            });
+            },
+            probeScope: new(files: [path]));
     }
 
     private static string Quote(string value) => "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";

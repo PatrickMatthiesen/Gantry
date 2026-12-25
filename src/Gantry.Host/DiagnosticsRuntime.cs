@@ -6,7 +6,7 @@ using Gantry.Transport.Ssh;
 using Renci.SshNet.Common;
 using Spectre.Console;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal sealed partial class DiagnosticsRuntime(IAnsiConsole console, TextWriter output,
     SelectingTargetTransport? transport = null,

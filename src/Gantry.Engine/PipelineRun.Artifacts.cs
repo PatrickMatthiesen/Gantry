@@ -66,7 +66,7 @@ internal sealed partial class PipelineRun
             }
             finally
             {
-                await host.ControlSession.DeleteFileAsync(archive, CancellationToken.None).ConfigureAwait(false);
+                await host.ControlSession.DeleteFileAsync(archive, apply: true, CancellationToken.None).ConfigureAwait(false);
             }
         }
         return SetChange(host, output, true);

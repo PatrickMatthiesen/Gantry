@@ -2,16 +2,15 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
-using Gantry.Cli;
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Engine.Testing;
 using Gantry.Host;
+using Gantry.Samples.Homelab;
 using Gantry.Secrets;
+using Gantry.Testing;
 using Spectre.Console;
 using Xunit;
 using YamlDotNet.Core;
@@ -328,11 +327,8 @@ public sealed class CliTests
         var directory = Directory.CreateTempSubdirectory("gantry-cli-");
         try
         {
-            File.WriteAllText(Path.Combine(directory.FullName, "Gantry.Cli.csproj"),
-                "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"), """
                 name: test
-                pipelineProjects: [Gantry.Cli.csproj]
                 environments: [home.yaml]
                 """);
             File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
@@ -351,7 +347,8 @@ public sealed class CliTests
             var factory = new RecordingFactory();
             string[] args = ["plan", "--solution", directory.FullName, "--env", "home", "--pipeline", MetricsServicePipeline.Name,
                 "--skip-secrets"];
-            var exitCode = await Program.RunAsync([.. args, "--json"], factory, ConsoleFor(terminal), output);
+            var exitCode = await HomelabPipelines.CreateBuilder([.. args, "--json"])
+                .RunAsync(ConsoleFor(terminal), output, serviceFactory: factory);
 
             Assert.Equal(0, exitCode);
             Assert.True(factory.SkipSecrets);
@@ -376,7 +373,8 @@ public sealed class CliTests
             Assert.True(second.RootElement.GetProperty("succeeded").GetBoolean());
             Assert.Equal("SECRET_PENDING", second.RootElement.GetProperty("diagnostics")[0].GetProperty("code").GetString());
 
-            Assert.Equal(0, await Program.RunAsync(args, factory, ConsoleFor(terminal), output));
+            Assert.Equal(0, await HomelabPipelines.CreateBuilder(args)
+                .RunAsync(ConsoleFor(terminal), output, serviceFactory: factory));
             Assert.Contains("Credentials pending", terminal.ToString());
             Assert.DoesNotContain("private-reference", terminal.ToString());
             Assert.DoesNotContain("do-not-display-this-value", terminal.ToString());
@@ -675,10 +673,12 @@ public sealed class CliTests
             var (unsupportedExit, unsupported) = await RunList();
             Assert.Equal(1, unsupportedExit);
             Assert.Contains("PROJECT_UNSUPPORTED", unsupported);
-            File.WriteAllText(project, RegistryProject);
-            var (validExit, valid) = await RunList();
-            Assert.Equal(0, validExit);
-            Assert.Contains(SharePointSessionPipeline.Name, valid);
+
+            File.WriteAllText(solution, "name: test");
+            var (emptyExit, empty) = await RunList();
+            Assert.Equal(0, emptyExit);
+            using var report = JsonDocument.Parse(empty);
+            Assert.Empty(report.RootElement.GetProperty("pipelines").EnumerateArray());
 
             async Task<(int Exit, string Json)> RunList()
             {
@@ -705,15 +705,14 @@ public sealed class CliTests
         try
         {
             var environment = Path.Combine(directory.FullName, "home.yaml");
-            File.WriteAllText(Path.Combine(directory.FullName, "Pipelines.csproj"), RegistryProject);
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"),
-                "name: test\nprojects: [Pipelines.csproj]\nenvironments: [home.yaml]");
+                "name: test\nenvironments: [home.yaml]");
             File.WriteAllText(environment, "targets:\n  - id: host\n    address: localhost\n    " + fragment);
             using var terminal = new StringWriter();
             using var output = new StringWriter();
 
-            var exit = await Program.RunAsync(["check", "--solution", directory.FullName, "--env", "home",
-                "--pipeline", MetricsServicePipeline.Name, "--json"], console: ConsoleFor(terminal), jsonOutput: output);
+            var exit = await HomelabPipelines.CreateBuilder(["check", "--solution", directory.FullName, "--env", "home",
+                "--pipeline", MetricsServicePipeline.Name, "--json"]).RunAsync(ConsoleFor(terminal), output);
 
             Assert.Equal(1, exit);
             using var document = JsonDocument.Parse(output.ToString());
@@ -739,9 +738,8 @@ public sealed class CliTests
         var directory = Directory.CreateTempSubdirectory("gantry-input-test-");
         try
         {
-            File.WriteAllText(Path.Combine(directory.FullName, "Pipelines.csproj"), RegistryProject);
             File.WriteAllText(Path.Combine(directory.FullName, "gantry.solution.yaml"),
-                "name: test\nprojects: [Pipelines.csproj]\nenvironments: [home.yaml]");
+                "name: test\nenvironments: [home.yaml]");
             File.WriteAllText(Path.Combine(directory.FullName, "home.yaml"), """
                 secretProviders: [{id: vault, kind: env}]
                 inputs:
@@ -755,8 +753,8 @@ public sealed class CliTests
             using var terminal = new StringWriter();
             var factory = new RecordingFactory();
 
-            Assert.Equal(0, await Program.RunAsync(["plan", "--solution", directory.FullName, "--env", "home",
-                "--pipeline", pipelineName], factory, ConsoleFor(terminal), output));
+            Assert.Equal(0, await HomelabPipelines.CreateBuilder(["plan", "--solution", directory.FullName, "--env", "home",
+                "--pipeline", pipelineName]).RunAsync(ConsoleFor(terminal), output, serviceFactory: factory));
             var pipeline = Assert.IsType<Pipeline>(factory.Pipeline);
             var scope = Assert.IsType<ScopeNode>(pipeline.Body[0]);
             switch (kind)
@@ -792,9 +790,6 @@ public sealed class CliTests
             directory.Delete(recursive: true);
         }
     }
-
-    private const string RegistryProject =
-        "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>";
 
     private static YamlMappingNode Mapping(string yaml)
     {

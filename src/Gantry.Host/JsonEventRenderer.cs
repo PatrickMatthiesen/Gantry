@@ -4,7 +4,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Engine;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 public sealed class JsonEventRenderer(TextWriter output) : IProgress<ExecutionEvent>
 {

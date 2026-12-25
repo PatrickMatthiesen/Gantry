@@ -604,9 +604,8 @@ internal sealed partial class PipelineRun(
                     TargetTransportUnavailableException => UnavailableTransport(target, path, reconcileKind),
                     SshTargetConnectionException ssh => new Failure(target, path,
                         SshDiagnosticCode(ssh.Failure) ?? code, ssh.Message, reconcileKind),
-                    JinjaTemplate.VariablesException variables =>
-                        new Failure(target, path, JinjaTemplate.VariablesException.Code, variables.Message, reconcileKind),
-                    JinjaRenderException jinja => new Failure(target, path, "JINJA_RENDER_FAILED", jinja.Message, reconcileKind),
+                    PipelineFailureException failure => new Failure(target, path, failure.Code, failure.Message,
+                        reconcileKind, Suggestion: failure.Suggestion),
                     StepException step => new Failure(target, path, step.Code, step.Message, reconcileKind),
                     _ => new Failure(target, path, code, message, reconcileKind)
                 });
@@ -665,7 +664,7 @@ internal sealed partial class PipelineRun(
         var path = string.Join(" / ", failure.Path);
         var target = failure.IsController ? "controller (local)" : failure.Target;
         var diagnostic = new Diagnostic(failure.Code, severity,
-            _redactor.Redact($"{path} on '{target}': {failure.Message}"));
+            _redactor.Redact($"{path} on '{target}': {failure.Message}"), Suggestion: RedactText(failure.Suggestion));
         Diagnostics.Add(diagnostic);
         Report(ExecutionEventKind.Diagnostic, failure.Path, failure.Target, diagnostic: diagnostic,
             isController: failure.IsController, reconcileKind: failure.ReconcileKind);
@@ -743,7 +742,7 @@ internal sealed partial class PipelineRun(
     }
 
     private sealed record Failure(string Target, string[] Path, string Code, string Message, string? ReconcileKind = null,
-        bool IsController = false);
+        bool IsController = false, string? Suggestion = null);
 
     private sealed class BlockResult
     {

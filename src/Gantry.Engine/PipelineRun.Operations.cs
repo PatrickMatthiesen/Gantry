@@ -7,8 +7,7 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Transport.Ssh;
-using Renci.SshNet.Common;
+using Gantry.Transport.Shared;
 
 namespace Gantry.Engine;
 
@@ -66,7 +65,7 @@ internal sealed partial class PipelineRun
                 return OperationResult.NoChange;
             case ComputeNode compute:
                 RequireValues(host, compute.Dependencies);
-                host.Set(compute.Output, compute.Evaluate(host));
+                host.Set(compute.Output, compute.Evaluate(new DependencyReader(host, compute.Dependencies)));
                 return OperationResult.NoChange;
             case ReadHostFactsNode facts:
                 return await ReadHostFacts(facts, host).ConfigureAwait(false);
@@ -126,7 +125,9 @@ internal sealed partial class PipelineRun
             case TransformFileNode transform:
                 RequireValues(host, transform.Dependencies);
                 return await FileOperation(host, transform.Output, transform.Path.Resolve(host.Os, host), transform.Access?.Resolve(host.Os, host),
-                    current => transform.Transform(current, host), transform.ValidateCommand, transform.Backup).ConfigureAwait(false);
+                    current => transform.Transform(current, new DependencyReader(host, transform.Dependencies)), transform.ValidateCommand, transform.Backup).ConfigureAwait(false);
+            case DeleteFileNode delete:
+                return await DeleteFile(host, delete).ConfigureAwait(false);
             case EnsureDirectoryNode directory:
                 return await EnsureDirectory(host, directory).ConfigureAwait(false);
             case EnsureSymlinkNode symlink:
@@ -186,8 +187,8 @@ internal sealed partial class PipelineRun
         }
 
         if (Planning && (host.Shell.DeferredCommand || host.Plan.PendingReboot ||
-            host.Plan.UnknownEffects || host.Plan.StoppedService || host.Plan.Files.Count > 0 ||
-            host.Plan.FileTrees.Count > 0 || host.Plan.Services.Count > 0))
+            host.Plan.UnknownEffects || host.Plan.StoppedService || host.Plan.Services.Count > 0 ||
+            ReconcileFilesProvisional(host, node.ProbeScope)))
             throw new DeferredValueException();
 
         var probe = node.Probe.Resolve(host.Os, host);
@@ -200,7 +201,7 @@ internal sealed partial class PipelineRun
             return new OperationResult(PlanDisposition.Deferred, "Unknown. Secret resolution was skipped.");
         }
         var probeResult = await ExecuteCommandWithSecretsAsync(host, probe, inActiveShell: true, path: path).ConfigureAwait(false);
-        var values = new ReconcileValueReader(host, node.Dependencies);
+        var values = new DependencyReader(host, node.Dependencies, "RECONCILE_DEPENDENCY");
         var plan = node.Evaluate(probeResult, values);
         var suppressSummary = node.Redacted || probeHasSecrets || _suppressSummaries;
         var summary = suppressSummary || plan.Summary is null
@@ -234,6 +235,61 @@ internal sealed partial class PipelineRun
         return SetChange(host, output, change) with { Summary = summary };
     }
 
+    private static bool ReconcileFilesProvisional(HostContext host, ReconcileProbeScope? scope)
+    {
+        var plan = host.Plan;
+        if (plan.Files.Count == 0 && plan.FileTrees.Count == 0 && plan.CreatedDirectories.Count == 0)
+            return false;
+        if (scope is null)
+            return true;
+
+        var windows = host.Os == TargetOs.Windows;
+        var comparison = windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var comparer = windows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        return scope.Files.Any(file => Affected(file, directory: false)) ||
+            scope.Directories.Any(directory => Affected(directory, directory: true));
+
+        bool Affected(string watched, bool directory)
+        {
+            watched = PlanPath(host, watched);
+            return plan.Files.Any(path => Overlaps(path, watched, directory, changedTree: false)) ||
+                plan.FileTrees.Any(path => Overlaps(path, watched, directory, changedTree: true)) ||
+                plan.CreatedDirectories.Any(path => Overlaps(path, watched, directory, changedTree: true));
+        }
+
+        bool Overlaps(string changed, string watched, bool directory, bool changedTree)
+        {
+            // Parent traversal through a symlink can resolve outside the lexical path.
+            if (Ambiguous(changed) || Ambiguous(watched))
+                return true;
+            if (Rooted(changed) == Rooted(watched))
+            {
+                // A drive-rooted Windows path can use the current drive without naming it.
+                if (windows && changed.StartsWith('/') != watched.StartsWith('/'))
+                {
+                    if (changed.StartsWith('/'))
+                        watched = watched[2..];
+                    else
+                        changed = changed[2..];
+                }
+                return changed.Equals(watched, comparison) || Below(watched, changed) ||
+                    directory && Below(changed, watched);
+            }
+
+            // With an unknown current directory, an absolute tree can contain any relative path.
+            // For an individual absolute entry, a path component must match to affect a relative path.
+            if (Rooted(changed) ? changedTree || directory && watched == "." : directory)
+                return true;
+            return changed.Split('/').Intersect(watched.Split('/'), comparer).Any();
+        }
+
+        bool Rooted(string path) => path.StartsWith('/') || (windows && path.Length >= 3 && path[1..3] == ":/");
+        bool Ambiguous(string path) => path.Split('/').Contains("..") ||
+            (windows && path.Length >= 2 && path[1] == ':' && !Rooted(path));
+        bool Below(string path, string ancestor) => ancestor == "." ||
+            path.StartsWith(ancestor.TrimEnd('/') + "/", comparison);
+    }
+
     private static string? ReconcileFailureHint(ShellCommand command, int exitCode)
     {
         const int maxLength = 240;
@@ -251,12 +307,12 @@ internal sealed partial class PipelineRun
         return hint;
     }
 
-    private sealed class ReconcileValueReader(HostContext host, IReadOnlyList<ValueRef> dependencies) : IValueReader
+    private sealed class DependencyReader(HostContext host, IReadOnlyList<ValueRef> dependencies, string code = "UNDECLARED_DEPENDENCY") : IValueReader
     {
         public T Read<T>(ValueRef<T> reference)
         {
             if (!dependencies.Contains(reference))
-                throw new StepException("RECONCILE_DEPENDENCY", "The reconcile callback read an undeclared dependency.");
+                throw new StepException(code, "The callback read an undeclared dependency.");
             return host.Read(reference);
         }
     }
@@ -393,32 +449,8 @@ internal sealed partial class PipelineRun
             ? details : null;
     }
 
-    private string? SummarizeDisplayText(string output, StringBuilder summary, bool showPrefixWhenBlank = false)
-    {
-        const int maxLength = 240;
-        var prefixLength = summary.Length;
-        var separator = prefixLength > 0 ? ": " : "";
-        // Scrub first so trimming cannot leave part of a secret in the summary.
-        foreach (var character in _redactor.Redact(output))
-        {
-            if (char.IsWhiteSpace(character) || char.IsControl(character))
-            {
-                if (summary.Length > 0 && separator.Length == 0)
-                    separator = " ";
-                continue;
-            }
-
-            summary.Append(separator).Append(character);
-            separator = "";
-            if (summary.Length > maxLength)
-            {
-                var length = char.IsHighSurrogate(summary[maxLength - 2]) ? maxLength - 2 : maxLength - 1;
-                return summary.ToString(0, length).TrimEnd() + "…";
-            }
-        }
-
-        return !showPrefixWhenBlank && summary.Length == prefixLength ? null : summary.ToString();
-    }
+    private string? SummarizeDisplayText(string output, StringBuilder summary, bool showPrefixWhenBlank = false) =>
+        DisplayText.Summarize(_redactor.Redact(output), summary, showPrefixWhenBlank);
 
     private static void RequireValues(HostContext host, IEnumerable<ValueRef> references)
     {
@@ -554,6 +586,17 @@ internal sealed partial class PipelineRun
         return SetChange(host, output, changed);
     }
 
+    private async Task<OperationResult> DeleteFile(HostContext host, DeleteFileNode node)
+    {
+        var path = RequirePath(node.Path.Resolve(host.Os, host));
+        if (Planning && IsProvisional(host, path))
+            throw new DeferredValueException();
+
+        var changed = await host.ControlSession.DeleteFileAsync(path, apply: !Planning, cancellationToken)
+            .ConfigureAwait(false);
+        return SetChange(host, node.Output, changed);
+    }
+
     private async Task<OperationResult> EnsureDirectory(HostContext host, EnsureDirectoryNode node)
     {
         var path = RequirePath(node.Path.Resolve(host.Os, host));
@@ -634,7 +677,7 @@ internal sealed partial class PipelineRun
         }
         var secret = node.Secret.Resolve(host);
         if (secret is null || !PipelineChecker.ValidSecretSyntax(secret) ||
-            request.Environment.SecretProviders.FirstOrDefault(provider => provider.Id == secret.Provider) is not { } provider)
+            !request.Environment.SecretProviders.Any(provider => provider.Id == secret.Provider))
         {
             throw new StepException("SECRET_REFERENCE", "The runtime value does not identify a configured secret.");
         }
@@ -647,14 +690,14 @@ internal sealed partial class PipelineRun
         {
             // Resolve the secret even when the file comparison must wait, so plan still
             // checks the provider and registers the value for redaction.
-            var deferredLease = await ResolveSecret(secret, provider.Kind).ConfigureAwait(false);
+            var deferredLease = await ResolveSecret(secret).ConfigureAwait(false);
             _activeSecrets.Enqueue((deferredLease, _redactor.Register(deferredLease)));
             host.Defer(node.Output);
             return new OperationResult(PlanDisposition.Deferred, "Provisional secret file comparison.");
         }
         using var current = await host.ControlSession.ReadSecretFileAsync(path, cancellationToken).ConfigureAwait(false);
         var accessMatches = await AccessMatches(host, path, access, current is not null).ConfigureAwait(false);
-        var lease = await ResolveSecret(secret, provider.Kind).ConfigureAwait(false);
+        var lease = await ResolveSecret(secret).ConfigureAwait(false);
         _activeSecrets.Enqueue((lease, _redactor.Register(lease)));
         var changed = current is null || !_drift.Matches(lease, current.Bytes.Span) || !accessMatches;
         if (Planning)
@@ -669,24 +712,35 @@ internal sealed partial class PipelineRun
         return SetChange(host, node.Output, changed);
     }
 
-    private async ValueTask<SecretLease> ResolveSecret(SecretRef secret, string providerKind, CancellationToken? token = null)
+    private async ValueTask<SecretLease> ResolveSecret(SecretRef secret, CancellationToken? token = null)
     {
+        var effectiveToken = token ?? cancellationToken;
+        effectiveToken.ThrowIfCancellationRequested();
+        SecretResolveResult result;
         try
         {
-            return await secrets.ResolveAsync(secret, token ?? cancellationToken).ConfigureAwait(false);
+            result = await secrets.ResolveAsync(secret, effectiveToken).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is not OperationCanceledException)
+        catch (Exception)
         {
-            throw error switch
-            {
-                UnauthorizedAccessException => new StepException("SECRET_ACCESS_DENIED", "Access to the secret was denied."),
-                KeyNotFoundException => new StepException("SECRET_NOT_FOUND", "The secret, field, or version was not found."),
-                TimeoutException => new StepException("SECRET_LOOKUP_TIMEOUT", "The secret lookup timed out."),
-                FileNotFoundException when providerKind == "passbolt" => new StepException("PASSBOLT_CLI_MISSING",
-                    "The configured Passbolt CLI executable or configuration file is missing or inaccessible."),
-                _ => new StepException("STEP_FAILED", "The step failed.")
-            };
+            effectiveToken.ThrowIfCancellationRequested();
+            result = new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "STEP_FAILED", "The step failed.");
         }
+
+        if (effectiveToken.IsCancellationRequested)
+        {
+            if (result is SecretResolveResult.Ok ok)
+                ok.Lease.Dispose();
+            effectiveToken.ThrowIfCancellationRequested();
+        }
+
+        return result switch
+        {
+            SecretResolveResult.Ok ok => ok.Lease,
+            SecretResolveResult.Failure failure => throw new Gantry.Core.Dsl.PipelineFailureException(
+                failure.Code, failure.SafeMessage, failure.Suggestion),
+            _ => throw new StepException("STEP_FAILED", "The step failed.")
+        };
     }
 
     private async Task ReplaceFile(HostContext host, string path, ReadOnlyMemory<byte> desired, FileAccessSpec? access,
@@ -954,7 +1008,7 @@ internal sealed partial class PipelineRun
             state = await ReadService(host, service).ConfigureAwait(false);
         }
         catch (Exception exception) when (!Planning && action == ServiceAction.RestoreIfStoppedByRun &&
-            exception is IOException or SshConnectionException or ObjectDisposedException)
+            exception is IOException or ObjectDisposedException)
         {
             await using var replacement = await OpenRecoverySession(host, cancellationToken).ConfigureAwait(false);
             if (!await RestoreService(replacement, service, cancellationToken).ConfigureAwait(false))
@@ -1125,10 +1179,10 @@ internal sealed partial class PipelineRun
             if (envKeys?.Contains(envName) == true)
                 throw new StepException("SECRET_BINDING_ENV", $"The secret binding '{envName}' collides with a plain environment variable.");
             if (secretRef is null || !PipelineChecker.ValidSecretSyntax(secretRef) ||
-                request.Environment.SecretProviders.FirstOrDefault(provider => provider.Id == secretRef.Provider) is not { } provider)
+                !request.Environment.SecretProviders.Any(provider => provider.Id == secretRef.Provider))
                 throw new StepException("SECRET_REFERENCE", "The secret binding does not identify a configured secret.");
 
-            var lease = await ResolveSecret(secretRef, provider.Kind, token).ConfigureAwait(false);
+            var lease = await ResolveSecret(secretRef, token).ConfigureAwait(false);
             _activeSecrets.Enqueue((lease, _redactor.Register(lease)));
             resolved.Add((envName, lease));
         }
@@ -1259,6 +1313,9 @@ internal sealed partial class PipelineRun
                 break;
             case TransformFileNode transform:
                 MarkFileProfile(transform.Path, backup: transform.Backup);
+                break;
+            case DeleteFileNode delete:
+                MarkFileProfile(delete.Path, changesTree: true);
                 break;
             case EnsureDirectoryNode directory:
                 MarkFileProfile(directory.Path, preserveCreatedDirectory: knownDirectory, possibleParents: !knownDirectory);
@@ -1473,6 +1530,7 @@ internal sealed partial class PipelineRun
         ReconcileByTargetNode reconcile => reconcile.Output,
         WriteFileNode write => write.Output,
         TransformFileNode transform => transform.Output,
+        DeleteFileNode delete => delete.Output,
         EnsureDirectoryNode directory => directory.Output,
         EnsureSymlinkNode symlink => symlink.Output,
         EnsureFileAccessNode access => access.Output,

@@ -19,8 +19,7 @@ internal static partial class ScaffoldEdits
         var yaml = new YamlStream();
         yaml.Load(new StringReader(manifest));
         var root = (YamlMappingNode)yaml.Documents[0].RootNode;
-        if (!root.Children.TryGetValue(new YamlScalarNode("projects"), out var node) &&
-            (!createList || !root.Children.TryGetValue(new YamlScalarNode("pipelineProjects"), out node)))
+        if (!root.Children.TryGetValue(new YamlScalarNode("projects"), out var node))
         {
             if (!createList)
                 return manifest;

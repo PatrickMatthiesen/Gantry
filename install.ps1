@@ -38,8 +38,9 @@
         Invoke-WebRequest -UseBasicParsing -Uri "$releaseUrl/$archive" -OutFile $archivePath
         Invoke-WebRequest -UseBasicParsing -Uri "$releaseUrl/SHA256SUMS.txt" -OutFile $checksumsPath
 
+        $checksums = Get-Content -LiteralPath $checksumsPath
         $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [regex]::Escape($archive) + '$'
-        $expected = @(foreach ($line in (Get-Content -LiteralPath $checksumsPath)) {
+        $expected = @(foreach ($line in $checksums) {
             if ($line -cmatch $pattern) {
                 $Matches[1]
             }
@@ -66,6 +67,18 @@
             throw "$destination is a directory."
         }
         Copy-Item -LiteralPath $binary -Destination $destination -Force
+        $templatePattern = '\s+\*?' + [regex]::Escape("gantry-templates-$version.zip") + '$'
+        if ($checksums -cmatch $templatePattern) {
+            try {
+                & $destination templates update
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Gantry exited with code $LASTEXITCODE."
+                }
+            }
+            catch {
+                Write-Warning 'Could not cache project templates. Retry with gantry templates update.'
+            }
+        }
 
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $updatedUserPath = Add-GantryPathEntry $userPath $installDir

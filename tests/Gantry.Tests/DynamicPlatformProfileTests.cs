@@ -6,7 +6,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Secrets;
 using Xunit;
 
@@ -385,7 +385,7 @@ public sealed class DynamicPlatformProfileTests
         var resolver = new CallbackSecretResolver(_ =>
         {
             secretResolved = true;
-            return ValueTask.FromResult(new SecretLease("val"u8.ToArray()));
+            return ValueTask.FromResult<SecretResolveResult>(new SecretResolveResult.Ok(new SecretLease("val"u8.ToArray())));
         });
         var engine = new GantryEngine(transport, resolver, skipSecrets: true);
         var environment = new EnvironmentConfig("lab")
@@ -490,9 +490,9 @@ public sealed class DynamicPlatformProfileTests
     private static string Describe(IReadOnlyList<Diagnostic> diagnostics) =>
         string.Join(Environment.NewLine, diagnostics.Select(d => $"{d.Code}: {d.Message}"));
 
-    private sealed class CallbackSecretResolver(Func<SecretRef, ValueTask<SecretLease>> resolve) : ISecretResolver
+    private sealed class CallbackSecretResolver(Func<SecretRef, ValueTask<SecretResolveResult>> resolve) : ISecretResolver
     {
-        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
+        public ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
             resolve(reference);
     }
 }

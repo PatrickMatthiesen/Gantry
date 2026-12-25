@@ -36,10 +36,23 @@ public sealed class LiquidTemplate
         return ParseSource(source, "Liquid template");
     }
 
-    /// <summary>Loads a template file on the controller. Relative paths use the process working directory.</summary>
+    private static readonly AsyncLocal<string?> SolutionDirectory = new();
+
+    internal sealed class SolutionScope : IDisposable
+    {
+        private readonly string? _previous = SolutionDirectory.Value;
+
+        public SolutionScope(string directory) => SolutionDirectory.Value = Path.GetFullPath(directory);
+
+        public void Dispose() => SolutionDirectory.Value = _previous;
+    }
+
+    /// <summary>Loads a template relative to the active solution, or the working directory outside Gantry.</summary>
     public static LiquidTemplate Load(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        if (SolutionDirectory.Value is { } directory)
+            path = Path.GetFullPath(path, directory);
         return ParseSource(File.ReadAllText(path), $"Liquid template '{path}'");
     }
 

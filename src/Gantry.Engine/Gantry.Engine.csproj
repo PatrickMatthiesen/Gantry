@@ -5,10 +5,10 @@
   <ItemGroup>
     <ProjectReference Include="../Gantry.Core/Gantry.Core.csproj" />
     <InternalsVisibleTo Include="Gantry.IntegrationTests" />
+    <InternalsVisibleTo Include="Gantry.Testing" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../Gantry.Secrets/Gantry.Secrets.csproj" />
-    <ProjectReference Include="../Gantry.Transport.Ssh/Gantry.Transport.Ssh.csproj" />
     <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 </Project>

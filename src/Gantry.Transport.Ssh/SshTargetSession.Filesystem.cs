@@ -7,6 +7,16 @@ namespace Gantry.Transport.Ssh;
 
 public sealed partial class SshTargetSession
 {
+    public async ValueTask<bool> DeleteFileAsync(string path, bool apply, CancellationToken cancellationToken = default)
+    {
+        ThrowIfDisposed();
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var command = Target.Os == TargetOs.Linux
+            ? LinuxDeleteFileCommand(path, apply)
+            : WindowsDeleteFileCommand(await WindowsPathAsync(path, cancellationToken).ConfigureAwait(false), apply);
+        return await ExecuteEnsureAsync(command, cancellationToken).ConfigureAwait(false);
+    }
+
     public async ValueTask<bool> EnsureDirectoryAsync(string path, bool apply,
         CancellationToken cancellationToken = default, FileAccessSpec? access = null)
     {
@@ -75,6 +85,7 @@ public sealed partial class SshTargetSession
     // Reject traversal before normalization, since a removed component could be a link.
     private const string LinuxDirectoryWalk = """
         walk_directory() {
+            missing_ok=${2:-0}
             case "/$1/" in */../*) return 45 ;; esac
             remaining=$(realpath -ms -- "$1") || return $?
             remaining=${remaining#/}
@@ -90,7 +101,8 @@ public sealed partial class SshTargetSession
                 fi
                 test ! -L "$checked" || return 45
                 if [ ! -e "$checked" ]; then
-                    test -w "$checked_parent" && test -x "$checked_parent" || return 45
+                    test -x "$checked_parent" || return 45
+                    [ "$missing_ok" = 1 ] || test -w "$checked_parent" || return 45
                     changed=1
                     if [ "$apply" = 0 ]; then return 0; fi
                     mkdir -m "$directory_mode" -- "$checked" || return $?
@@ -101,6 +113,32 @@ public sealed partial class SshTargetSession
             done
         }
         """;
+
+    internal static ShellCommand LinuxDeleteFileCommand(string path, bool apply) => new($$"""
+        (
+            {{TrustedLinuxParent}}
+            {{LinuxDirectoryWalk}}
+            path={{LinuxPath(path)}}
+            case "$path" in */|.|*/.) exit 45 ;; esac
+            case "/$path/" in */../*) exit 45 ;; esac
+            apply=0
+            explicit_owner=0
+            changed=0
+            parent=$(dirname -- "$path") || exit $?
+            walk_directory "$parent" 1 || exit $?
+            if [ "$changed" = 1 ]; then printf '%s\n' unchanged; exit 0; fi
+            test -x "$parent" || exit 45
+            {{(apply ? """exec 7<"$parent" && flock -x 7 || exit $?""" : "")}}
+            if kind=$(LC_ALL=C stat -c '%F' -- "$path" 2>&1); then
+                case "$kind" in 'regular file'|'regular empty file'|'symbolic link') ;; *) exit 45 ;; esac
+            else
+                case "$kind" in *': No such file or directory') printf '%s\n' unchanged; exit 0 ;; *) exit 45 ;; esac
+            fi
+            verify_leaf "$parent" "$path" && test -w "$parent" || exit 45
+            {{(apply ? """rm -f -- "$path" || exit $?""" : "")}}
+            printf '%s\n' changed
+        )
+        """);
 
     internal static ShellCommand LinuxDirectoryCommand(string path, bool apply, PosixFileAccess? access = null) => new($$"""
         (
@@ -160,6 +198,9 @@ public sealed partial class SshTargetSession
             printf '%s\n' changed
         )
         """);
+
+    internal static ShellCommand WindowsDeleteFileCommand(string path, bool apply) =>
+        WindowsFileCommands.DeleteFileCommand(path, apply);
 
     internal static ShellCommand WindowsDirectoryCommand(string path, bool apply) =>
         WindowsFileCommands.WindowsDirectoryCommand(path, apply);

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Host;
 using NuGet.Versioning;
 
 namespace Gantry.Cli;
@@ -13,7 +14,7 @@ internal sealed partial class ScaffoldRuntime
     private const string HostFileName = "gantry.cs";
     private static readonly Encoding Utf8WithoutBom = new UTF8Encoding(false);
 
-    public ScaffoldResult Init(InitOptions settings, CancellationToken cancellationToken)
+    public async Task<ScaffoldResult> InitAsync(InitOptions settings, CancellationToken cancellationToken)
     {
         var directory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(settings.Directory ?? "."));
         var name = settings.Name ?? Path.GetFileName(directory);
@@ -22,8 +23,9 @@ internal sealed partial class ScaffoldRuntime
         if (string.IsNullOrWhiteSpace(name) || name.Any(char.IsControl))
             throw new ArgumentException("Specify a non-empty solution name on one line.");
 
-        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates);
         var version = ScaffoldVersion();
+        var templates = await new TemplateBundle(http).LoadAsync(TemplateVersion(),
+            ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, settings.Templates), cancellationToken);
         string[] nextSteps = ["gantry list", "gantry show example", "gantry check example --explain"];
         if (!settings.Json && !directory.Equals(Directory.GetCurrentDirectory(), PathComparison))
             nextSteps = ["Use cd to enter the solution directory shown above.", .. nextSteps];
@@ -41,7 +43,7 @@ internal sealed partial class ScaffoldRuntime
             var manifest = ScaffoldTemplates.Manifest(name);
             var host = ScaffoldTemplates.Host(version);
             foreach (var template in templates)
-                AddTemplateFiles(directory, template, overlays, template.SampleAddress, HostFileName,
+                AddTemplateFiles(directory, template, overlays, template.Definition.SampleAddress, HostFileName,
                     ref manifest, ref host, files);
             files.InsertRange(0,
             [
@@ -348,16 +350,17 @@ internal sealed partial class ScaffoldRuntime
 
     private static List<FileEdit> ProjectFiles(string directory, string name, string type,
         IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, bool useBaseline = false)
-        => ProjectFiles(directory, name, ScaffoldTemplates.Pipeline(name, type, useBaseline), overlays, force, "192.0.2.10");
+        => ProjectFiles(directory, name, ScaffoldTemplates.Pipeline(name, type, useBaseline), ScaffoldTemplates.ProjectConfig,
+            overlays, force, suffix => ScaffoldTemplates.ProjectEnvironment(name, suffix, "192.0.2.10"));
 
-    private static List<FileEdit> ProjectFiles(string directory, string name, string pipeline,
-        IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, string sampleAddress)
+    private static List<FileEdit> ProjectFiles(string directory, string name, string pipeline, string config,
+        IEnumerable<(string Inventory, string TargetSuffix)> overlays, bool force, Func<string, string> target)
     {
         var project = Path.Combine("projects", name);
         List<FileEdit> files =
         [
             NewFile(directory, Path.Combine(project, "pipeline.cs"), pipeline, force),
-            NewFile(directory, Path.Combine(project, "config.yaml"), ScaffoldTemplates.ProjectConfig, force)
+            NewFile(directory, Path.Combine(project, "config.yaml"), config, force)
         ];
         foreach (var (inventory, targetSuffix) in overlays)
         {
@@ -365,14 +368,18 @@ internal sealed partial class ScaffoldRuntime
                 inventory.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || inventory.Contains('\\'))
                 throw new InvalidOperationException($"Cannot use '{inventory}' as an environment filename.");
 
-            files.Add(NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"),
-                ScaffoldTemplates.ProjectEnvironment(name, targetSuffix, sampleAddress), force));
+            files.Add(NewFile(directory, Path.Combine(project, "envs", inventory + ".yaml"), target(targetSuffix), force));
         }
         return files;
     }
 
-    private static FileEdit NewFile(string directory, string path, string content, bool overwrite) =>
-        new(Path.Combine(directory, path), content.ReplaceLineEndings() + Environment.NewLine, overwrite);
+    private static FileEdit NewFile(string directory, string path, string content, bool overwrite)
+    {
+        var text = content.ReplaceLineEndings();
+        if (!text.EndsWith(Environment.NewLine, StringComparison.Ordinal))
+            text += Environment.NewLine;
+        return new FileEdit(Path.Combine(directory, path), text, overwrite);
+    }
 
     private static string[] RelativeFiles(string directory, IReadOnlyList<FileEdit> files) =>
         files.Select(file => Path.GetRelativePath(directory, file.Path)).ToArray();
@@ -499,8 +506,7 @@ internal sealed partial class ScaffoldRuntime
         var csprojEntries = entries.Where(project => HasExtension(project.FullPath, ".csproj")).ToArray();
         if (csprojEntries.Length > 0)
         {
-            var launchable = csprojEntries.FirstOrDefault(project =>
-                File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath));
+            var launchable = csprojEntries.FirstOrDefault(project => File.Exists(project.FullPath));
             var entry = launchable ?? csprojEntries[0];
             return new HostResolution(null, entry.Declared, IsExplicit: false, NonFileHostPath: entry.FullPath);
         }

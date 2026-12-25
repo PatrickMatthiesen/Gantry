@@ -5,7 +5,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -250,7 +250,7 @@ public sealed class EngineScalingTests(ITestOutputHelper output)
 
     private sealed class NoSecrets : ISecretResolver
     {
-        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
+        public ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
             throw new InvalidOperationException("The scaling tests do not use secrets.");
     }
 }

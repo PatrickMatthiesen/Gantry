@@ -34,17 +34,21 @@ public sealed class PassboltSecretProvider : ISecretProvider
         _timeout = ReadTimeout(settings);
     }
 
-    public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+    public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (version != "latest")
-            throw new NotSupportedException("Passbolt secrets do not support version selection.");
+            return new SecretResolveResult.Failure(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG",
+                "Passbolt secrets do not support version selection.");
         if (key is not { Length: 36 } || !Guid.TryParseExact(key, "D", out var resource) || resource == Guid.Empty)
-            throw new ArgumentException("A Passbolt secret key must be a resource UUID.");
+            return new SecretResolveResult.Failure(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG",
+                "A Passbolt secret key must be a resource UUID.");
         if (!File.Exists(_cliPath))
-            throw new FileNotFoundException("The configured Passbolt CLI executable is missing or inaccessible.");
+            return new SecretResolveResult.Failure(SecretFailureKind.Unavailable, "PASSBOLT_CLI_MISSING",
+                "The configured Passbolt CLI executable is missing or inaccessible.");
         if (!File.Exists(_configPath))
-            throw new FileNotFoundException("The configured Passbolt CLI configuration file is missing or inaccessible.");
+            return new SecretResolveResult.Failure(SecretFailureKind.InvalidConfiguration, "PASSBOLT_CLI_MISSING",
+                "The configured Passbolt CLI configuration file is missing or inaccessible.");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_timeout);
@@ -59,7 +63,8 @@ public sealed class PassboltSecretProvider : ISecretProvider
                                       ArgumentException or NotSupportedException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("The configured Passbolt CLI could not start.");
+            return new SecretResolveResult.Failure(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE",
+                "The configured Passbolt CLI could not start.");
         }
 
         var buffer = ArrayPool<byte>.Shared.Rent(MaxStdoutBytes + 1);
@@ -77,26 +82,29 @@ public sealed class PassboltSecretProvider : ISecretProvider
             deadline.Token.ThrowIfCancellationRequested();
 
             if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    "Passbolt could not retrieve the password. Check the resource UUID, access, and controller key configuration.");
+                return new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                    "Passbolt could not retrieve the password.", "Check the resource UUID, access, and controller key configuration.");
 
             var length = await stdout.ConfigureAwait(false);
             return ParsePassword(buffer.AsSpan(0, length), deadline.Token);
         }
+        catch (Exception) when (deadline.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new SecretResolveResult.Failure(SecretFailureKind.Timeout, "SECRET_LOOKUP_TIMEOUT",
+                "Passbolt CLI lookup timed out.");
+        }
         catch (Exception error) when (error is IOException or Win32Exception)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("Passbolt CLI input or output failed.");
+            return new SecretResolveResult.Failure(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE",
+                "Passbolt CLI input or output failed.");
         }
         catch (OutputLimitException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("Passbolt CLI output exceeded its size limit.");
-        }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new TimeoutException("Passbolt CLI lookup timed out.");
+            return new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                "Passbolt CLI output exceeded its size limit.");
         }
         finally
         {
@@ -173,7 +181,7 @@ public sealed class PassboltSecretProvider : ISecretProvider
         }
     }
 
-    private static SecretLease ParsePassword(ReadOnlySpan<byte> json, CancellationToken cancellationToken)
+    private static SecretResolveResult ParsePassword(ReadOnlySpan<byte> json, CancellationToken cancellationToken)
     {
         var reader = new Utf8JsonReader(json);
         Utf8JsonReader password = default;
@@ -205,11 +213,13 @@ public sealed class PassboltSecretProvider : ISecretProvider
             scratch = ArrayPool<byte>.Shared.Rent(password.ValueSpan.Length);
             var length = password.CopyString(scratch.AsSpan());
             cancellationToken.ThrowIfCancellationRequested();
-            return new SecretLease(scratch.AsSpan(0, length).ToArray());
+            return new SecretResolveResult.Ok(new SecretLease(scratch.AsSpan(0, length).ToArray()));
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or ArgumentException)
         {
-            throw new InvalidOperationException("Passbolt CLI returned an unreadable or empty password.");
+            cancellationToken.ThrowIfCancellationRequested();
+            return new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                "Passbolt CLI returned an unreadable or empty password.");
         }
         finally
         {

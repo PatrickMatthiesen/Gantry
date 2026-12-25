@@ -2,14 +2,11 @@ using Gantry.Core.Model;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
-public static class Program
+internal static class Program
 {
     private static readonly GantryServiceFactory DefaultFactory = new();
-
-    public static Task<int> Main(string[] args) =>
-        WithConsoleCancellationAsync(token => RunAsync(args, cancellationToken: token));
 
     internal static async Task<int> WithConsoleCancellationAsync(
         Func<CancellationToken, Task<int>> run, CancellationToken cancellationToken = default)

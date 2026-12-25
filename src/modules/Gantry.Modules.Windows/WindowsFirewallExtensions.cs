@@ -101,14 +101,29 @@ public static class WindowsFirewallExtensions
         ArgumentNullException.ThrowIfNull(s);
         ArgumentNullException.ThrowIfNull(rule);
         var spec = ValidateAndSnapshot(rule);
+        var details = new Dictionary<string, string>
+        {
+            ["ruleName"] = spec.Name,
+            ["state"] = spec.Installed ? "present" : "absent"
+        };
+        if (spec.Installed)
+        {
+            details["direction"] = spec.Direction.ToString();
+            details["action"] = spec.Action.ToString();
+            details["protocol"] = spec.Protocol.ToString();
+            details["profiles"] = spec.Profiles.ToString();
+            details["enabled"] = spec.Enabled ? "true" : "false";
+        }
 
         return s.Reconcile<FirewallMutation>(
             kind: Kind,
             name: name ?? $"Ensure Windows firewall rule {spec.Name} {(spec.Installed ? "installed" : "removed")}",
+            inspectionDetails: details,
             probe: s.Platform.Windows(Probe(spec)),
             decide: (result, _) => Decide(spec, result),
             apply: (mutation, _) => Mutation(spec, mutation),
-            result: ParseMutation);
+            result: ParseMutation,
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private enum FirewallMutation

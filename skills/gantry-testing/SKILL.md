@@ -27,8 +27,7 @@ Use `WithTarget(new TargetHost(...), configure)` to seed the matching OS, `Group
 
 Use the cases that match the pinned Gantry APIs and the pipeline.
 
-- For DNF, mock the module's actual RPM and DNF probe and apply scripts with representative snapshots. Cover drift, the expected transaction, and a converged second apply. Assert that plan issues only read probes and that the apply command runs only on drift.
-- For typed facts, mock the OS-specific probe with a narrow predicate. Where supported, match its `GANTRY_ENGINE_OPERATION=host-facts` environment entry. Assert the typed values or the branch they select, no probe for an untaken branch, and cache reuse within each phase. Apply preflight and execution collect facts separately.
+- Inspect module declarations with `gantry show --details` or `PipelineInspector.InspectDetailed`. Assert public settings such as package names and desired state. Avoid mocking generated package manager scripts or other built-in module internals. Verify real transactions separately in opt-in integration tests.
 - For `ElevatedSession`, use an instrumented in-memory transport to assert elevation was requested and verified and that later steps return to the parent session. Use the checker to verify OS and operation restrictions. Live sudo permissions require separate verification.
 - For C# or Liquid rendering, supply synthetic inputs and assert exact file bytes for both defaults and host overrides. Include whitespace, escaping, and missing values if they affect the destination format or template.
 - To test apply confirmation, use a fake CLI console and in-memory engine, or set `EngineRequest.ApproveApplyAsync` with an engine that supports it. Assert that declining a successful preflight leaves target state intact. Fixture `ApplyAsync` exercises the engine without the interactive CLI prompt.

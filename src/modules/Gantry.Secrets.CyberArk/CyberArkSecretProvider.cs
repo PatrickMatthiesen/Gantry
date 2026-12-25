@@ -77,14 +77,23 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
         _configureHandler = configureHandler;
     }
 
-    public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+    public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancellationToken.ThrowIfCancellationRequested();
         if (version != "latest")
-            throw new NotSupportedException("CyberArk CCP secrets do not support version selection.");
+            return InvalidConfiguration("CyberArk CCP secrets do not support version selection.");
 
-        var (parameters, field) = ParseKey(key);
+        Dictionary<string, string> parameters;
+        string field;
+        try
+        {
+            (parameters, field) = ParseKey(key);
+        }
+        catch (ArgumentException)
+        {
+            return InvalidConfiguration("The CyberArk CCP secret key is invalid.");
+        }
         if (_reason is not null)
             parameters.TryAdd("Reason", _reason);
         parameters.Add("AppID", _appId);
@@ -96,7 +105,9 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
 
         // The host does not dispose its providers. Keep default transport and certificate ownership
         // within each resolution, including the response stream and all failure paths.
-        using var certificate = LoadCertificate();
+        if (!TryLoadCertificate(out var clientCertificate))
+            return InvalidConfiguration("CyberArk CCP client certificate could not be loaded.");
+        using var certificate = clientCertificate;
         using var client = _handler is null
             ? new HttpClient(CreateHandler(certificate))
             : new HttpClient(_handler, disposeHandler: false);
@@ -105,41 +116,58 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
         timeout.CancelAfter(_timeout);
         using var request = new HttpRequestMessage(HttpMethod.Get, address);
 
-        HttpResponseMessage response;
         try
         {
-            response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 .ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("CyberArk CCP request failed.");
-        }
-
-        using (response)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (timeout.IsCancellationRequested)
-                throw new InvalidOperationException("CyberArk CCP request failed.");
-            if (response.StatusCode == HttpStatusCode.NotFound)
-                throw new KeyNotFoundException("The CyberArk CCP secret is missing.");
+            timeout.Token.ThrowIfCancellationRequested();
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException("CyberArk CCP request failed.");
+                return (int)response.StatusCode switch
+                {
+                    401 or 403 => new SecretResolveResult.Failure(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED",
+                        "CyberArk CCP denied access to the secret."),
+                    404 => MissingSecret(),
+                    408 or 504 => LookupTimeout(),
+                    429 or >= 500 => Unavailable(),
+                    _ => new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                        "CyberArk CCP request failed.")
+                };
 
-            try
+            var lease = await ReadSecretAsync(response.Content, field, timeout.Token).ConfigureAwait(false);
+            if (timeout.IsCancellationRequested)
             {
-                return await ReadSecretAsync(response.Content, field, timeout.Token).ConfigureAwait(false);
+                lease?.Dispose();
+                timeout.Token.ThrowIfCancellationRequested();
             }
-            catch (Exception)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (timeout.IsCancellationRequested)
-                    throw new InvalidOperationException("CyberArk CCP request failed.");
-                throw new InvalidOperationException("CyberArk CCP returned an unreadable secret response.");
-            }
+            return lease is null ? MissingSecret() : new SecretResolveResult.Ok(lease);
+        }
+        catch (Exception) when (timeout.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return LookupTimeout();
+        }
+        catch (HttpRequestException)
+        {
+            return Unavailable();
+        }
+        catch (Exception error) when (error is JsonException or IOException or InvalidOperationException)
+        {
+            return new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                "CyberArk CCP returned an unreadable secret response.");
         }
     }
+
+    private static SecretResolveResult.Failure InvalidConfiguration(string message) =>
+        new(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG", message);
+
+    private static SecretResolveResult.Failure MissingSecret() =>
+        new(SecretFailureKind.NotFound, "SECRET_NOT_FOUND", "The CyberArk CCP secret or field is missing.");
+
+    private static SecretResolveResult.Failure LookupTimeout() =>
+        new(SecretFailureKind.Timeout, "SECRET_LOOKUP_TIMEOUT", "The CyberArk CCP request timed out.");
+
+    private static SecretResolveResult.Failure Unavailable() =>
+        new(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE", "CyberArk CCP is unavailable.");
 
     public void Dispose()
     {
@@ -178,12 +206,12 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
         return !authority.IsEmpty && !authority.Contains('@');
     }
 
-    private X509Certificate2? LoadCertificate()
+    private bool TryLoadCertificate(out X509Certificate2? certificate)
     {
+        certificate = null;
         if (_certificatePath is null)
-            return null;
+            return true;
 
-        X509Certificate2? certificate = null;
         try
         {
             var passphrase = _certificatePassphrase;
@@ -222,12 +250,14 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
 
             if (!certificate.HasPrivateKey)
                 throw new InvalidOperationException();
-            return certificate;
+            return true;
         }
-        catch (Exception)
+        catch (Exception error) when (error is CryptographicException or ArgumentException or IOException or
+            UnauthorizedAccessException or InvalidOperationException)
         {
             certificate?.Dispose();
-            throw new InvalidOperationException("CyberArk CCP client certificate could not be loaded.");
+            certificate = null;
+            return false;
         }
     }
 
@@ -297,7 +327,7 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
         return Uri.UnescapeDataString(value.Replace('+', ' '));
     }
 
-    private static async Task<SecretLease> ReadSecretAsync(HttpContent content, string field, CancellationToken cancellationToken)
+    private static async Task<SecretLease?> ReadSecretAsync(HttpContent content, string field, CancellationToken cancellationToken)
     {
         if (content.Headers.ContentLength > MaxResponseBytes)
             throw new InvalidOperationException();
@@ -352,7 +382,7 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
         }
     }
 
-    private static SecretLease ParseSecret(ReadOnlySpan<byte> json, string field)
+    private static SecretLease? ParseSecret(ReadOnlySpan<byte> json, string field)
     {
         var reader = new Utf8JsonReader(json);
         byte[]? secret = null;
@@ -393,8 +423,10 @@ public sealed class CyberArkSecretProvider : ISecretProvider, IDisposable
                 }
             }
 
-            if (reader.TokenType != JsonTokenType.EndObject || reader.Read() || secret is null)
+            if (reader.TokenType != JsonTokenType.EndObject || reader.Read())
                 throw new JsonException();
+            if (secret is null)
+                return null;
 
             var lease = new SecretLease(secret);
             secret = null;

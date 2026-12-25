@@ -19,6 +19,55 @@ internal static class DiscoveryCatalog
     [
         new("core", "Gantry.Core", "Gantry.Core.Dsl", Targets, "Built-in pipeline operations.",
         [
+            new("Scope", "StepBuilder", "Limits a block to selected targets and sets dispatch and failure policies.",
+                "Repeat behavior follows the enclosed steps.", "Plan evaluates the block on matching targets.",
+                ["pipeline.Scope(new AllTargets(), host => host.Assert(true));"],
+                [
+                    "void Scope(TargetSelector targets, Action<ScopeBuilder> body, DispatchPolicy? dispatch = null, int? maxInFlight = null, FailurePolicy? onFailure = null, string? name = null, bool optional = false)"
+                ]),
+            new("Session", "StepBuilder", "Runs initialization and body steps in a shared shell session.",
+                "Repeat behavior follows the enclosed steps.", "Plan opens a session and defers writes.",
+                ["scope.Session(\"Inspect\", _ => { }, shell => shell.ReadExec(new ShellCommand(\"hostname\")));"],
+                [
+                    "void Session(string name, Action<SessionBuilder> init, Action<SessionBuilder> body, ShellKind? shell = null, FailurePolicy? onFailure = null)"
+                ]),
+            new("Rescue", "StepBuilder", "Creates a failure policy for a block.",
+                "Repeat behavior follows the enclosed steps.", "Recovery runs during apply.",
+                ["var policy = StepBuilder.Rescue(host => host.Assert(true));"],
+                [
+                    "FailurePolicy.Rescue Rescue(Action<ScopeBuilder> body, RescueReport report = RescueReport.FailRun)"
+                ]),
+            new("Assert", "StepBuilder", "Requires a condition to hold before continuing.",
+                "Read-only.", "Plan defers checks that need pending values.",
+                ["scope.Assert(true);"],
+                [
+                    "void Assert(Operand<bool> condition, AssertionGate gate = AssertionGate.Host, string? name = null)"
+                ]),
+            new("When", "StepBuilder", "Selects a branch from a condition.",
+                "Repeat behavior follows the enclosed steps.", "Plan evaluates the condition when available.",
+                ["scope.When(true, branch => branch.Assert(true));"],
+                [
+                    "void When(Operand<bool> condition, Action<ScopeBuilder> then, Action<ScopeBuilder>? otherwise = null, string? name = null)"
+                ]),
+            new("Target", "ScopeBuilder", "Returns a reference to the current inventory target.",
+                "Read-only.", "Plan resolves the selected target.",
+                ["var target = scope.Target();"],
+                [
+                    "ValueRef<TargetHost> Target()"
+                ]),
+            new("TargetVar", "ScopeBuilder", "Reads a typed target variable.",
+                "Read-only.", "Plan reads the effective inventory value.",
+                ["var port = scope.TargetVar<long>(\"port\");"],
+                [
+                    "ValueRef<T> TargetVar<T>(string name)"
+                ]),
+            new("DeleteFile", "StepBuilder", "Removes a file or symbolic link and refuses ordinary directories.",
+                "An absent path needs no change.", "Plan checks the path without deleting it.",
+                ["scope.DeleteFile(scope.Platform.Linux(\"/tmp/obsolete\"));"],
+                [
+                    "ValueRef<ChangeResult> DeleteFile(PlatformProfile<string> path, string? name = null)",
+                    "ValueRef<ChangeResult> DeleteFile(ValueRef<string> path, string? name = null)"
+                ]),
             new("ReadFile", "StepBuilder", "Reads a file as bytes, or returns null when it is absent.", ReadOnly, ReadProbe,
                 ["var bytes = scope.ReadFile(scope.Platform.Linux(\"/etc/hostname\"));"],
                 [
@@ -40,11 +89,9 @@ internal static class DiscoveryCatalog
                 "Apply probes again and runs the mutation only when the decision reports drift. The decision defines convergence.", ReconcileProbe,
                 ["var change = scope.Reconcile(\"example-file\", \"Ensure example\", scope.Platform.Linux(new ShellCommand(\"test -f /tmp/example\")), (result, _) => new ReconcilePlan<bool>(result.ExitCode != 0, true), (_, _) => new ShellCommand(\"touch /tmp/example\"));"],
                 [
-                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
-                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, string? planDetails, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
-                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, string? planDetails, IReadOnlyDictionary<string, string>? inspectionDetails, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
-                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ShellCommand probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)",
-                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ValueRef<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null)"
+                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, PlatformProfile<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null, string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null)",
+                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ShellCommand probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null, string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null)",
+                    "ValueRef<ChangeResult> Reconcile<TState>(string kind, string name, ValueRef<ShellCommand> probe, Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide, Func<TState, IValueReader, ShellCommand> apply, IEnumerable<ValueRef>? dependencies = null, bool redacted = false, Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null, string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null)"
                 ]),
             new("ReconcileByTarget", "StepBuilder", "Selects one reconcile variant for each target from its effective inventory entry. Each variant must add one reconcile with a static probe and no dependencies.",
                 "The selected reconcile determines when each target changes. The selector must be pure and return the exact key of a configured variant for each target in the scope.",
@@ -87,7 +134,11 @@ internal static class DiscoveryCatalog
                 ["scope.TransformFile(scope.Platform.Linux(\"/tmp/example.conf\"), current => current ?? \"enabled=true\\n\"u8.ToArray());"],
                 [
                     "ValueRef<ChangeResult> TransformFile(PlatformProfile<string> path, Func<ReadOnlyMemory<byte>?, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)",
-                    "ValueRef<ChangeResult> TransformFile<T>(PlatformProfile<string> path, ValueRef<T> input, Func<ReadOnlyMemory<byte>?, T, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)"
+                    "ValueRef<ChangeResult> TransformFile<T>(PlatformProfile<string> path, ValueRef<T> input, Func<ReadOnlyMemory<byte>?, T, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)",
+                    "ValueRef<ChangeResult> TransformFile<TFirst, TSecond>(PlatformProfile<string> path, ValueRef<TFirst> first, ValueRef<TSecond> second, Func<ReadOnlyMemory<byte>?, TFirst, TSecond, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)",
+                    "ValueRef<ChangeResult> TransformFile<TFirst, TSecond, TThird>(PlatformProfile<string> path, ValueRef<TFirst> first, ValueRef<TSecond> second, ValueRef<TThird> third, Func<ReadOnlyMemory<byte>?, TFirst, TSecond, TThird, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)",
+                    "ValueRef<ChangeResult> TransformFile<TFirst, TSecond, TThird, TFourth>(PlatformProfile<string> path, ValueRef<TFirst> first, ValueRef<TSecond> second, ValueRef<TThird> third, ValueRef<TFourth> fourth, Func<ReadOnlyMemory<byte>?, TFirst, TSecond, TThird, TFourth, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)",
+                    "ValueRef<ChangeResult> TransformFile(PlatformProfile<string> path, IEnumerable<ValueRef> dependencies, Func<ReadOnlyMemory<byte>?, IValueReader, ReadOnlyMemory<byte>> transform, PlatformProfile<FileAccessSpec>? access = null, string? name = null, string? validateCommand = null, bool backup = false)"
                 ]),
             new("EnsureDirectory", "StepBuilder", "Ensures a directory exists with optional access settings.",
                 "An existing directory with matching access produces no change.", "Plan checks the directory and its managed access.",
@@ -123,7 +174,6 @@ internal static class DiscoveryCatalog
                 "Plan reads service state and accounts for known trigger changes. Pending triggers can defer the result.",
                 ["scope.ServiceEnsure(scope.Platform.Linux(new SystemdServiceSpec(\"nginx\")), ServiceState.Running);"],
                 [
-                    "ValueRef<ChangeResult> ServiceEnsure(PlatformProfile<ServiceSpec> service, ServiceState desiredState, IEnumerable<ValueRef<ChangeResult>>? restartOnChange, string? name)",
                     "ValueRef<ChangeResult> ServiceEnsure(PlatformProfile<ServiceSpec> service, ServiceState desiredState = ServiceState.Running, IEnumerable<ValueRef<ChangeResult>>? restartOnChange = null, string? name = null, IEnumerable<ValueRef<ChangeResult>>? reloadOnChange = null)"
                 ]),
             new("ServiceAction", "StepBuilder", "Requests a service action such as start, stop, restart, or reload.",
@@ -146,15 +196,17 @@ internal static class DiscoveryCatalog
                 "Plan defers the command and its result.",
                 ["scope.ExecWrite(scope.Platform.Linux(new ShellCommand(\"mkdir -p /opt/example\")));"],
                 [
-                    "ValueRef<CommandResult> ExecWrite(PlatformProfile<ShellCommand> command, string? name = null)",
-                    "ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null)",
-                    "ValueRef<CommandResult> ExecWrite(ValueRef<ShellCommand> command, string? name = null)"
+                    "ValueRef<CommandResult> ExecWrite(PlatformProfile<ShellCommand> command, string? name = null, bool redacted = false)",
+                    "ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null, bool redacted = false)",
+                    "ValueRef<CommandResult> ExecWrite(ValueRef<ShellCommand> command, string? name = null, bool redacted = false)"
                 ]),
             new("Exec", "SessionBuilder", "Runs an apply-only command in a named shell session.",
                 "Gantry runs the command whenever apply reaches the step. The script controls its own effects.",
                 "Plan defers the command and its result.",
                 ["session.Exec(\"mkdir -p /opt/example\");"],
-                ["ValueRef<CommandResult> Exec(string script, IReadOnlyDictionary<string, string>? env = null, string? name = null)"]),
+                [
+                    "ValueRef<CommandResult> Exec(string script, IReadOnlyDictionary<string, string>? env = null, string? name = null, bool redacted = false)"
+                ]),
             new("ElevatedSession", "StepBuilder",
                 "Runs a block in a separate elevated session. On Linux with SSH, a non-root login needs non-interactive sudo to start a root shell. On Windows, verifies an already elevated Administrator session. " + ScopedSessionLimits,
                 SessionIdempotency, "Plan opens the elevated session and verifies root or Administrator elevation before evaluating the block.",
@@ -168,6 +220,9 @@ internal static class DiscoveryCatalog
             new("Compute", "StepBuilder", "Computes a value with a pure callback and optional input references.", Pure, RenderPlan,
                 ["var port = scope.Compute(() => 8080);"],
                 [
+                    "ValueRef<TResult> Compute<TFirst, TSecond, TThird, TResult>(ValueRef<TFirst> first, ValueRef<TSecond> second, ValueRef<TThird> third, Func<TFirst, TSecond, TThird, TResult> compute, string? name = null)",
+                    "ValueRef<TResult> Compute<TFirst, TSecond, TThird, TFourth, TResult>(ValueRef<TFirst> first, ValueRef<TSecond> second, ValueRef<TThird> third, ValueRef<TFourth> fourth, Func<TFirst, TSecond, TThird, TFourth, TResult> compute, string? name = null)",
+                    "ValueRef<TResult> Compute<TResult>(IEnumerable<ValueRef> dependencies, Func<IValueReader, TResult> compute, string? name = null)",
                     "ValueRef<T> Compute<T>(Func<T> compute, string? name = null)",
                     "ValueRef<TResult> Compute<T, TResult>(ValueRef<T> input, Func<T, TResult> compute, string? name = null)",
                     "ValueRef<TResult> Compute<TFirst, TSecond, TResult>(ValueRef<TFirst> first, ValueRef<TSecond> second, Func<TFirst, TSecond, TResult> compute, string? name = null)"
@@ -176,35 +231,22 @@ internal static class DiscoveryCatalog
                 ["var content = scope.RenderText(() => \"enabled=true\\n\");"],
                 [
                     "ValueRef<ReadOnlyMemory<byte>> RenderText(Func<string> render, string? name = null)",
-                    "ValueRef<ReadOnlyMemory<byte>> RenderText<T>(ValueRef<T> input, Func<T, string> render, string? name = null)"
+                    "ValueRef<ReadOnlyMemory<byte>> RenderText<T>(ValueRef<T> input, Func<T, string> render, string? name = null)",
+                    "ValueRef<ReadOnlyMemory<byte>> RenderText<TFirst, TSecond>(ValueRef<TFirst> first, ValueRef<TSecond> second, Func<TFirst, TSecond, string> render, string? name = null)"
                 ]),
             new("RenderBytes", "StepBuilder", "Renders a snapshot of bytes for use with WriteFile.", Pure, RenderPlan,
                 ["var content = scope.RenderBytes(() => new byte[] { 1, 2, 3 });"],
                 [
                     "ValueRef<ReadOnlyMemory<byte>> RenderBytes(Func<ReadOnlyMemory<byte>> render, string? name = null)",
-                    "ValueRef<ReadOnlyMemory<byte>> RenderBytes<T>(ValueRef<T> input, Func<T, ReadOnlyMemory<byte>> render, string? name = null)"
+                    "ValueRef<ReadOnlyMemory<byte>> RenderBytes<T>(ValueRef<T> input, Func<T, ReadOnlyMemory<byte>> render, string? name = null)",
+                    "ValueRef<ReadOnlyMemory<byte>> RenderBytes<TFirst, TSecond>(ValueRef<TFirst> first, ValueRef<TSecond> second, Func<TFirst, TSecond, ReadOnlyMemory<byte>> render, string? name = null)"
                 ]),
             new("RenderLiquid", "StepBuilder", "Renders a Liquid template to bytes using explicit variables.", Pure, RenderPlan,
                 ["var content = scope.RenderLiquid(LiquidTemplate.Parse(\"port={{ port }}\"), new Dictionary<string, object?> { [\"port\"] = 8080 });"],
                 [
                     "ValueRef<ReadOnlyMemory<byte>> RenderLiquid(LiquidTemplate template, IReadOnlyDictionary<string, object?>? variables = null, string? name = null)",
-                    "ValueRef<ReadOnlyMemory<byte>> RenderLiquid<T>(LiquidTemplate template, ValueRef<T> input, Func<T, IReadOnlyDictionary<string, object?>> variables, string? name = null)"
-                ]),
-            new("RenderJinja", "StepBuilder",
-                "Renders a trusted Jinja template to UTF-8 bytes using explicit non-secret variables. Supply the absolute path to a trusted controller Python 3.8 or later with Jinja2 3.1.6 or a newer 3.x release.",
-                "The variable projection must be pure. Use Dictionary<string, object?> for nested maps. Pass the rendered bytes to WriteFile to reconcile file content.",
-                "Plan runs Python on the controller when inputs are available and defers the render when an input is pending.",
-                [
-                    "var template = JinjaTemplate.FromSource(\"port={{ port }}\\n\", \"/opt/gantry-jinja/bin/python\");",
-                    "var content = scope.RenderJinja(template, new Dictionary<string, object?> { [\"port\"] = 8080 });",
-                    "scope.WriteFile(scope.Platform.Linux(\"/tmp/example.conf\"), content);",
-                    "var port = scope.TargetVar<long>(\"port\");",
-                    "var targetContent = scope.RenderJinja(template, port, value => new Dictionary<string, object?> { [\"port\"] = value });",
-                    "scope.WriteFile(scope.Platform.Linux(\"/tmp/target-example.conf\"), targetContent);"
-                ],
-                [
-                    "ValueRef<ReadOnlyMemory<byte>> RenderJinja(JinjaTemplate template, IReadOnlyDictionary<string, object?>? variables = null, string? name = null)",
-                    "ValueRef<ReadOnlyMemory<byte>> RenderJinja<T>(JinjaTemplate template, ValueRef<T> input, Func<T, IReadOnlyDictionary<string, object?>> variables, string? name = null)"
+                    "ValueRef<ReadOnlyMemory<byte>> RenderLiquid<T>(LiquidTemplate template, ValueRef<T> input, Func<T, IReadOnlyDictionary<string, object?>> variables, string? name = null)",
+                    "ValueRef<ReadOnlyMemory<byte>> RenderLiquid<TFirst, TSecond>(LiquidTemplate template, ValueRef<TFirst> first, ValueRef<TSecond> second, Func<TFirst, TSecond, IReadOnlyDictionary<string, object?>> variables, string? name = null)"
                 ]),
             new("LocalRead", "PipelineBuilder", "Reads a value on the controller using a read-only callback.", ReadOnly, RenderPlan,
                 ["var text = pipeline.LocalRead(async token => await File.ReadAllTextAsync(\"config.txt\", token));"],
@@ -247,8 +289,7 @@ internal static class DiscoveryCatalog
                 "Plan reads installed packages and cached indexes. With updateCache enabled, apply refreshes indexes only for a package change. Set cacheValidTime to reuse fresh indexes.",
                 ["scope.EnsureAptPackage(\"nginx\", AptPackageState.Latest);"],
                 [
-                    "ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state = AptPackageState.Present, string? version = null, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)",
-                    "ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state, string? version, bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name)"
+                    "ValueRef<ChangeResult> EnsureAptPackage(this StepBuilder builder, string package, AptPackageState state = AptPackageState.Present, string? version = null, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)"
                 ]),
             new("EnsureAptPackages", "AptPackageExtensions", "Reconciles a list of APT packages or a map of exact versions.",
                 "Converges against installed package state and current cache candidates for Latest.",
@@ -256,9 +297,7 @@ internal static class DiscoveryCatalog
                 ["scope.EnsureAptPackages([\"curl\", \"ca-certificates\"], updateCache: true, cacheValidTime: TimeSpan.FromSeconds(3600));"],
                 [
                     "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IEnumerable<string> packages, AptPackageState state = AptPackageState.Present, bool updateCache = false, bool noInstallRecommends = false, bool purge = false, bool autoremove = false, string? name = null, TimeSpan? cacheValidTime = null)",
-                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache = false, bool noInstallRecommends = false, string? name = null, TimeSpan? cacheValidTime = null)",
-                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IEnumerable<string> packages, AptPackageState state, bool updateCache, bool noInstallRecommends, bool purge, bool autoremove, string? name)",
-                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache, bool noInstallRecommends, string? name)"
+                    "ValueRef<ChangeResult> EnsureAptPackages(this StepBuilder builder, IReadOnlyDictionary<string, string> versions, bool updateCache = false, bool noInstallRecommends = false, string? name = null, TimeSpan? cacheValidTime = null)"
                 ]),
             new("EnsureAptRepository", "AptConfigurationExtensions", "Writes a signed APT repository entry in deb822 format.",
                 "Matching repository content and access produce no change.", "Plan compares the repository file.",
@@ -273,8 +312,7 @@ internal static class DiscoveryCatalog
                 "Plan simulates the upgrade against cached indexes. With updateCache enabled, apply refreshes indexes unless they are within cacheValidTime.",
                 ["scope.EnsureAptSystemUpgrade(AptUpgradeMode.Safe);"],
                 [
-                    "ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode = AptUpgradeMode.Safe, bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null, TimeSpan? cacheValidTime = null)",
-                    "ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode, bool updateCache, bool autoremove, bool autoclean, string? name)"
+                    "ValueRef<ChangeResult> EnsureAptSystemUpgrade(this StepBuilder builder, AptUpgradeMode mode = AptUpgradeMode.Safe, bool updateCache = true, bool autoremove = false, bool autoclean = false, string? name = null, TimeSpan? cacheValidTime = null)"
                 ]),
             new("ReadAptRebootRequired", "AptRebootExtensions", "Reads the APT reboot-required marker and returns a change trigger.", ReadOnly, ReadProbe,
                 ["var pending = scope.ReadAptRebootRequired();", "scope.Reboot(ifChanged: [pending]);"],
@@ -432,6 +470,14 @@ internal static class DiscoveryCatalog
                 "An existing certificate with the expected thumbprint in the target store produces no change.", ReconcileProbe,
                 ["scope.EnsureWindowsCertificate(new WindowsCertificate(\"0123456789ABCDEF0123456789ABCDEF01234567\") { SourcePath = @\"C:\\Certs\\app.cer\" });"],
                 ["ValueRef<ChangeResult> EnsureWindowsCertificate(this StepBuilder s, WindowsCertificate certificate, string? name = null)"])
+        ]),
+        new("azureKeyVault", "Gantry.Secrets.AzureKeyVault", "Gantry.Secrets.AzureKeyVault", Controller, "Azure Key Vault secret provider integration.",
+        [
+            new("AddAzureKeyVaultSecretProvider", "AzureKeyVaultHostExtensions", "Registers the azureKeyVault secret provider kind on a custom Gantry host.",
+                "Registration configures the host. The provider reads secrets from Azure Key Vault on demand.",
+                "Plan contacts the provider only if it resolves a secret from that provider. --skip-secrets defers secret resolution.",
+                ["builder.AddAzureKeyVaultSecretProvider();"],
+                ["GantryHostBuilder AddAzureKeyVaultSecretProvider(this GantryHostBuilder builder)"])
         ]),
         new("cyberark", "Gantry.Secrets.CyberArk", "Gantry.Secrets.CyberArk", Controller, "CyberArk Central Credential Provider integration.",
         [

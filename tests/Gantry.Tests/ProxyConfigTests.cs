@@ -1,9 +1,9 @@
 using System.Text.Json;
-using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Samples.Homelab;
 using Spectre.Console;
 using Xunit;
 
@@ -131,10 +131,7 @@ public sealed class ProxyConfigTests
         using var files = new ConfigurationFiles();
         var manifest = files.Write("gantry.solution.yaml", """
             name: test
-            projects: [Pipelines.csproj]
             """);
-        files.Write("Pipelines.csproj",
-            "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
         files.Write("env.yaml", """
             name: home
             secretProviders: [{ id: homelab-vault, kind: env }]
@@ -161,10 +158,10 @@ public sealed class ProxyConfigTests
         string[] args = ["check", "metrics-service", "--env", "home", "--target", "node",
             "--explain", "--solution", manifest];
 
-        Assert.True(await Program.RunAsync(args, console: console) == 0, terminal.ToString());
+        Assert.True(await HomelabPipelines.CreateBuilder(args).RunAsync(console, json) == 0, terminal.ToString());
         Assert.Contains("target:node", terminal.ToString());
         Assert.Contains(Path.Combine("metrics", "config.yaml") + ":3", terminal.ToString());
-        Assert.True(await Program.RunAsync([.. args, "--json"], console: console, jsonOutput: json) == 0, json.ToString());
+        Assert.True(await HomelabPipelines.CreateBuilder([.. args, "--json"]).RunAsync(console, json) == 0, json.ToString());
         using var document = JsonDocument.Parse(json.ToString());
         var entry = Assert.Single(document.RootElement.GetProperty("provenance").EnumerateArray(),
             value => value.GetProperty("scope").GetString() == "target:node");

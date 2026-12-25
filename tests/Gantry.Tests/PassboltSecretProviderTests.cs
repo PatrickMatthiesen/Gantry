@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Text;
+using Gantry.Core.Abstractions;
 using Gantry.Secrets.Passbolt;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -17,7 +19,7 @@ public sealed class PassboltSecretProviderTests
             """);
 
         var provider = new PassboltSecretProvider(cli.Config());
-        using var lease = await provider.ResolveAsync(PassboltCliFixture.ResourceId.ToUpperInvariant(), "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(PassboltCliFixture.ResourceId.ToUpperInvariant(), "latest")).Lease;
 
         Assert.Equal(PassboltCliFixture.ProviderId, provider.Id);
         Assert.True(File.Exists(cli.InvocationPath));
@@ -41,12 +43,12 @@ public sealed class PassboltSecretProviderTests
             exit 1
             """);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.ProviderError,
             await new PassboltSecretProvider(cli.Config()).ResolveAsync(PassboltCliFixture.ResourceId, "latest"));
 
-        Assert.StartsWith("Passbolt could not retrieve the password.", error.Message);
-        Assert.DoesNotContain(failure, error.ToString());
-        AssertRedacted(error, cli);
+        Assert.StartsWith("Passbolt could not retrieve the password.", error.SafeMessage);
+        Assert.DoesNotContain(failure, FailureText(error));
+        AssertRedacted(FailureText(error), cli);
     }
 
     [PassboltUnixTheory]
@@ -60,11 +62,11 @@ public sealed class PassboltSecretProviderTests
     {
         using var cli = new PassboltCliFixture($"printf '%s\\n' '{json}'");
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.ProviderError,
             await new PassboltSecretProvider(cli.Config()).ResolveAsync(PassboltCliFixture.ResourceId, "latest"));
 
-        Assert.Equal("Passbolt CLI returned an unreadable or empty password.", error.Message);
-        AssertRedacted(error, cli);
+        Assert.Equal("Passbolt CLI returned an unreadable or empty password.", error.SafeMessage);
+        AssertRedacted(FailureText(error), cli);
     }
 
     [Fact]
@@ -72,17 +74,19 @@ public sealed class PassboltSecretProviderTests
     {
         using var cli = new PassboltCliFixture();
         var provider = new PassboltSecretProvider(cli.Config());
-        var missingExecutable = await Assert.ThrowsAsync<FileNotFoundException>(async () =>
+        var missingExecutable = AssertFailure(SecretFailureKind.Unavailable,
             await provider.ResolveAsync(PassboltCliFixture.ResourceId, "latest"));
-        Assert.Equal("The configured Passbolt CLI executable is missing or inaccessible.", missingExecutable.Message);
-        AssertRedacted(missingExecutable, cli);
+        Assert.Equal("PASSBOLT_CLI_MISSING", missingExecutable.Code);
+        Assert.Equal("The configured Passbolt CLI executable is missing or inaccessible.", missingExecutable.SafeMessage);
+        AssertRedacted(FailureText(missingExecutable), cli);
 
         File.WriteAllText(cli.ExecutablePath, "An existing file");
         File.Delete(cli.ConfigPath);
-        var missingConfig = await Assert.ThrowsAsync<FileNotFoundException>(async () =>
+        var missingConfig = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await provider.ResolveAsync(PassboltCliFixture.ResourceId, "latest"));
-        Assert.Equal("The configured Passbolt CLI configuration file is missing or inaccessible.", missingConfig.Message);
-        AssertRedacted(missingConfig, cli);
+        Assert.Equal("PASSBOLT_CLI_MISSING", missingConfig.Code);
+        Assert.Equal("The configured Passbolt CLI configuration file is missing or inaccessible.", missingConfig.SafeMessage);
+        AssertRedacted(FailureText(missingConfig), cli);
     }
 
     [Fact]
@@ -91,11 +95,11 @@ public sealed class PassboltSecretProviderTests
         using var cli = new PassboltCliFixture();
         File.WriteAllText(cli.ExecutablePath, "An invalid executable.");
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.Unavailable,
             await new PassboltSecretProvider(cli.Config()).ResolveAsync(PassboltCliFixture.ResourceId, "latest"));
 
-        Assert.Equal("The configured Passbolt CLI could not start.", error.Message);
-        AssertRedacted(error, cli);
+        Assert.Equal("The configured Passbolt CLI could not start.", error.SafeMessage);
+        AssertRedacted(FailureText(error), cli);
     }
 
     [PassboltUnixFact]
@@ -122,10 +126,10 @@ public sealed class PassboltSecretProviderTests
             .ResolveAsync(PassboltCliFixture.ResourceId, "latest").AsTask();
         using var process = Process.GetProcessById(await cli.WaitForInvocationAsync());
 
-        var error = await Assert.ThrowsAsync<TimeoutException>(() => resolving.WaitAsync(TimeSpan.FromSeconds(5)));
+        var error = AssertFailure(SecretFailureKind.Timeout, await resolving.WaitAsync(TimeSpan.FromSeconds(5)));
 
-        Assert.Equal("Passbolt CLI lookup timed out.", error.Message);
-        AssertRedacted(error, cli);
+        Assert.Equal("Passbolt CLI lookup timed out.", error.SafeMessage);
+        AssertRedacted(FailureText(error), cli);
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
@@ -139,11 +143,12 @@ public sealed class PassboltSecretProviderTests
             exec sleep 30
             """);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => new PassboltSecretProvider(cli.Config())
+        var error = AssertFailure(SecretFailureKind.ProviderError,
+            await new PassboltSecretProvider(cli.Config())
             .ResolveAsync(PassboltCliFixture.ResourceId, "latest").AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
 
-        Assert.Equal("Passbolt CLI output exceeded its size limit.", error.Message);
-        AssertRedacted(error, cli);
+        Assert.Equal("Passbolt CLI output exceeded its size limit.", error.SafeMessage);
+        AssertRedacted(FailureText(error), cli);
     }
 
     [Theory]
@@ -170,11 +175,11 @@ public sealed class PassboltSecretProviderTests
     {
         using var cli = new PassboltCliFixture();
 
-        var error = await Assert.ThrowsAsync<ArgumentException>(async () =>
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await new PassboltSecretProvider(cli.Config()).ResolveAsync(resource, "latest"));
 
-        Assert.Equal("A Passbolt secret key must be a resource UUID.", error.Message);
-        AssertRedacted(error, cli);
+        Assert.Equal("A Passbolt secret key must be a resource UUID.", error.SafeMessage);
+        AssertRedacted(FailureText(error), cli);
     }
 
     [Fact]
@@ -182,16 +187,20 @@ public sealed class PassboltSecretProviderTests
     {
         using var cli = new PassboltCliFixture();
 
-        var error = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await new PassboltSecretProvider(cli.Config()).ResolveAsync(PassboltCliFixture.ResourceId, PassboltCliFixture.PrivateText));
 
-        AssertRedacted(error, cli);
+        AssertRedacted(FailureText(error), cli);
     }
 
     private static void AssertRedacted(Exception error, PassboltCliFixture cli)
     {
         Assert.Null(error.InnerException);
-        var diagnostic = error.ToString();
+        AssertRedacted(error.ToString(), cli);
+    }
+
+    private static void AssertRedacted(string diagnostic, PassboltCliFixture cli)
+    {
         Assert.DoesNotContain(PassboltCliFixture.PrivateText, diagnostic);
         Assert.DoesNotContain(PassboltCliFixture.ResourceId, diagnostic);
         Assert.DoesNotContain(cli.ExecutablePath, diagnostic);

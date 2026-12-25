@@ -6,27 +6,38 @@ namespace Gantry.Cli;
 
 internal sealed partial class ScaffoldRuntime
 {
+    private static string TemplateVersion() => UpdateCommand.InstalledVersion ?? ScaffoldVersion();
+
     public static ScaffoldResult ListTemplates() => new("Available project templates", null, [],
         Templates: ScaffoldProjectTemplates.Catalog.Select(template => template.Info).ToArray());
 
-    public ScaffoldResult AddTemplates(AddTemplateOptions settings, CancellationToken cancellationToken)
+    public async Task<ScaffoldResult> UpdateTemplatesAsync(CancellationToken cancellationToken)
     {
-        var templates = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, [settings.Templates]);
+        var version = TemplateVersion();
+        var path = await new TemplateBundle(http).UpdateAsync(version, cancellationToken);
+        return new ScaffoldResult($"Updated Gantry {version} project templates.", Path.GetDirectoryName(path), [path],
+            Version: version);
+    }
+
+    public async Task<ScaffoldResult> AddTemplatesAsync(AddTemplateOptions settings, CancellationToken cancellationToken)
+    {
+        var selection = ScaffoldProjectTemplates.Select(ScaffoldProjectTemplates.CSharp, [settings.Templates]);
         var manifestPath = FindManifest(settings.Solution) ?? throw new InvalidOperationException(
             "No Gantry solution was found. Run 'gantry init' or pass --solution <path>.");
         var directory = Path.GetDirectoryName(manifestPath)!;
+        var templates = await new TemplateBundle(http).LoadAsync(TemplateVersion(), selection, cancellationToken);
 
         return WithWriteLock(directory, cancellationToken, () =>
         {
             var files = new List<FileEdit>();
             AddTemplateEdits(directory, manifestPath, templates, files);
             WriteFiles(directory, files);
-            var names = string.Join(", ", templates.Select(template => template.Info.Name));
+            var names = string.Join(", ", selection.Select(template => template.Info.Name));
             return new ScaffoldResult($"Added project templates {names}.", directory, RelativeFiles(directory, files));
         });
     }
 
-    private static void AddTemplateEdits(string directory, string manifestPath, ProjectTemplate[] templates, List<FileEdit> files)
+    private static void AddTemplateEdits(string directory, string manifestPath, ResolvedProjectTemplate[] templates, List<FileEdit> files)
     {
         var resolution = ResolveManifestHost(manifestPath, directory);
         if (resolution.HostPath is not { } hostPath)
@@ -54,7 +65,7 @@ internal sealed partial class ScaffoldRuntime
 
         foreach (var template in templates)
         {
-            var name = template.Info.Name;
+            var name = template.Definition.Info.Name;
             var projectDirectory = Path.Combine(directory, "projects", name);
             var projectEntry = Path.Combine(directory, name);
             if (projects.Any(project => project.Declared.Equals(name, StringComparison.OrdinalIgnoreCase) ||
@@ -76,7 +87,7 @@ internal sealed partial class ScaffoldRuntime
                 while (!usedTargetNames.Add($"{name}-{suffix}"));
                 return (inventory, suffix);
             }).ToArray();
-            var address = template.SampleAddress;
+            var address = template.Definition.SampleAddress;
             if (!usedTargetNames.Add(address))
             {
                 address = Enumerable.Range(25, 230).Select(octet => $"192.0.2.{octet}")
@@ -98,10 +109,11 @@ internal sealed partial class ScaffoldRuntime
         return (text, reader.CurrentEncoding);
     }
 
-    private static void AddTemplateFiles(string directory, ProjectTemplate template,
+    private static void AddTemplateFiles(string directory, ResolvedProjectTemplate resolved,
         IEnumerable<(string Inventory, string TargetSuffix)> overlays, string sampleAddress,
         string hostDisplay, ref string manifest, ref string host, List<FileEdit> files)
     {
+        var (template, content) = resolved;
         var name = template.Info.Name;
         var projectDirectory = Path.Combine(directory, "projects", name);
         if (Directory.Exists(projectDirectory) || File.Exists(projectDirectory) || new DirectoryInfo(projectDirectory).LinkTarget is not null)
@@ -121,6 +133,8 @@ internal sealed partial class ScaffoldRuntime
             }
         }
         manifest = ScaffoldEdits.AddProject(manifest, name, createList: true);
-        files.AddRange(ProjectFiles(directory, name, template.Source, overlays, force: false, sampleAddress));
+        files.AddRange(ProjectFiles(directory, name, content.Pipeline, content.Config, overlays, force: false,
+            suffix => content.Target.Replace("target-suffix", suffix, StringComparison.Ordinal)
+                .Replace(template.SampleAddress, sampleAddress, StringComparison.Ordinal)));
     }
 }

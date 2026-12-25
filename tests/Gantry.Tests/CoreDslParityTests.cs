@@ -6,7 +6,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Secrets;
 using Xunit;
 
@@ -695,12 +695,12 @@ public sealed class CoreDslParityTests
         public string Id { get; } = id;
         public bool ObservedCancellation { get; private set; }
 
-        public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+        public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
         {
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(10), cancellationToken);
-                return new SecretLease("late"u8.ToArray());
+                return new SecretResolveResult.Ok(new SecretLease("late"u8.ToArray()));
             }
             catch (OperationCanceledException)
             {
@@ -729,7 +729,7 @@ public sealed class CoreDslParityTests
             public ValueTask DeleteStagedFileAsync(string stagedPath, CancellationToken cancellationToken = default) => throw new IOException("simulated cleanup failure");
             public ValueTask WriteFileAsync(string path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default) => inner.WriteFileAsync(path, content, cancellationToken);
             public ValueTask AtomicReplaceAsync(string sourcePath, string destinationPath, CancellationToken cancellationToken = default) => inner.AtomicReplaceAsync(sourcePath, destinationPath, cancellationToken);
-            public ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default) => inner.DeleteFileAsync(path, cancellationToken);
+            public ValueTask<bool> DeleteFileAsync(string path, bool apply, CancellationToken cancellationToken = default) => inner.DeleteFileAsync(path, apply, cancellationToken);
             public ValueTask<RemoteFileStat?> StatAsync(string path, CancellationToken cancellationToken = default) => inner.StatAsync(path, cancellationToken);
             public ValueTask ChmodAsync(string path, UnixFileMode mode, CancellationToken cancellationToken = default) => inner.ChmodAsync(path, mode, cancellationToken);
             public ValueTask<bool> EnsureDirectoryAsync(string path, bool apply, CancellationToken cancellationToken = default, FileAccessSpec? access = null) => inner.EnsureDirectoryAsync(path, apply, cancellationToken, access);
@@ -744,12 +744,13 @@ public sealed class CoreDslParityTests
     {
         public string Id { get; } = id;
 
-        public ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+        public ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
         {
             var reference = new SecretRef(Id, key, version);
             if (!values.TryGetValue(reference, out var bytes))
-                throw new KeyNotFoundException($"Secret '{key}' not found.");
-            return ValueTask.FromResult(new SecretLease(bytes.ToArray()));
+                return ValueTask.FromResult<SecretResolveResult>(new SecretResolveResult.Failure(
+                    SecretFailureKind.NotFound, "SECRET_NOT_FOUND", "The test secret is missing."));
+            return ValueTask.FromResult<SecretResolveResult>(new SecretResolveResult.Ok(new SecretLease(bytes.ToArray())));
         }
     }
 }

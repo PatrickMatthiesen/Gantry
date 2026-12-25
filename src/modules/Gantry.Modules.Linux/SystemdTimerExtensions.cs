@@ -89,6 +89,7 @@ public static class SystemdTimerExtensions
         var timerName = id + ".timer";
         var servicePath = "/etc/systemd/system/" + serviceName;
         var timerPath = "/etc/systemd/system/" + timerName;
+        var details = TimerDetails(timerName, serviceName, "present");
         var service = builder.WriteFile(builder.Platform.Linux(servicePath),
             Encoding.UTF8.GetBytes(serviceContent),
             builder.Platform.Linux(UnitAccess), $"{prefix}: write service");
@@ -108,7 +109,8 @@ public static class SystemdTimerExtensions
                 var changed = units[0].NeedsReload || !units[0].IsLoadedFrom(servicePath) ||
                     units[1].NeedsReload || !units[1].IsLoadedFrom(timerPath);
                 return new ReconcilePlan<bool>(changed, true);
-            }, (_, _) => new ShellCommand("systemctl daemon-reload"), dependencies: [service, timer]);
+            }, (_, _) => new ShellCommand("systemctl daemon-reload"), dependencies: [service, timer],
+            probeScope: TimerProbeScope, inspectionDetails: details);
 
         // A successful reload does not guarantee that systemd selected these fragments.
         // Defer verification during plan if a prior mutation is pending.
@@ -120,14 +122,16 @@ public static class SystemdTimerExtensions
                 if (!units[0].IsLoadedFrom(timerPath) || !units[1].IsLoadedFrom(servicePath))
                     throw new InvalidOperationException("Systemd did not load the managed unit fragments.");
                 return new ReconcilePlan<bool>(false, false);
-            }, (_, _) => throw new InvalidOperationException("Fragment verification is read-only."), dependencies: [reload]);
+            }, (_, _) => throw new InvalidOperationException("Fragment verification is read-only."),
+            dependencies: [reload], probeScope: TimerProbeScope, inspectionDetails: details);
 
         // UnitFileState=enabled does not guarantee that the declared persistent boot link exists.
         var enabled = builder.Reconcile("systemd-timer-enabled", $"{prefix}: enable timer",
             builder.Platform.Linux(new ShellCommand(InstallationProbe(timerName, timerPath, servicePath,
                 rejectPersistentConflict: true))),
             (result, _) => new ReconcilePlan<bool>(ReadInstallationLinks(result)[0] == '0', true),
-            (_, _) => new ShellCommand(EnableApply(timerName, timerPath, servicePath)), dependencies: [verified]);
+            (_, _) => new ShellCommand(EnableApply(timerName, timerPath, servicePath)), dependencies: [verified],
+            probeScope: TimerProbeScope, inspectionDetails: details);
 
         var activated = builder.ServiceEnsure(builder.Platform.Linux(new SystemdServiceSpec(timerName)),
             restartOnChange: [service, timer, reload, verified], name: $"{prefix}: start timer");
@@ -146,6 +150,7 @@ public static class SystemdTimerExtensions
         var timerName = id + ".timer";
         var servicePath = "/etc/systemd/system/" + serviceName;
         var timerPath = "/etc/systemd/system/" + timerName;
+        var details = TimerDetails(timerName, serviceName, "absent");
         // Inspect both paths before any service action. Retain the stop result even if systemd
         // drops the cached local fragment after stopping and no installation files remain.
         var stopped = builder.Reconcile("systemd-timer-stop", $"{prefix}: stop timer",
@@ -160,7 +165,8 @@ public static class SystemdTimerExtensions
                     _ => throw new InvalidOperationException("Could not determine managed timer activity.")
                 });
                 return new ReconcilePlan<bool>(changed, true);
-            }, (_, _) => new ShellCommand($"systemctl stop -- {Quote(timerName)}"));
+            }, (_, _) => new ShellCommand($"systemctl stop -- {Quote(timerName)}"),
+            probeScope: TimerProbeScope, inspectionDetails: details);
 
         // systemctl disable can remove links to a same-named vendor unit and other aliases.
         // Remove only the declared install links that directly reference our managed path.
@@ -172,7 +178,7 @@ public static class SystemdTimerExtensions
                 return new ReconcilePlan<string>(links != "0 0", links);
             },
             (links, _) => new ShellCommand(InstallationApply(timerName, timerPath, servicePath, links)),
-            dependencies: [stopped]);
+            dependencies: [stopped], probeScope: TimerProbeScope, inspectionDetails: details);
 
         var removed = builder.Reconcile("systemd-timer-files", $"{prefix}: remove units",
             builder.Platform.Linux(new ShellCommand(RemovalProbe(timerName, serviceName, timerPath, servicePath))),
@@ -196,10 +202,16 @@ public static class SystemdTimerExtensions
                 fi
                 systemctl daemon-reload
                 )
-                """), dependencies: [disabled]);
+                """), dependencies: [disabled], probeScope: TimerProbeScope, inspectionDetails: details);
         var installation = builder.Compute(disabled, removed, CombineChanges, $"{prefix}: installation changes");
         return builder.Compute(stopped, installation, CombineChanges, $"{prefix}: combined changes");
     }
+
+    private static ReconcileProbeScope TimerProbeScope { get; } =
+        new(directories: ["/etc/systemd", "/run/systemd", "/usr/local/lib/systemd", "/usr/lib/systemd", "/lib/systemd"]);
+
+    private static Dictionary<string, string> TimerDetails(string timer, string service, string state) =>
+        new() { ["timerUnit"] = timer, ["serviceUnit"] = service, ["state"] = state };
 
     private static string CheckPaths(string timerPath, string servicePath) => $$"""
         {{LinuxManagedFileChecks.CheckFunction}}

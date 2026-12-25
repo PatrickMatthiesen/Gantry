@@ -6,7 +6,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Host;
 using Gantry.Secrets.OpenBao;
 using Spectre.Console;
@@ -159,8 +159,8 @@ public sealed partial class OpenBaoSecretProviderTests
     {
         public string Id { get; } = id;
 
-        public ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken) =>
-            throw new JinjaRenderException(Secret);
+        public ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken) =>
+            throw new PipelineFailureException("PROVIDER_THROW", Secret);
     }
 
     private sealed class HostFixture : IDisposable

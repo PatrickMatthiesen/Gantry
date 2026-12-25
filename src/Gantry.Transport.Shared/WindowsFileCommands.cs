@@ -381,12 +381,142 @@ internal static class WindowsFileCommands
             [Console]::WriteLine($item.LastWriteTimeUtc.Ticks.ToString([CultureInfo]::InvariantCulture))
             """));
 
-    internal static ShellCommand DeleteFileCommand(string literal) => new ShellCommand(WindowsScript($$"""
-            {{WindowsFileItem(literal)}}
-            if ($null -eq $item) { return }
-            if ($item.PSIsContainer) { throw 'The path names a directory.' }
-            [IO.File]::Delete($path)
-            """));
+    internal static ShellCommand DeleteFileCommand(string literal, bool apply) => new(WindowsScript($$"""
+        {{WindowsPathGuard}}
+        $requested = {{literal}}
+        if ($requested -notmatch '^[a-zA-Z]:\\' -or
+            [IO.Path]::GetFileName($requested) -in @('', '.') -or
+            $requested.Substring(3) -match '[:*?"<>|\x00-\x1f]') {
+            throw 'The path must name a file or symbolic link on a drive.'
+        }
+        $path = Get-GantryFullPath $requested
+        {{WindowsNativeDelete}}
+        if ([Gantry.FileRemoval]::Check($path, ${{(apply ? "true" : "false")}})) {
+            [Console]::WriteLine('changed')
+        } else {
+            [Console]::WriteLine('unchanged')
+        }
+        """));
+
+    private const string WindowsNativeDelete = """
+        if (-not ('Gantry.FileRemoval' -as [type])) {
+            Add-Type -TypeDefinition @'
+        using System;
+        using System.Collections.Generic;
+        using System.ComponentModel;
+        using System.IO;
+        using System.Runtime.InteropServices;
+        using Microsoft.Win32.SafeHandles;
+
+        namespace Gantry
+        {
+            public static class FileRemoval
+            {
+                private const uint ReadAttributes = 0x80;
+                private const uint Traverse = 0x20;
+                private const uint DeleteAccess = 0x10000;
+                private const uint ShareRead = 1;
+                private const uint OpenExisting = 3;
+                private const uint OpenReparsePoint = 0x00200000;
+                private const uint BackupSemantics = 0x02000000;
+                private const uint Directory = 0x10;
+                private const uint ReparsePoint = 0x400;
+                private const uint SymbolicLink = 0xA000000C;
+                private const int FileDispositionInfo = 4;
+                private const int FileAttributeTagInfo = 9;
+                private const uint DiskFileType = 1;
+
+                [StructLayout(LayoutKind.Sequential)]
+                private struct AttributeTag
+                {
+                    public uint Attributes;
+                    public uint Tag;
+                }
+
+                [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode,
+                    ExactSpelling = true, SetLastError = true)]
+                private static extern SafeFileHandle CreateFile(string path, uint access, uint share,
+                    IntPtr security, uint disposition, uint flags, IntPtr template);
+
+                [DllImport("kernel32.dll")]
+                private static extern uint GetFileType(SafeFileHandle file);
+
+                [DllImport("kernel32.dll", SetLastError = true)]
+                private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass,
+                    out AttributeTag info, int size);
+
+                [DllImport("kernel32.dll", SetLastError = true)]
+                private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass,
+                    ref byte delete, int size);
+
+                private static SafeFileHandle Open(string path, uint access)
+                {
+                    // Keep ancestor handles open without sharing write or delete access
+                    // while opening descendants by name.
+                    var file = CreateFile(path, access | ReadAttributes, ShareRead, IntPtr.Zero,
+                        OpenExisting, OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+                    if (!file.IsInvalid)
+                        return file;
+                    var error = Marshal.GetLastWin32Error();
+                    file.Dispose();
+                    if (error == 2 || error == 3)
+                        return null;
+                    throw new Win32Exception(error);
+                }
+
+                private static AttributeTag Inspect(SafeFileHandle file)
+                {
+                    if (GetFileType(file) != DiskFileType)
+                        throw new IOException("The path must refer to a disk file.");
+                    AttributeTag info;
+                    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, out info,
+                        Marshal.SizeOf(typeof(AttributeTag))))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    return info;
+                }
+
+                public static bool Check(string path, bool apply)
+                {
+                    string root = Path.GetPathRoot(path);
+                    string[] components = path.Substring(root.Length).Split('\\');
+                    var ancestors = new List<SafeFileHandle>();
+                    try
+                    {
+                        var parent = root;
+                        for (int i = 0; i < components.Length; i++)
+                        {
+                            var ancestor = Open(parent, Traverse);
+                            if (ancestor == null)
+                                return false;
+                            ancestors.Add(ancestor);
+                            if ((Inspect(ancestor).Attributes & (Directory | ReparsePoint)) != Directory)
+                                throw new IOException("The parent path must name a directory without reparse points.");
+                            parent = Path.Combine(parent, components[i]);
+                        }
+                        using (var file = Open(path, apply ? DeleteAccess : 0))
+                        {
+                            if (file == null)
+                                return false;
+                            var info = Inspect(file);
+                            if ((info.Attributes & (Directory | ReparsePoint)) != 0 && info.Tag != SymbolicLink)
+                                throw new IOException("The path must name a file or symbolic link.");
+                            byte delete = 1;
+                            if (apply && !SetFileInformationByHandle(file, FileDispositionInfo, ref delete, sizeof(byte)))
+                                throw new Win32Exception(Marshal.GetLastWin32Error());
+                            return true;
+                        }
+                    }
+                    finally
+                    {
+                        for (int i = ancestors.Count - 1; i >= 0; i--)
+                            ancestors[i].Dispose();
+                    }
+                }
+            }
+        }
+        '@
+        }
+        """;
 
     internal static ShellCommand DeleteStagedFileCommand(string path, string file) => new ShellCommand(WindowsScript($$"""
             if ([IO.Directory]::Exists({{path}})) {

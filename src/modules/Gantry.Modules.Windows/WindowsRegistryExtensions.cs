@@ -115,9 +115,21 @@ public static class WindowsRegistryExtensions
             }
             """;
 
+        var details = new Dictionary<string, string>
+        {
+            ["hive"] = spec.Hive.ToString(),
+            ["view"] = spec.View.ToString(),
+            ["keyPath"] = spec.KeyPath,
+            ["valueName"] = spec.ValueName,
+            ["state"] = present ? "present" : "absent"
+        };
+        if (present)
+            details["valueKind"] = spec.Kind.ToString();
+
         return WindowsResourceScript.Reconcile(s, "win-registry-value",
             name ?? $"Ensure registry value {spec.Hive}\\{spec.KeyPath} [{spec.ValueName}] {spec.State}",
-            setup, mutation, "if ($null -ne $base) { $base.Dispose() }");
+            details, setup, mutation, "if ($null -ne $base) { $base.Dispose() }",
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private static string Comparison(WindowsRegistryValueKind kind) => kind switch
@@ -156,14 +168,18 @@ public static class WindowsRegistryExtensions
 
 internal static class WindowsResourceScript
 {
+    // The live Windows APIs do not read a target file supplied by the pipeline.
+    internal static ReconcileProbeScope LiveStateProbe { get; } = new();
+
     internal static void ValidateState(WindowsResourceState state)
     {
         if (!Enum.IsDefined(state))
             throw new ArgumentOutOfRangeException(nameof(state));
     }
 
-    internal static ValueRef<ChangeResult> Reconcile(StepBuilder step, string kind, string name, string setup,
-        string mutation, string cleanup = "")
+    internal static ValueRef<ChangeResult> Reconcile(StepBuilder step, string kind, string name,
+        IReadOnlyDictionary<string, string> details, string setup, string mutation, string cleanup = "",
+        ReconcileProbeScope? probeScope = null)
     {
         var probe = Script(setup, "if (Test-State) { 'converged' } else { 'drift' }", cleanup);
         var apply = Script(setup, $$"""
@@ -178,6 +194,7 @@ internal static class WindowsResourceScript
         return step.Reconcile<bool>(
             kind: kind,
             name: name,
+            inspectionDetails: details,
             probe: step.Platform.Windows(probe),
             decide: (result, _) => ReadOutput(result) switch
             {
@@ -191,7 +208,8 @@ internal static class WindowsResourceScript
                 "changed" => new ChangeResult(true),
                 "unchanged" => new ChangeResult(false),
                 _ => throw new InvalidOperationException("Unexpected Windows resource mutation output.")
-            });
+            },
+            probeScope: probeScope);
     }
 
     private static ShellCommand Script(string setup, string body, string cleanup) => new($$"""

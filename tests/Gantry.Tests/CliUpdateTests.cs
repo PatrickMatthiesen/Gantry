@@ -144,7 +144,7 @@ public sealed class CliUpdateTests : IDisposable
             Interactive = InteractionSupport.No,
             Out = new AnsiConsoleOutput(writer)
         });
-        Assert.Equal(0, await Gantry.Cli.Program.RunAsync(["--help"], console: console));
+        Assert.Equal(0, await Gantry.Host.Program.RunAsync(["--help"], console: console));
         Assert.Contains("check", writer.ToString());
         Assert.DoesNotContain("update", writer.ToString(), StringComparison.OrdinalIgnoreCase);
     }

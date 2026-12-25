@@ -5,7 +5,6 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
 using Gantry.Secrets;
 using Gantry.Testing;
 using Xunit;
@@ -186,9 +185,9 @@ public sealed class ReconcileByTargetTests
         };
         var variants = new Dictionary<string, Action<StepBuilder>>
         {
-            ["apt"] = step => step.Reconcile(Kind, "Private variant name", "Private plan details", step.Platform.Linux(probe),
+            ["apt"] = step => step.Reconcile(Kind, "Private variant name", step.Platform.Linux(probe),
                 (_, _) => new ReconcilePlan<int>(false, 0), (_, _) => new ShellCommand("apply"),
-                redacted: !bindSecret)
+                redacted: !bindSecret, planDetails: "Private plan details")
         };
         var target = Target("debian", "apt");
         var fixture = new PipelineFixture().WithTarget(target, host => host.WithCommandResponse("probe", Success))

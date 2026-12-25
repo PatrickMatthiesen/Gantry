@@ -64,7 +64,7 @@ jobs:
       - name: Pack NuGet packages
         env:
           VERSION: ${{ steps.release.outputs.version }}
-        # Gantry.slnx includes the standalone CyberArk, Windows module, and WinRM transport packages.
+        # The solution includes optional packages such as Azure Key Vault.
         run: dotnet pack Gantry.slnx -c Release -p:Version="$VERSION" -o artifacts/packages
 
       - name: Build release archives
@@ -86,6 +86,17 @@ jobs:
               tar -czf "artifacts/release/$archive.tar.gz" -C "$output" gantry LICENSE
             fi
           done
+          python3 - "$VERSION" <<'PY'
+          import sys
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          root = Path("templates")
+          sources = sorted([*root.glob("*/*.cs"), *root.glob("*/*.yaml")])
+          with ZipFile(f"artifacts/release/gantry-templates-{sys.argv[1]}.zip", "w", ZIP_DEFLATED) as archive:
+              for source in sources:
+                  archive.write(source, source.relative_to(root).as_posix())
+          PY
           cd artifacts/release
           sha256sum *.tar.gz *.zip > SHA256SUMS.txt
 

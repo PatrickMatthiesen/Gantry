@@ -1,4 +1,4 @@
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal static class CliArguments
 {

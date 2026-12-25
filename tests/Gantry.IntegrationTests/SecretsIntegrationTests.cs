@@ -8,7 +8,9 @@ using Azure.Core;
 using Azure.Core.Diagnostics;
 using Azure.Core.Pipeline;
 using Azure.Security.KeyVault.Secrets;
+using Gantry.Core.Abstractions;
 using Gantry.Secrets;
+using Gantry.Secrets.AzureKeyVault;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -83,21 +85,19 @@ public sealed class SecretsIntegrationTests
         var client = new SecretClient(new Uri(Assert.Single(app.Urls)), new FixtureCredential(), options);
         var provider = new AzureKeyVaultSecretProvider("fixture", client);
 
-        using var latest = await provider.ResolveAsync("settings", "latest");
+        using var latest = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("settings", "latest")).Lease;
         Assert.Equal(version, latest.VersionId);
         Assert.Equal(plaintext, Encoding.UTF8.GetString(latest.Bytes.Span));
-        using var pinned = await provider.ResolveAsync("settings", latest.VersionId!);
+        using var pinned = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("settings", latest.VersionId!)).Lease;
         Assert.Equal(version, pinned.VersionId);
         Assert.Equal(latest.Bytes.ToArray(), pinned.Bytes.ToArray());
 
-        var forbidden = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-            await provider.ResolveAsync("forbidden", "latest"));
-        var missing = await Assert.ThrowsAsync<KeyNotFoundException>(async () =>
-            await provider.ResolveAsync("missing", version));
-        Assert.Contains("403", forbidden.Message);
-        Assert.Contains("missing", missing.Message);
-        Assert.DoesNotContain(plaintext, forbidden.ToString());
-        Assert.DoesNotContain(plaintext, missing.ToString());
+        var forbidden = Assert.IsType<SecretResolveResult.Failure>(await provider.ResolveAsync("forbidden", "latest"));
+        var missing = Assert.IsType<SecretResolveResult.Failure>(await provider.ResolveAsync("missing", version));
+        Assert.Equal(SecretFailureKind.AccessDenied, forbidden.Kind);
+        Assert.Equal(SecretFailureKind.NotFound, missing.Kind);
+        Assert.DoesNotContain(plaintext, forbidden.SafeMessage);
+        Assert.DoesNotContain(plaintext, missing.SafeMessage);
 
         Assert.All(requests, request =>
         {
@@ -130,19 +130,22 @@ public sealed class SecretsIntegrationTests
             File.SetUnixFileMode(versionPath, fileMode);
 
             var provider = new FileSecretProvider("fixture", root);
-            using var lease = await provider.ResolveAsync("settings", "rev1");
+            using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("settings", "rev1")).Lease;
             Assert.Equal("rev1", lease.VersionId);
             Assert.Equal("versioned fixture", Encoding.UTF8.GetString(lease.Bytes.Span));
 
             File.SetUnixFileMode(keyPath, directoryMode | UnixFileMode.GroupWrite);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await provider.ResolveAsync("settings", "rev1"));
+            Assert.Equal(SecretFailureKind.AccessDenied,
+                Assert.IsType<SecretResolveResult.Failure>(await provider.ResolveAsync("settings", "rev1")).Kind);
             File.SetUnixFileMode(keyPath, directoryMode);
             File.SetUnixFileMode(versionPath, fileMode | UnixFileMode.OtherRead);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await provider.ResolveAsync("settings", "rev1"));
+            Assert.Equal(SecretFailureKind.AccessDenied,
+                Assert.IsType<SecretResolveResult.Failure>(await provider.ResolveAsync("settings", "rev1")).Kind);
 
             File.SetUnixFileMode(versionPath, fileMode);
             File.CreateSymbolicLink(Path.Combine(keyPath, "linked"), versionPath);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await provider.ResolveAsync("settings", "linked"));
+            Assert.Equal(SecretFailureKind.AccessDenied,
+                Assert.IsType<SecretResolveResult.Failure>(await provider.ResolveAsync("settings", "linked")).Kind);
             Directory.CreateSymbolicLink(Path.Combine(temporary.FullName, "linked-store"), root);
             Assert.Throws<UnauthorizedAccessException>(() => new FileSecretProvider("fixture", Path.Combine(temporary.FullName, "linked-store")));
 

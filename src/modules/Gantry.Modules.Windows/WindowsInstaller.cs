@@ -72,15 +72,24 @@ public static class WindowsInstallerExtensions
         ArgumentNullException.ThrowIfNull(installer);
         var spec = Snapshot(installer);
         return s.Reconcile(Kind, name ?? $"Ensure package {spec.Key}",
-            s.Platform.Windows(Probe(spec.Key)),
-            (result, _) => ReadLine(result) switch
+            inspectionDetails: new Dictionary<string, string>
+            {
+                [installer.ProductCode is null ? "uninstallKeyName" : "productCode"] = spec.Key,
+                ["installerType"] = spec.IsMsi ? "msi" : "exe",
+                ["state"] = "present",
+                ["runAsAdmin"] = spec.RunAsAdmin ? "true" : "false",
+                ["timeoutSeconds"] = spec.TimeoutSeconds.ToString(CultureInfo.InvariantCulture)
+            },
+            probe: s.Platform.Windows(Probe(spec.Key)),
+            decide: (result, _) => ReadLine(result) switch
             {
                 Installed => new ReconcilePlan<bool>(false, false, "Package is installed."),
                 Missing => new ReconcilePlan<bool>(true, true, "Package was missing."),
                 _ => throw new InvalidOperationException("The Windows package probe returned an invalid status.")
             },
-            (_, _) => Install(spec),
-            result: result => MapResult(result, spec));
+            apply: (_, _) => Install(spec),
+            result: result => MapResult(result, spec),
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private sealed record InstallerSpec(string Path, bool IsMsi, string Key, string Arguments,

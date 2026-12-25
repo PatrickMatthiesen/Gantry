@@ -1,0 +1,9 @@
+# Replace the example address with a reachable target before running plan or apply.
+targets:
+  - id: docker-target-suffix
+    address: 192.0.2.22
+    os: linux
+    groups: [docker]
+    variables:
+      ip: 192.0.2.22
+      fqdn: docker-target-suffix.example.com
