@@ -2,6 +2,8 @@
 
 Use `gantry templates` to see the catalog. For scripts, `gantry templates --json` returns the catalog in `result.templates`. Each entry has a name, language, description and list of required NuGet packages. The current catalog uses `csharp` and supports file-based C# solution hosts.
 
+`gantry init` creates the example starter offline. When you select a project template, Gantry uses the source files in `templates/` if you run it from a source build in the checkout. An installed CLI uses the verified bundle for its release version in `~/.gantry/templates/` and downloads it on first use if needed. The install scripts fill this cache when the release includes a template bundle. Run `gantry templates update` to refresh it or to prepare for offline scaffolding.
+
 ```sh
 gantry init homelab --template nginx,docker
 cd homelab

@@ -211,11 +211,22 @@ public sealed class WindowsWinRmIntegrationTests(ITestOutputHelper output)
             Assert.True(await session.EnsureSymlinkAsync(link, path, true, token));
             Assert.Equal(RemoteFileKind.SymbolicLink, (await session.StatAsync(link, token))!.Kind);
             Assert.False(await session.EnsureSymlinkAsync(link, path, true, token));
-            await Run($"Remove-Item -LiteralPath {Literal(link)} -Force");
+            Assert.True(await session.DeleteFileAsync(link, apply: false, token));
+            Assert.True(await session.DeleteFileAsync(link, apply: true, token));
+            Assert.False(await session.DeleteFileAsync(link, apply: true, token));
+            Assert.Equal(payload, (await session.ReadFileAsync(path, token))!.Value.ToArray());
+
+            var directoryLink = directory + @"\directory-link";
+            Assert.True(await session.EnsureSymlinkAsync(directoryLink, directory2, true, token));
+            await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(directory2, apply: true, token).AsTask());
+            await Assert.ThrowsAsync<IOException>(() =>
+                session.DeleteFileAsync(directoryLink + @"\child", apply: true, token).AsTask());
+            Assert.True(await session.DeleteFileAsync(directoryLink, apply: true, token));
+            Assert.Equal(RemoteFileKind.Directory, (await session.StatAsync(directory2, token))!.Kind);
             var replacement = payload.AsMemory(0, 170_003);
             await session.WriteFileAsync(path, replacement, token);
             Assert.Equal(replacement.ToArray(), (await session.ReadFileAsync(path, token))!.Value.ToArray());
-            await session.DeleteFileAsync(path, token);
+            Assert.True(await session.DeleteFileAsync(path, apply: true, token));
             Assert.Null(await session.ReadFileAsync(path, token));
         }
         finally

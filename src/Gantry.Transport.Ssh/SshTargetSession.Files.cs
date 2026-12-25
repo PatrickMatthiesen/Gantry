@@ -251,12 +251,6 @@ public sealed partial class SshTargetSession
         return new RemoteFileStat(kind, length, new DateTimeOffset(ticks, TimeSpan.Zero));
     }
 
-    private async ValueTask DeleteWindowsShellAsync(string path, CancellationToken token)
-    {
-        var literal = await WindowsPathAsync(SftpFilePath(path), token).ConfigureAwait(false);
-        await RequireFileCommandAsync(WindowsFileCommands.DeleteFileCommand(literal), token).ConfigureAwait(false);
-    }
-
     private async ValueTask<RemoteFileStat?> StatLinuxAsync(string path, CancellationToken token)
     {
         var result = await ExecuteFileAsync(new ShellCommand($$"""

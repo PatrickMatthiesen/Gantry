@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Gantry.Core.Model;
 using Gantry.Engine;
+using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -130,8 +131,7 @@ internal static class ProjectLauncher
             if (host is null)
             {
                 var declared = entries.Where(project => HasExtension(project.FullPath, ".csproj")).ToArray();
-                var projects = declared.Where(project =>
-                        File.Exists(project.FullPath) && !CommandRuntime.DeclaresHomelabRegistry(project.FullPath))
+                var projects = declared.Where(project => File.Exists(project.FullPath))
                     .DistinctBy(project => project.FullPath, PathComparer)
                     .ToArray();
                 if (projects.Length > 1)
@@ -178,7 +178,7 @@ internal static class ProjectLauncher
                 return (null, new LaunchFailure(new Diagnostic("LAUNCHER_FAILED", DiagnosticSeverity.Error,
                     "Gantry could not resolve the solution host.")));
 
-            // The built-in command renders manifest errors in the requested output format.
+            // The command runtime renders manifest errors in the requested output format.
             return (null, null);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

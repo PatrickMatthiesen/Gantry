@@ -3,14 +3,14 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Host;
+using Gantry.Testing;
 using Xunit;
 
 namespace Gantry.Tests;
@@ -26,7 +26,7 @@ public sealed class EngineTests
         using var fixture = new YamlFixture();
         File.WriteAllText(Path.Combine(fixture.Directory, SolutionLoader.DefaultFileName), """
             name: Homelab
-            pipelineProjects: [./Pipelines.csproj]
+            projects: [./Pipelines.csproj]
             """);
         var environmentPath = Path.Combine(fixture.Directory, "environments", "lab.yaml");
         File.WriteAllText(environmentPath, """
@@ -797,6 +797,25 @@ public sealed class EngineTests
     }
 
     [Fact]
+    public async Task ArtifactRejectsUntrustedStagingParentBeforeDownload()
+    {
+        var fixture = new EngineFixture("a");
+        var host = fixture.Hosts[0];
+        host.Directories["/shared"] = 0;
+        host.Modes["/shared"] = UnixFileMode.GroupWrite;
+        var commands = 0;
+        host.CommandHandler = (_, _, _) => { commands++; return Pass(); };
+        var artifact = new ArtifactSpec(new Uri("https://artifacts.example.test/release.zip"),
+            new string('a', 64), "/shared/app", Extract: true);
+        var pipeline = PipelineBuilder.Build("archive", graph => graph.ArtifactInstall(graph.Platform.Linux(artifact)));
+
+        Assert.False((await fixture.Engine.PlanAsync(fixture.Request(pipeline))).Succeeded);
+        Assert.False((await fixture.Engine.ApplyAsync(fixture.Request(pipeline))).Succeeded);
+        Assert.Equal(0, commands);
+        Assert.Empty(host.Files);
+    }
+
+    [Fact]
     public async Task ExtractedArtifactPreservesFilesOutsideTheArchive()
     {
         var fixture = new EngineFixture("a");
@@ -1349,16 +1368,16 @@ public sealed class EngineTests
                 kind: unsupported
               - id: local
                 kind: file
-              - id: vault
-                kind: azureKeyVault
+              - id: controller-env
+                kind: env
                 settings:
-                  vaultUri: http://insecure.example/secrets
+                  prefix: 123
             """);
         var environment = new SolutionLoader().LoadEnvironment(path);
         var graph = PipelineBuilder.Build("offline", pipeline =>
             pipeline.Scope(new AllTargets(), scope => scope.Session("Wrong shell", _ => { }, _ => { }, shell: ShellKind.Sh)));
 
-        var check = await new Gantry.Cli.GantryServiceFactory().Create(environment, skipSecrets: true)
+        var check = await new GantryServiceFactory().Create(environment, skipSecrets: true)
             .CheckAsync(new EngineRequest(graph, environment));
 
         Assert.False(check.Succeeded);
@@ -1368,6 +1387,29 @@ public sealed class EngineTests
         Assert.Contains(check.Diagnostics, diagnostic => diagnostic.Code == "SESSION_SHELL" &&
             diagnostic.Message.Contains("Wrong shell", StringComparison.Ordinal));
         Assert.All(check.Diagnostics, diagnostic => Assert.Equal(path, diagnostic.FilePath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ScrubsCustomSecretResolverExceptions(bool cancellationException)
+    {
+        const string privateText = "private-resolver-failure";
+        var fixture = new EngineFixture("a");
+        fixture.Resolver.Failure = cancellationException
+            ? new OperationCanceledException(privateText)
+            : new PipelineFailureException("RESOLVER_EXCEPTION", privateText);
+        var pipeline = PipelineBuilder.Build("secrets", graph =>
+            graph.WriteSecretFile(graph.Platform.Linux("/secret"), new SecretRef("test", "key"),
+                graph.Platform.Linux(Private)));
+
+        var result = await fixture.Engine.PlanAsync(fixture.Request(pipeline));
+
+        Assert.False(result.Succeeded);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("STEP_FAILED", diagnostic.Code);
+        Assert.DoesNotContain(privateText, diagnostic.Message);
+        Assert.Null(diagnostic.Suggestion);
     }
 
     [Fact]
@@ -1431,13 +1473,16 @@ public sealed class EngineTests
     {
         public ConcurrentQueue<byte[]> Buffers { get; } = new();
         public string Content { get; set; } = "test secret";
+        public Exception? Failure { get; set; }
 
-        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default)
+        public ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (Failure is { } failure)
+                throw failure;
             var bytes = Bytes(Content);
             Buffers.Enqueue(bytes);
-            return ValueTask.FromResult(new SecretLease(bytes));
+            return ValueTask.FromResult<SecretResolveResult>(new SecretResolveResult.Ok(new SecretLease(bytes)));
         }
     }
 

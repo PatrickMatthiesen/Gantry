@@ -118,13 +118,33 @@ public static class ComposeStackExtensions
         return s.Reconcile<ApplyState>(
             kind: "docker-compose",
             name: name ?? $"Ensure Compose stack {projectName ?? files[0]} {state}",
-            planDetails: null,
             inspectionDetails: inspectionDetails,
             probe: PlatformProfile.Select(Probe(options, TargetOs.Linux), Probe(options, TargetOs.Windows)),
             decide: (result, values) => Decide(options, result, triggers.Any(trigger => values.Read(trigger).Changed)),
             apply: (decision, _) => Apply(options, decision),
             dependencies: triggers,
-            result: state == ComposeStackState.Absent ? result => VerifyAbsent(options, result) : null);
+            result: state == ComposeStackState.Absent ? result => VerifyAbsent(options, result) : null,
+            probeScope: ProbeScope(files, envFile, workingDirectory));
+    }
+
+    private static ReconcileProbeScope ProbeScope(string[] files, string? envFile, string? workingDirectory)
+    {
+        List<string> inputs = [.. files.Select(FromWorkingDirectory)];
+        List<string> directories = workingDirectory is null ? [] : [workingDirectory];
+        // Compose resolves service env_file and other relative inputs from the first file's directory.
+        var separator = inputs[0].LastIndexOfAny(['/', '\\']);
+        directories.Add(separator < 0 ? "." : inputs[0][..(separator + 1)]);
+        if (envFile is not null)
+            inputs.Add(FromWorkingDirectory(envFile));
+        else
+            inputs.Add(FromWorkingDirectory(".env"));
+
+        return new ReconcileProbeScope(files: inputs, directories: directories);
+
+        string FromWorkingDirectory(string path) => workingDirectory is null || path.StartsWith('/') ||
+            path.StartsWith('\\') || (path.Length >= 2 && path[1] == ':')
+            ? path
+            : workingDirectory + "/" + path;
     }
 
     private static bool IsProjectName(string value) => Regex.IsMatch(value, @"\A[a-z0-9][a-z0-9_-]*\z");

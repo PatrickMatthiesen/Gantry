@@ -1,0 +1,9 @@
+# Replace the example address with a reachable target before running plan or apply.
+targets:
+  - id: backups-target-suffix
+    address: 192.0.2.21
+    os: linux
+    groups: [backups]
+    variables:
+      ip: 192.0.2.21
+      fqdn: backups-target-suffix.example.com

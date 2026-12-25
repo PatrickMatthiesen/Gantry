@@ -1,7 +1,7 @@
-using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
+using Gantry.Engine;
 using Spectre.Console;
 
 namespace Gantry.Host;
@@ -20,7 +20,7 @@ public sealed class GantryHostBuilder
 {
     private readonly string[] _args;
     private readonly Dictionary<string, PipelineRegistration> _pipelines = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Func<SecretProviderConfig, ISecretProvider>> _secretProviders = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SecretProviderRegistration> _secretProviders = new(StringComparer.Ordinal);
     private readonly List<TargetTransportRegistration> _targetTransports = [];
     private readonly List<Func<ExecutionHistoryRecord, Task>> _historyLoggers = [];
     private bool _useDefaultSshTransport = true;
@@ -47,11 +47,13 @@ public sealed class GantryHostBuilder
     }
 
     /// <summary>Registers a factory for the named kind in an environment's secretProviders list.</summary>
-    public GantryHostBuilder AddSecretProvider(string kind, Func<SecretProviderConfig, ISecretProvider> factory)
+    /// <remarks>The optional validator runs during check and must only inspect the configuration.</remarks>
+    public GantryHostBuilder AddSecretProvider(string kind, Func<SecretProviderConfig, ISecretProvider> factory,
+        Func<SecretProviderConfig, SecretProviderValidationError?>? validate = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
         ArgumentNullException.ThrowIfNull(factory);
-        _secretProviders.Add(kind, factory);
+        _secretProviders.Add(kind, new(factory, validate));
         return this;
     }
 
@@ -109,7 +111,7 @@ public sealed class GantryHostBuilder
         IGantryServiceFactory? serviceFactory = null)
     {
         var factory = new GantryServiceFactory(
-            new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>(_secretProviders),
+            new Dictionary<string, SecretProviderRegistration>(_secretProviders),
             [.. _targetTransports], _useDefaultSshTransport);
         var runtime = new CommandRuntime(serviceFactory ?? factory, factory, console, output,
             new Dictionary<string, PipelineRegistration>(_pipelines), historyLoggers: [.. _historyLoggers]);

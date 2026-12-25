@@ -7,7 +7,7 @@ using NuGet.Versioning;
 using Renci.SshNet;
 using Renci.SshNet.Common;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal sealed partial class DiagnosticsRuntime
 {
@@ -19,7 +19,6 @@ internal sealed partial class DiagnosticsRuntime
 
         var declaredProjects = projects.Where(project => IsExtension(project.FullPath, ".csproj")).ToArray();
         var paths = declaredProjects.Select(project => project.FullPath).Where(File.Exists)
-            .Where(project => !CommandRuntime.DeclaresHomelabRegistry(project))
             .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
             .ToArray();
         if (paths.Length > 1)

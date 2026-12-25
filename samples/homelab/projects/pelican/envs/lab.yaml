@@ -1,0 +1,17 @@
+inputs:
+  pelicanHealthUrl: https://panel.lab.arpa/up
+targets:
+  - id: lab-panel
+    address: panel.lab.arpa
+    os: linux
+    groups: [panel]
+    variables:
+      ip: 192.168.2.20
+      fqdn: panel.lab.arpa
+  - id: lab-wings
+    address: wings.lab.arpa
+    os: linux
+    groups: [wings]
+    variables:
+      ip: 192.168.2.21
+      fqdn: wings.lab.arpa

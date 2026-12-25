@@ -58,19 +58,30 @@ public sealed class InfisicalSecretProvider : ISecretProvider
         PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     };
 
-    public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+    public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var (uri, requestedVersion) = BuildSecretLookup(key, version);
+        Uri uri;
+        int? requestedVersion;
+        try
+        {
+            (uri, requestedVersion) = BuildSecretLookup(key, version);
+        }
+        catch (ArgumentException)
+        {
+            return InvalidConfiguration("The Infisical secret key or version is invalid.");
+        }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_timeout);
         try
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                var token = await GetAccessTokenAsync(deadline.Token).ConfigureAwait(false);
+                var (token, failure) = await GetAccessTokenAsync(deadline.Token).ConfigureAwait(false);
+                if (failure is not null)
+                    return failure;
                 using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token.Value);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token!.Value);
                 using var response = await SendAsync(request, deadline.Token).ConfigureAwait(false);
                 if (response.StatusCode == HttpStatusCode.Unauthorized)
                 {
@@ -79,36 +90,42 @@ public sealed class InfisicalSecretProvider : ISecretProvider
                 }
 
                 if (response.StatusCode == HttpStatusCode.Forbidden)
-                    throw AccessDenied();
+                    return AccessDenied();
                 if (response.StatusCode == HttpStatusCode.NotFound)
-                    throw new KeyNotFoundException("The Infisical secret is missing.");
+                    return new SecretResolveResult.Failure(SecretFailureKind.NotFound, "SECRET_NOT_FOUND",
+                        "The Infisical secret is missing.");
                 if (!response.IsSuccessStatusCode)
-                    throw new InvalidOperationException("Infisical secret lookup failed.");
+                    return HttpFailure(response.StatusCode, "Infisical secret lookup failed.");
 
                 return await ReadSecretAsync(response.Content, requestedVersion, deadline.Token).ConfigureAwait(false);
             }
 
-            throw AccessDenied();
+            return AccessDenied();
         }
         catch (Exception) when (deadline.IsCancellationRequested)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new TimeoutException("The Infisical request timed out.");
+            return LookupTimeout();
+        }
+        catch (HttpRequestException)
+        {
+            return Unavailable();
         }
     }
 
-    private async Task<AccessToken> GetAccessTokenAsync(CancellationToken cancellationToken)
+    private async Task<(AccessToken? Token, SecretResolveResult.Failure? Failure)> GetAccessTokenAsync(
+        CancellationToken cancellationToken)
     {
         await _loginGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             var token = Volatile.Read(ref _accessToken);
             if (token is not null && _clock.GetElapsedTime(token.RequestStart) < token.CacheDuration)
-                return token;
+                return (token, null);
 
             Volatile.Write(ref _accessToken, null);
             var fresh = await LoginAsync(cancellationToken).ConfigureAwait(false);
-            Volatile.Write(ref _accessToken, fresh);
+            Volatile.Write(ref _accessToken, fresh.Token);
             return fresh;
         }
         finally
@@ -117,12 +134,13 @@ public sealed class InfisicalSecretProvider : ISecretProvider
         }
     }
 
-    private async Task<AccessToken> LoginAsync(CancellationToken cancellationToken)
+    private async Task<(AccessToken? Token, SecretResolveResult.Failure? Failure)> LoginAsync(
+        CancellationToken cancellationToken)
     {
         var clientId = _readEnvironment(_clientIdEnv);
         var clientSecret = _readEnvironment(_clientSecretEnv);
         if (string.IsNullOrWhiteSpace(clientId) || string.IsNullOrWhiteSpace(clientSecret))
-            throw new InvalidOperationException("Infisical Universal Auth credentials are missing from the controller environment.");
+            return (null, InvalidConfiguration("Infisical Universal Auth credentials are missing from the controller environment."));
 
         var payload = JsonSerializer.SerializeToUtf8Bytes(new { clientId, clientSecret });
         try
@@ -133,19 +151,20 @@ public sealed class InfisicalSecretProvider : ISecretProvider
             var startedAt = _clock.GetTimestamp();
             using var response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                throw new UnauthorizedAccessException("Infisical Universal Auth was denied.");
+                return (null, new SecretResolveResult.Failure(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED",
+                    "Infisical Universal Auth was denied."));
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException("Infisical Universal Auth failed.");
+                return (null, HttpFailure(response.StatusCode, "Infisical Universal Auth failed."));
 
             try
             {
-                return await ReadBodyAsync(response.Content, json => ParseToken(json, startedAt), cancellationToken)
-                    .ConfigureAwait(false);
+                return (await ReadBodyAsync(response.Content, json => ParseToken(json, startedAt), cancellationToken)
+                    .ConfigureAwait(false), null);
             }
-            catch (Exception)
+            catch (Exception error) when (IsUnreadableResponse(error))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                throw new InvalidOperationException("Infisical returned an unreadable Universal Auth response.");
+                return (null, ProviderError("Infisical returned an unreadable Universal Auth response."));
             }
         }
         finally
@@ -156,22 +175,14 @@ public sealed class InfisicalSecretProvider : ISecretProvider
 
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        try
+        var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+            .ConfigureAwait(false);
+        if (cancellationToken.IsCancellationRequested)
         {
-            var response = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                .ConfigureAwait(false);
-            if (cancellationToken.IsCancellationRequested)
-            {
-                response.Dispose();
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-            return response;
-        }
-        catch (Exception)
-        {
+            response.Dispose();
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("Infisical request failed.");
         }
+        return response;
     }
 
     private static AccessToken ParseToken(ReadOnlyMemory<byte> json, long startedAt)
@@ -188,7 +199,7 @@ public sealed class InfisicalSecretProvider : ISecretProvider
         return new AccessToken(value, startedAt, TimeSpan.FromSeconds(seconds - Math.Min(30, seconds / 10d)));
     }
 
-    private static async Task<SecretLease> ReadSecretAsync(HttpContent content, int? requestedVersion,
+    private static async Task<SecretResolveResult> ReadSecretAsync(HttpContent content, int? requestedVersion,
         CancellationToken cancellationToken)
     {
         byte[]? secret;
@@ -197,10 +208,10 @@ public sealed class InfisicalSecretProvider : ISecretProvider
             secret = await ReadBodyAsync(content, json => ParseSecret(json, requestedVersion), cancellationToken)
                 .ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception error) when (IsUnreadableResponse(error))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("Infisical returned an unreadable secret response.");
+            return ProviderError("Infisical returned an unreadable secret response.");
         }
 
         if (cancellationToken.IsCancellationRequested)
@@ -209,7 +220,7 @@ public sealed class InfisicalSecretProvider : ISecretProvider
                 CryptographicOperations.ZeroMemory(secret);
             cancellationToken.ThrowIfCancellationRequested();
         }
-        return new SecretLease(secret ?? throw AccessDenied());
+        return secret is null ? AccessDenied() : new SecretResolveResult.Ok(new SecretLease(secret));
     }
 
     private static async Task<T> ReadBodyAsync<T>(HttpContent content, Func<ReadOnlyMemory<byte>, T> parse,
@@ -427,7 +438,32 @@ public sealed class InfisicalSecretProvider : ISecretProvider
 
     private static ArgumentException InvalidSetting(string key) => new($"Infisical setting '{key}' is missing or invalid.");
 
-    private static UnauthorizedAccessException AccessDenied() => new("Infisical secret access was denied.");
+    private static bool IsUnreadableResponse(Exception error) =>
+        error is JsonException or IOException or InvalidOperationException or ArgumentException or
+            KeyNotFoundException or FormatException;
+
+    private static SecretResolveResult.Failure InvalidConfiguration(string message) =>
+        new(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG", message);
+
+    private static SecretResolveResult.Failure AccessDenied() =>
+        new(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED", "Infisical secret access was denied.");
+
+    private static SecretResolveResult.Failure LookupTimeout() =>
+        new(SecretFailureKind.Timeout, "SECRET_LOOKUP_TIMEOUT", "The Infisical request timed out.");
+
+    private static SecretResolveResult.Failure Unavailable() =>
+        new(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE", "Infisical request failed.");
+
+    private static SecretResolveResult.Failure ProviderError(string message) =>
+        new(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR", message);
+
+    private static SecretResolveResult.Failure HttpFailure(HttpStatusCode status, string message) =>
+        (int)status switch
+        {
+            408 or 504 => LookupTimeout(),
+            429 or >= 500 => Unavailable(),
+            _ => ProviderError(message)
+        };
 
     private sealed class AccessToken(string value, long requestStart, TimeSpan cacheDuration)
     {

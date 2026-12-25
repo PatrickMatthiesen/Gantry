@@ -2,9 +2,14 @@ using System.Text;
 using Azure;
 using Azure.Security.KeyVault.Secrets;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Model;
+using Gantry.Host;
 using Gantry.Secrets;
+using Gantry.Secrets.AzureKeyVault;
+using Spectre.Console;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -18,7 +23,7 @@ public sealed class SecretsTests
             new Dictionary<(string, string), ReadOnlyMemory<byte>> { [("db", "v7")] = value });
         var resolver = new CompositeSecretResolver([provider]);
 
-        using var lease = await resolver.ResolveAsync(new SecretRef("MEMORY", "db", "v7"));
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await resolver.ResolveAsync(new SecretRef("MEMORY", "db", "v7"))).Lease;
 
         Assert.Equal(value.ToArray(), lease.Bytes.ToArray());
         Assert.Equal("v7", lease.VersionId);
@@ -29,26 +34,44 @@ public sealed class SecretsTests
     {
         var resolver = new CompositeSecretResolver([]);
 
-        var error = await Assert.ThrowsAsync<KeyNotFoundException>(async () =>
+        var error = AssertFailure(SecretFailureKind.NotFound,
             await resolver.ResolveAsync(new SecretRef("missing", "private-key-name")));
 
-        Assert.Contains("missing", error.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("private-key-name", error.Message, StringComparison.Ordinal);
+        Assert.Equal("SECRET_NOT_FOUND", error.Code);
+        Assert.DoesNotContain("missing", error.SafeMessage, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-key-name", error.SafeMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CompositeDisposesALeaseReturnedAfterCancellation()
+    {
+        var completion = new TaskCompletionSource<SecretResolveResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resolver = new CompositeSecretResolver([new DelayedProvider(completion.Task)]);
+        using var caller = new CancellationTokenSource();
+        var pending = resolver.ResolveAsync(new SecretRef("delayed", "key"), caller.Token).AsTask();
+        var bytes = "secret"u8.ToArray();
+
+        caller.Cancel();
+        completion.SetResult(new SecretResolveResult.Ok(new SecretLease(bytes)));
+
+        var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        Assert.Equal(caller.Token, error.CancellationToken);
+        Assert.Equal(new byte[bytes.Length], bytes);
     }
 
     [Fact]
     public async Task InMemoryLeasesCanBeErasedIndependently()
     {
         var provider = new InMemorySecretProvider("memory", new Dictionary<string, string> { ["db"] = "tést" });
-        var first = await provider.ResolveAsync("db", "latest");
-        using var second = await provider.ResolveAsync("db", "latest");
+        var first = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("db", "latest")).Lease;
+        using var second = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("db", "latest")).Lease;
         var bytes = first.Bytes;
 
         first.Dispose();
 
         Assert.Equal(new byte[bytes.Length], bytes.ToArray());
         Assert.Equal("tést", Encoding.UTF8.GetString(second.Bytes.Span));
-        await Assert.ThrowsAsync<KeyNotFoundException>(async () => await provider.ResolveAsync("db", "missing"));
+        AssertFailure(SecretFailureKind.NotFound, await provider.ResolveAsync("db", "missing"));
     }
 
     [Fact]
@@ -59,10 +82,10 @@ public sealed class SecretsTests
         try
         {
             var provider = new EnvironmentSecretProvider("env", prefix);
-            using var lease = await provider.ResolveAsync("TOKEN", "latest");
+            using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("TOKEN", "latest")).Lease;
             Assert.Equal("tést", Encoding.UTF8.GetString(lease.Bytes.Span));
-            await Assert.ThrowsAsync<KeyNotFoundException>(async () => await provider.ResolveAsync("MISSING", "latest"));
-            await Assert.ThrowsAsync<NotSupportedException>(async () => await provider.ResolveAsync("TOKEN", "old"));
+            AssertFailure(SecretFailureKind.NotFound, await provider.ResolveAsync("MISSING", "latest"));
+            AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync("TOKEN", "old"));
         }
         finally
         {
@@ -76,10 +99,61 @@ public sealed class SecretsTests
         var client = new StubSecretClient();
         var provider = new AzureKeyVaultSecretProvider("vault", client);
 
-        using var lease = await provider.ResolveAsync("db", "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("db", "latest")).Lease;
 
         Assert.Null(client.RequestedVersion);
         Assert.Equal("resolved-version", lease.VersionId);
+    }
+
+    [Theory]
+    [InlineData(401, SecretFailureKind.AccessDenied)]
+    [InlineData(403, SecretFailureKind.AccessDenied)]
+    [InlineData(404, SecretFailureKind.NotFound)]
+    [InlineData(408, SecretFailureKind.Timeout)]
+    [InlineData(429, SecretFailureKind.Unavailable)]
+    [InlineData(500, SecretFailureKind.Unavailable)]
+    public async Task AzureProviderReturnsSafeHttpFailures(int status, SecretFailureKind kind)
+    {
+        const string privateText = "private-azure-response";
+        var client = new StubSecretClient { Error = new RequestFailedException(status, privateText) };
+        var provider = new AzureKeyVaultSecretProvider("vault", client);
+
+        var failure = AssertFailure(kind, await provider.ResolveAsync("db", "latest"));
+
+        Assert.DoesNotContain(privateText, FailureText(failure));
+    }
+
+    [Theory]
+    [InlineData(false, "https://vault.example.test/", "unsupported kind")]
+    [InlineData(true, "http://private-endpoint.example.test", "must be an HTTPS vault endpoint")]
+    [InlineData(true, "https://vault.example.test/", null)]
+    public async Task AzureProviderRequiresRegistrationAndValidatesTheEndpointOffline(
+        bool register, string vaultUri, string? expectedError)
+    {
+        using var directory = new TemporaryDirectory();
+        var manifest = Path.Combine(directory.Path, "gantry.solution.yaml");
+        File.WriteAllText(manifest, "name: example\nenvironments: [dev.yaml]");
+        File.WriteAllText(Path.Combine(directory.Path, "dev.yaml"), $$"""
+            targets: [{id: first, address: first.example.test, os: linux}]
+            secretProviders:
+              - id: vault
+                kind: azureKeyVault
+                settings: {vaultUri: '{{vaultUri}}'}
+            """);
+        using var terminal = new StringWriter();
+        using var output = new StringWriter();
+        var console = AnsiConsole.Create(new AnsiConsoleSettings { Out = new AnsiConsoleOutput(terminal) });
+        var builder = GantryHost.CreateBuilder(["check", "deploy", "--solution", manifest, "--json"])
+            .AddPipeline("deploy", () => PipelineBuilder.Build("deploy", _ => { }));
+        if (register)
+            builder.AddAzureKeyVaultSecretProvider();
+
+        var exitCode = await builder.RunAsync(console, output);
+
+        Assert.Equal(expectedError is null ? 0 : 1, exitCode);
+        if (expectedError is not null)
+            Assert.Contains(expectedError, output.ToString());
+        Assert.DoesNotContain(vaultUri, output.ToString());
     }
 
     [Fact]
@@ -201,29 +275,40 @@ public sealed class SecretsTests
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         var provider = new FileSecretProvider("file", directory.Path);
 
-        using var lease = await provider.ResolveAsync("db", "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("db", "latest")).Lease;
 
         Assert.Equal("secret", Encoding.UTF8.GetString(lease.Bytes.Span));
-        await Assert.ThrowsAsync<ArgumentException>(async () => await provider.ResolveAsync("../db", "latest"));
-        await Assert.ThrowsAsync<KeyNotFoundException>(async () => await provider.ResolveAsync("absent", "latest"));
+        AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync("../db", "latest"));
+        AssertFailure(SecretFailureKind.NotFound, await provider.ResolveAsync("absent", "latest"));
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.GroupRead);
-            await Assert.ThrowsAsync<UnauthorizedAccessException>(async () => await provider.ResolveAsync("db", "latest"));
+            AssertFailure(SecretFailureKind.AccessDenied, await provider.ResolveAsync("db", "latest"));
         }
     }
 
     private sealed class StubSecretClient : SecretClient
     {
         public string? RequestedVersion { get; private set; }
+        public RequestFailedException? Error { get; init; }
 
         public override Task<Response<KeyVaultSecret>> GetSecretAsync(
             string name, string? version = null, CancellationToken cancellationToken = default)
         {
+            if (Error is { } error)
+                throw error;
             RequestedVersion = version;
             var properties = SecretModelFactory.SecretProperties(name: name, version: "resolved-version");
             return Task.FromResult(Response.FromValue(SecretModelFactory.KeyVaultSecret(properties, "test"), null!));
         }
+    }
+
+    private sealed class DelayedProvider(Task<SecretResolveResult> completion) : ISecretProvider
+    {
+        public string Id => "delayed";
+
+        public ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken) =>
+            new(completion);
     }
 
     private sealed class TemporaryDirectory : IDisposable

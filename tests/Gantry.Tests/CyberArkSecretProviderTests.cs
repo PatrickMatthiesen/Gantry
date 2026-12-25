@@ -1,8 +1,10 @@
 using System.Net;
 using System.Text;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Secrets.CyberArk;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -24,7 +26,7 @@ public sealed partial class CyberArkSecretProviderTests
         using var provider = new CyberArkSecretProvider(Config(
             ("baseUrl", baseUrl), ("appId", "deploy & ops"), ("reason", "rotate + verify")), handler);
 
-        using var lease = await provider.ResolveAsync("Team A/Cré d&?+%", "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("Team A/Cré d&?+%", "latest")).Lease;
 
         Assert.Equal("ccp", provider.Id);
         Assert.Equal(HttpMethod.Get, handler.Method);
@@ -47,7 +49,7 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler("""{"Content":"wrong field","UserName":"t\u00e9st"}""");
         using var provider = new CyberArkSecretProvider(Config(("reason", "default")), handler);
 
-        using var lease = await provider.ResolveAsync(key, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(key, "latest")).Lease;
 
         var query = ParseQuery(Assert.IsType<Uri>(handler.Uri));
         Assert.Equal(5, query.Count);
@@ -65,7 +67,7 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler("""{"Content":"t\u00e9st\uD83D\uDE00\n\"\\"}""");
         using var provider = new CyberArkSecretProvider(Config(), handler);
 
-        using var lease = await provider.ResolveAsync("Query=Safe%3DTeam%3BObject%3Dapp%26db", "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("Query=Safe%3DTeam%3BObject%3Dapp%26db", "latest")).Lease;
 
         var query = ParseQuery(Assert.IsType<Uri>(handler.Uri));
         Assert.Equal(2, query.Count);
@@ -103,7 +105,7 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler("""{"Content":"fixture"}""");
         using var provider = new CyberArkSecretProvider(Config(), handler);
 
-        await Assert.ThrowsAnyAsync<ArgumentException>(async () => await provider.ResolveAsync(key, "latest"));
+        AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync(key, "latest"));
 
         Assert.Null(handler.Uri);
     }
@@ -114,11 +116,11 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler("""{"Content":"fixture"}""");
         using var provider = new CyberArkSecretProvider(Config(), handler);
 
-        var error = await Assert.ThrowsAsync<NotSupportedException>(async () =>
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await provider.ResolveAsync(PrivateKey, "private-version-fixture"));
 
-        AssertRedacted(error);
-        Assert.DoesNotContain("private-version-fixture", error.ToString());
+        AssertRedacted(FailureText(error));
+        Assert.DoesNotContain("private-version-fixture", FailureText(error));
         Assert.Null(handler.Uri);
     }
 
@@ -128,30 +130,29 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler(PrivateResponse, HttpStatusCode.NotFound);
         using var provider = new CyberArkSecretProvider(Config(("reason", PrivateReason)), handler);
 
-        var error = await Assert.ThrowsAsync<KeyNotFoundException>(async () =>
+        var error = AssertFailure(SecretFailureKind.NotFound,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
-    [InlineData(HttpStatusCode.Unauthorized)]
-    [InlineData(HttpStatusCode.InternalServerError)]
-    public async Task HttpErrorsAreRedacted(HttpStatusCode status)
+    [InlineData(HttpStatusCode.Unauthorized, SecretFailureKind.AccessDenied)]
+    [InlineData(HttpStatusCode.InternalServerError, SecretFailureKind.Unavailable)]
+    public async Task HttpErrorsAreRedacted(HttpStatusCode status, SecretFailureKind kind)
     {
         var handler = new StubHandler(PrivateResponse, status);
         using var provider = new CyberArkSecretProvider(Config(("reason", PrivateReason)), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(kind,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
     [InlineData("private-response-fixture")]
     [InlineData("{\"Content\":\"private-response-fixture\"")]
-    [InlineData("{\"UserName\":\"private-response-fixture\"}")]
     [InlineData("{\"Content\":null,\"Other\":\"private-response-fixture\"}")]
     [InlineData("{\"Content\":{\"Other\":\"private-response-fixture\"}}")]
     [InlineData("{\"Content\":\"private-response-fixture\",\"Content\":\"other\"}")]
@@ -161,10 +162,21 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler(body);
         using var provider = new CyberArkSecretProvider(Config(("reason", PrivateReason)), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.ProviderError,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
+    }
+
+    [Fact]
+    public async Task MissingFieldReturnsNotFound()
+    {
+        var handler = new StubHandler("""{"UserName":"private-response-fixture"}""");
+        using var provider = new CyberArkSecretProvider(Config(), handler);
+
+        var error = AssertFailure(SecretFailureKind.NotFound, await provider.ResolveAsync(PrivateKey, "latest"));
+
+        AssertRedacted(FailureText(error));
     }
 
     [Fact]
@@ -174,11 +186,11 @@ public sealed partial class CyberArkSecretProviderTests
             $"{request.RequestUri} {PrivateResponse}", new IOException("private-inner-fixture")));
         using var provider = new CyberArkSecretProvider(Config(("reason", PrivateReason)), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.Unavailable,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
-        Assert.DoesNotContain("private-inner-fixture", error.ToString());
+        AssertRedacted(FailureText(error));
+        Assert.DoesNotContain("private-inner-fixture", FailureText(error));
     }
 
     [Fact]
@@ -212,10 +224,10 @@ public sealed partial class CyberArkSecretProviderTests
         });
         using var provider = new CyberArkSecretProvider(Config(("timeoutSeconds", 1L)), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.Timeout,
             await provider.ResolveAsync(PrivateKey, "latest").AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
@@ -258,7 +270,7 @@ public sealed partial class CyberArkSecretProviderTests
         using var provider = new CyberArkSecretProvider(Config(("baseUrl", "http://ccp.example.test"),
             ("allowInsecureHttp", true)), handler);
 
-        using var lease = await provider.ResolveAsync(PrivateKey, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(PrivateKey, "latest")).Lease;
 
         Assert.Equal("http", handler.Uri?.Scheme);
     }
@@ -295,12 +307,12 @@ public sealed partial class CyberArkSecretProviderTests
         using var provider = new CyberArkSecretProvider(Config(("clientCertificatePath", path),
             ("clientCertificatePassphrase", "private-passphrase-fixture")), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
-        Assert.DoesNotContain("private-certificate-fixture", error.ToString());
-        Assert.DoesNotContain("private-passphrase-fixture", error.ToString());
+        AssertRedacted(FailureText(error));
+        Assert.DoesNotContain("private-certificate-fixture", FailureText(error));
+        Assert.DoesNotContain("private-passphrase-fixture", FailureText(error));
         Assert.Null(handler.Uri);
     }
 
@@ -325,7 +337,11 @@ public sealed partial class CyberArkSecretProviderTests
     private static void AssertRedacted(Exception error)
     {
         Assert.Null(error.InnerException);
-        var text = error.ToString();
+        AssertRedacted(error.ToString());
+    }
+
+    private static void AssertRedacted(string text)
+    {
         Assert.DoesNotContain(PrivateApp, text);
         Assert.DoesNotContain(PrivateReason, text);
         Assert.DoesNotContain("private-safe-fixture", text);

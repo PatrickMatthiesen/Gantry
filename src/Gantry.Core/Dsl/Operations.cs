@@ -35,45 +35,21 @@ public abstract partial class StepBuilder
     /// decision with fresh state, and builds and executes the apply command only when Changed is true. The engine
     /// checks its exit code. A successful command reports a change unless the optional result callback maps its
     /// successful result to a different ChangeResult. Plan defers the probe when a prior mutation or dependency
-    /// is pending. The returned value represents the actual apply result, not a predicted change from plan.
+    /// is pending. Supply a <paramref name="probeScope"/> to limit which known filesystem changes can defer the
+    /// probe. The returned value represents the actual apply result, not a predicted change from plan.
     /// Callbacks must declare every value reference they read in dependencies. Decision summaries are for display,
     /// must not contain sensitive data, and are suppressed when redacted is true.
+    /// Supply static, public <paramref name="planDetails"/> to describe a deferred probe.
+    /// <paramref name="inspectionDetails"/> is copied when the step is declared. Keep credentials,
+    /// environment values, scripts and target state out of these public details.
     /// </remarks>
     public ValueRef<ChangeResult> Reconcile<TState>(
         string kind, string name, PlatformProfile<ShellCommand> probe,
         Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
         Func<TState, IValueReader, ShellCommand> apply,
         IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
-        Func<CommandResult, ChangeResult>? result = null) =>
-        Reconcile(kind, name, null, probe, decide, apply, dependencies, redacted, result);
-
-    /// <summary>Probes target state and conditionally reconciles it with a shell command.</summary>
-    /// <remarks>
-    /// Supply static, public display text in <paramref name="planDetails"/> to show it in the plan even when
-    /// the probe is deferred. The text must contain no sensitive data or control characters.
-    /// Redaction and probe secret bindings suppress the details.
-    /// </remarks>
-    public ValueRef<ChangeResult> Reconcile<TState>(
-        string kind, string name, string? planDetails, PlatformProfile<ShellCommand> probe,
-        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
-        Func<TState, IValueReader, ShellCommand> apply,
-        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
-        Func<CommandResult, ChangeResult>? result = null) =>
-        Reconcile(kind, name, planDetails, null, probe, decide, apply, dependencies, redacted, result);
-
-    /// <summary>Reconciles target state and supplies public details for offline inspection.</summary>
-    /// <remarks>
-    /// <paramref name="inspectionDetails"/> is copied when the step is declared. Supply only static,
-    /// public declaration metadata. Keep credentials, environment values, scripts, and target state out of these details.
-    /// <paramref name="planDetails"/> remains a separate display string for plan.
-    /// </remarks>
-    public ValueRef<ChangeResult> Reconcile<TState>(
-        string kind, string name, string? planDetails, IReadOnlyDictionary<string, string>? inspectionDetails,
-        PlatformProfile<ShellCommand> probe,
-        Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
-        Func<TState, IValueReader, ShellCommand> apply,
-        IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
-        Func<CommandResult, ChangeResult>? result = null)
+        Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null,
+        string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(kind);
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
@@ -90,7 +66,8 @@ public abstract partial class StepBuilder
                 Redacted = redacted,
                 Result = result,
                 PlanDetails = planDetails,
-                InspectionDetails = inspectionDetails?.ToImmutableDictionary(StringComparer.Ordinal)
+                InspectionDetails = inspectionDetails?.ToImmutableDictionary(StringComparer.Ordinal),
+                ProbeScope = probeScope
             });
     }
 
@@ -100,8 +77,10 @@ public abstract partial class StepBuilder
         Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
         Func<TState, IValueReader, ShellCommand> apply,
         IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
-        Func<CommandResult, ChangeResult>? result = null) =>
-        Reconcile(kind, name, Platform.Select(probe, probe), decide, apply, dependencies, redacted, result);
+        Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null,
+        string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null) =>
+        Reconcile(kind, name, Platform.Select(probe, probe), decide, apply, dependencies, redacted, result,
+            probeScope, planDetails, inspectionDetails);
 
     /// <summary>Reconciles state using a read-only probe command computed for the current target.</summary>
     public ValueRef<ChangeResult> Reconcile<TState>(
@@ -109,8 +88,10 @@ public abstract partial class StepBuilder
         Func<CommandResult, IValueReader, ReconcilePlan<TState>> decide,
         Func<TState, IValueReader, ShellCommand> apply,
         IEnumerable<ValueRef>? dependencies = null, bool redacted = false,
-        Func<CommandResult, ChangeResult>? result = null) =>
-        Reconcile(kind, name, PlatformProfile<ShellCommand>.FromValue(probe), decide, apply, dependencies, redacted, result);
+        Func<CommandResult, ChangeResult>? result = null, ReconcileProbeScope? probeScope = null,
+        string? planDetails = null, IReadOnlyDictionary<string, string>? inspectionDetails = null) =>
+        Reconcile(kind, name, PlatformProfile<ShellCommand>.FromValue(probe), decide, apply, dependencies, redacted, result,
+            probeScope, planDetails, inspectionDetails);
 
     /// <summary>Polls a file and returns the contents that satisfy the predicate.</summary>
     public ValueRef<ReadOnlyMemory<byte>?> WaitUntil(
@@ -236,6 +217,17 @@ public abstract partial class StepBuilder
             validateCommand, backup);
     }
 
+    /// <summary>Ensures a file or symbolic link is absent.</summary>
+    public ValueRef<ChangeResult> DeleteFile(PlatformProfile<string> path, string? name = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        return AddOutput<ChangeResult>(name, Describe("Delete file", path, value => value),
+            output => new DeleteFileNode(output.Name, path, output));
+    }
+
+    public ValueRef<ChangeResult> DeleteFile(ValueRef<string> path, string? name = null) =>
+        DeleteFile(PlatformProfile<string>.FromValue(path), name);
+
     public ValueRef<ChangeResult> EnsureDirectory(
         PlatformProfile<string> path,
         PlatformProfile<FileAccessSpec>? access = null,
@@ -290,14 +282,6 @@ public abstract partial class StepBuilder
         AddOutput<ChangeResult>(name, Describe("Write secret file", path, value => value),
             output => new WriteSecretFileNode(output.Name, path, secret, access, output));
 
-    /// <summary>Ensures a service is running or stopped, with optional restart triggers.</summary>
-    public ValueRef<ChangeResult> ServiceEnsure(
-        PlatformProfile<ServiceSpec> service,
-        ServiceState desiredState,
-        IEnumerable<ValueRef<ChangeResult>>? restartOnChange,
-        string? name) =>
-        ServiceEnsure(service, desiredState, restartOnChange, name, reloadOnChange: null);
-
     /// <summary>Ensures a service is running or stopped.</summary>
     /// <remarks>
     /// For a service that is already running when the desired state is Running, required restarts
@@ -346,15 +330,15 @@ public abstract partial class StepBuilder
         AddOutput<ChangeResult>(name, Describe("Install artifact", artifact, spec => spec.Destination),
             output => new ArtifactInstallNode(output.Name, artifact, output));
 
-    public ValueRef<CommandResult> ExecWrite(PlatformProfile<ShellCommand> command, string? name = null) =>
+    public ValueRef<CommandResult> ExecWrite(PlatformProfile<ShellCommand> command, string? name = null, bool redacted = false) =>
         AddOutput<CommandResult>(name, "Run shell command",
-            output => new ExecWriteNode(output.Name, command, output));
+            output => new ExecWriteNode(output.Name, command, output) { Redacted = redacted });
 
-    public ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null) =>
-        ExecWrite(Platform.Select(command, command), name);
+    public ValueRef<CommandResult> ExecWrite(ShellCommand command, string? name = null, bool redacted = false) =>
+        ExecWrite(Platform.Select(command, command), name, redacted);
 
-    public ValueRef<CommandResult> ExecWrite(ValueRef<ShellCommand> command, string? name = null) =>
-        ExecWrite(PlatformProfile<ShellCommand>.FromValue(command), name);
+    public ValueRef<CommandResult> ExecWrite(ValueRef<ShellCommand> command, string? name = null, bool redacted = false) =>
+        ExecWrite(PlatformProfile<ShellCommand>.FromValue(command), name, redacted);
 
     private ValueRef<ChangeResult> AddTransform(
         PlatformProfile<string> path,

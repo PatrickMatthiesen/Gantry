@@ -8,6 +8,9 @@ namespace Gantry.Modules.Linux;
 
 public static class LinuxAccountExtensions
 {
+    internal static ReconcileProbeScope AccountProbeScope { get; } =
+        new(files: ["/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow"]);
+
     /// <summary>Ensures a Linux group exists, optionally with an exact GID, or is absent.</summary>
     /// <remarks>Requires the Linux getent and shadow account administration tools and sufficient privileges.
     /// The system flag is used only when creating a group. It does not classify or modify an existing group.
@@ -24,20 +27,22 @@ public static class LinuxAccountExtensions
             throw new ArgumentException("Group attributes require Present state.", nameof(state));
 
         var probe = Snapshot("group", group);
+        var details = new Dictionary<string, string> { ["group"] = group, ["state"] = state.ToString().ToLowerInvariant() };
+        if (state == LinuxResourceState.Present)
+            details["system"] = system ? "true" : "false";
+        if (gid is { } groupId)
+            details["gid"] = groupId.ToString(CultureInfo.InvariantCulture);
+
         return builder.Reconcile<string?>(
             kind: "linux-group",
             name: name ?? $"Ensure Linux group {group} {state}",
+            inspectionDetails: details,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(Script(probe)),
             decide: (result, _) => DecideGroup(group, state, gid, system, result),
             apply: (mutation, _) => Apply(mutation, probe),
-            result: result => Verify(DecideGroup(group, state, gid, system, result with { StandardError = "" })));
+            result: result => Verify(DecideGroup(group, state, gid, system, result with { StandardError = "" })),
+            probeScope: AccountProbeScope);
     }
-
-    /// <summary>Ensures a Linux user using the original account creation defaults.</summary>
-    public static ValueRef<ChangeResult> EnsureLinuxUser(this StepBuilder builder, string user,
-        LinuxResourceState state, int? uid, string? primaryGroup, IEnumerable<string>? groups,
-        string? home, string? shell, string? comment, bool system, string? name) =>
-        EnsureLinuxUser(builder, user, state, uid, primaryGroup, groups, home, shell, comment, system, name, createHome: null);
 
     /// <summary>Ensures a Linux user exists with the specified account attributes, or is absent.</summary>
     /// <remarks>Requires the Linux getent, GNU id and shadow account administration tools and sufficient privileges.
@@ -76,13 +81,27 @@ public static class LinuxAccountExtensions
         var probe = Snapshot("passwd", user, primaryGroup is not null || supplementary is not null,
             supplementary is not null);
         var request = new UserRequest(user, state, uid, primaryGroup, supplementary, home, shell, comment, system, createHome);
+        var details = new Dictionary<string, string> { ["user"] = user, ["state"] = state.ToString().ToLowerInvariant() };
+        if (state == LinuxResourceState.Present)
+            details["system"] = system ? "true" : "false";
+        if (uid is { } userId)
+            details["uid"] = userId.ToString(CultureInfo.InvariantCulture);
+        if (primaryGroup is not null)
+            details["primaryGroup"] = primaryGroup;
+        if (supplementary is not null)
+            details["groups"] = string.Join(", ", supplementary);
+        if (createHome is { } createsHome)
+            details["createHome"] = createsHome ? "true" : "false";
+
         return builder.Reconcile<string?>(
             kind: "linux-user",
             name: name ?? $"Ensure Linux user {user} {state}",
+            inspectionDetails: details,
             probe: PlatformProfile<ShellCommand>.LinuxOnly(Script(probe)),
             decide: (result, _) => DecideUser(request, result),
             apply: (mutation, _) => Apply(mutation, probe),
-            result: result => Verify(DecideUser(request, result with { StandardError = "" })));
+            result: result => Verify(DecideUser(request, result with { StandardError = "" })),
+            probeScope: AccountProbeScope);
     }
 
     private const string Missing = "missing";

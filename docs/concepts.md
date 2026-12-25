@@ -67,7 +67,7 @@ Use `--solution` with an `add` subcommand to select a manifest. Use `--json` for
 
 With the .NET 11 SDK, use `gantry.cs` next to `gantry.solution.yaml`. Set `host: gantry.cs` to declare the entry point. Gantry also discovers the file when the manifest declares no `.csproj`. The generated host references the released `Gantry.Host` NuGet package. Use a local project reference when developing against a checkout.
 
-Register your pipeline with `AddPipeline` as in the example below. The [homelab sample host](../samples/homelab/gantry.cs) calls `Gantry.Cli.Program.Main` to use Gantry's built-in homelab registry.
+Register your pipeline with `AddPipeline` as in the example below. The [homelab sample](../samples/homelab/README.md) shows how a file-based host registers several pipelines with separate project configuration.
 
 ```csharp
 #!/usr/bin/env dotnet
@@ -98,7 +98,7 @@ Run `gantry show example --details` to inspect declared settings. Add `--json` t
 
 Package steps list requested packages and explicit version pins. For portable package steps, Gantry groups targets by the package manager selected during validation. Use `--target` to check the package names for one host. Gantry does not query repositories or predict candidate versions.
 
-Gantry marks runtime values as `unresolved`. Shell steps can show read or write access, elevation and timeouts. Gantry omits scripts, command environment values and file contents. Use `--redact` to mask configuration values. If you write a custom reconcile step, supply only public display values in `inspectionDetails`.
+Gantry marks runtime values as `unresolved`. Shell steps show access, elevation, timeout and shell state settings. Static commands and validators include a bounded preview. Gantry hides command text for redacted steps and commands with secret bindings. It omits command environment values and file contents. Use `--redact` to hide command text and mask configuration values. If you write a custom reconcile step, supply only public display values in `inspectionDetails`.
 
 Run `gantry check example --env dev --target example-01` to build the pipeline for the resolved inputs and validate its graph offline. The check validates schemas, scope selection, and operation dependencies without opening target sessions or running pipeline steps. Use `--explain` to see where resolved values came from or `--all` to validate the pipeline and environment matrix. Use [`gantry ping`](ssh.md#check-a-target-connection) for a live session check.
 
@@ -155,6 +155,10 @@ Use `LocalRead` to run an asynchronous read once on the controller in plan and a
 
 Set `redacted: true` when exporting sensitive runtime data or producing it in a local step. For pipelines with exports or local steps, any redacted export, local step, or command probe makes Gantry omit runtime summaries and file diffs for the entire run. Derived values can also contain sensitive data. Step outcomes and safe diagnostics remain visible. Do not include secrets in step names.
 
+## Report a pipeline failure
+
+In a pipeline factory or step callback, use `throw new PipelineFailureException("PORT_INVALID", "Port out of range.", "Choose a port from 1 to 65535.")` for an intentional diagnostic. The code, message and optional suggestion are public. Keep credentials, raw command output and exception text out of these fields. Unexpected callback exceptions produce generic failures.
+
 ## Reconcile custom resources
 
 Use `Reconcile` when a module or pipeline needs to inspect a resource and change it only when the current state differs from the desired state. The resource kind is a display label, not a built-in Gantry resource type.
@@ -176,6 +180,10 @@ var changed = scope.Reconcile(
 This example targets Linux systems that use APT. Supply a `PlatformProfile<ShellCommand>` when probe commands differ by operating system.
 
 The probe must be read-only, like `ReadExec`. The decision callback interprets the probe result, including its exit code, and returns the proposed change, typed state, and optional summary. Declare any value references used by the callbacks in `dependencies`. Plan never builds or runs the apply command. It reports the decision and defers the probe when a previous operation could have changed target state or a required input is pending.
+
+By default, any pending mutation can invalidate a custom probe. When its filesystem inputs are known, pass `probeScope: new ReconcileProbeScope(files: ["/etc/app.conf"], directories: ["/etc/app.d"])` to ignore unrelated writes. Declare every path the probe depends on. Opaque commands, pending dependencies and reboots still defer the probe. Built-in package, account and Compose operations declare their own inputs.
+
+Compose watches the first Compose file's directory for relative inputs such as a service's `env_file`. Use an absolute Compose path or set `workingDirectory` to an absolute path so Gantry can rule out unrelated writes. With a bare filename and no working directory, Gantry cannot locate the target's current directory offline and defers the probe after pending writes.
 
 Apply probes the current target again. It runs the apply command only when the decision reports drift and checks the command's exit code. The returned `ValueRef<ChangeResult>` can trigger `ServiceEnsure` or `Reboot`. Use the optional `result` callback if a successful apply command can report that it made no change. Gantry redacts and bounds decision summaries. Use `redacted: true` to suppress a sensitive summary. Gantry never renders the typed state.
 
@@ -227,6 +235,8 @@ In a test fixture, use `WithCommandResponses(script, first, second, third)` to r
 If a later read requires the readiness confirmed by a wait, make it depend on the returned value reference or put the wait in session initialization and the read in the session body. Plan can still execute independent reads after a standalone wait.
 
 ## Filesystem operations
+
+`scope.DeleteFile(scope.Platform.Linux("/etc/myapp/obsolete.conf"))` reports a change for an existing file or symbolic link. Apply removes only the named entry. Missing paths are unchanged and ordinary directories are rejected. The same operation supports Windows paths and computed path references.
 
 `EnsureDirectory` creates missing directories and reconciles the optional access specification. `EnsureSymlink` creates a symbolic link or, on Linux, corrects its target. Windows refuses to replace an existing link that points to a different target. Neither operation replaces a regular file or directory of the wrong kind. Both report whether a change is needed in plan and skip changes when the target already matches during apply. The link's parent must exist or be created by an earlier step.
 

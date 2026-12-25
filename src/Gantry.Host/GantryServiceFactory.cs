@@ -4,25 +4,25 @@ using Gantry.Engine;
 using Gantry.Secrets;
 using Gantry.Transport.Ssh;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 public interface IGantryServiceFactory
 {
     IGantryEngine Create(EnvironmentConfig environment, bool skipSecrets);
 }
 
+internal sealed record SecretProviderRegistration(Func<SecretProviderConfig, ISecretProvider> Create,
+    Func<SecretProviderConfig, SecretProviderValidationError?>? Validate);
+
 public sealed class GantryServiceFactory : IGantryServiceFactory
 {
-    private readonly IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> _providers;
+    private readonly IReadOnlyDictionary<string, SecretProviderRegistration> _providers;
     private readonly IReadOnlyList<TargetTransportRegistration> _targetTransports;
     private readonly bool _useDefaultSshTransport;
 
-    public GantryServiceFactory() : this(new Dictionary<string, Func<SecretProviderConfig, ISecretProvider>>()) { }
+    public GantryServiceFactory() : this(new Dictionary<string, SecretProviderRegistration>(), []) { }
 
-    internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers)
-        : this(providers, []) { }
-
-    internal GantryServiceFactory(IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers,
+    internal GantryServiceFactory(IReadOnlyDictionary<string, SecretProviderRegistration> providers,
         IReadOnlyList<TargetTransportRegistration> targetTransports, bool useDefaultSshTransport = true)
     {
         _providers = providers;
@@ -43,8 +43,8 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
 
     private SecretProviderValidationError? ValidateSecretProvider(SecretProviderConfig provider)
     {
-        if (_providers.ContainsKey(provider.Kind))
-            return null;
+        if (_providers.TryGetValue(provider.Kind, out var registration))
+            return registration.Validate?.Invoke(provider);
 
         switch (provider.Kind)
         {
@@ -55,13 +55,6 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
                 return provider.Settings.GetValueOrDefault("rootDirectory") is not string directory ||
                     !Path.IsPathFullyQualified(directory) || directory.Contains('\0')
                     ? Invalid("rootDirectory", "must be an absolute directory path") : null;
-            case "azureKeyVault":
-            case "azure-key-vault":
-                return provider.Settings.GetValueOrDefault("vaultUri") is not string address ||
-                    !Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
-                    string.IsNullOrEmpty(uri.Host) || uri.UserInfo.Length != 0 ||
-                    uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/"
-                    ? Invalid("vaultUri", "must be an HTTPS vault endpoint") : null;
             default:
                 return new($"Secret provider '{provider.Id}' has an unsupported kind.");
         }
@@ -73,23 +66,23 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
     // Check never resolves secrets. Defer provider construction so it only needs the manifest.
     private sealed class ConfiguredSecrets(
         IReadOnlyList<SecretProviderConfig> configs,
-        IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers) : ISecretResolver
+        IReadOnlyDictionary<string, SecretProviderRegistration> providers) : ISecretResolver
     {
         private readonly Lazy<CompositeSecretResolver> _resolver =
             new(() => new(configs.Select(config => CreateProvider(config, providers))));
 
-        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default)
+        public ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             return _resolver.Value.ResolveAsync(reference, cancellationToken);
         }
 
         private static ISecretProvider CreateProvider(SecretProviderConfig config,
-            IReadOnlyDictionary<string, Func<SecretProviderConfig, ISecretProvider>> providers)
+            IReadOnlyDictionary<string, SecretProviderRegistration> providers)
         {
-            if (providers.TryGetValue(config.Kind, out var factory))
+            if (providers.TryGetValue(config.Kind, out var registration))
             {
-                var provider = factory(config);
+                var provider = registration.Create(config);
                 if (provider.Id != config.Id)
                     throw new InvalidOperationException("The custom secret provider ID must match its configuration.");
                 return provider;
@@ -99,8 +92,6 @@ public sealed class GantryServiceFactory : IGantryServiceFactory
             {
                 "env" => new EnvironmentSecretProvider(config.Id, Setting(config, "prefix", "")),
                 "file" => new FileSecretProvider(config.Id, Setting(config, "rootDirectory")),
-                "azureKeyVault" or "azure-key-vault" => new AzureKeyVaultSecretProvider(config.Id,
-                    new Uri(Setting(config, "vaultUri"), UriKind.Absolute)),
                 _ => throw new ArgumentException("Unsupported secret provider kind.")
             };
         }

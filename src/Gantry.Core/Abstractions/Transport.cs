@@ -71,7 +71,9 @@ public interface ITargetSession : IAsyncDisposable
     /// <summary>Atomically moves a staged file into place. Throws if the target cannot replace it atomically.</summary>
     ValueTask AtomicReplaceAsync(string stagedPath, string destinationPath, CancellationToken cancellationToken = default);
 
-    ValueTask DeleteFileAsync(string path, CancellationToken cancellationToken = default);
+    /// <summary>Returns true if a file or symbolic link is present. Removes it only when apply is true.</summary>
+    /// <remarks>Refuses directories, other entry types and paths that traverse symbolic links.</remarks>
+    ValueTask<bool> DeleteFileAsync(string path, bool apply, CancellationToken cancellationToken = default);
 
     ValueTask ChmodAsync(string path, UnixFileMode mode, CancellationToken cancellationToken = default);
 

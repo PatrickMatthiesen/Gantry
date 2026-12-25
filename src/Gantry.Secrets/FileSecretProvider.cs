@@ -30,11 +30,12 @@ public sealed class FileSecretProvider : ISecretProvider
         }
     }
 
-    public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+    public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateComponent(key, nameof(key));
-        ValidateComponent(version, nameof(version));
+        if (!IsValidComponent(key) || !IsValidComponent(version))
+            return new SecretResolveResult.Failure(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG",
+                "Secret file keys and versions must be simple names.");
 
         var path = Path.Combine(_rootDirectory, key);
         try
@@ -53,38 +54,34 @@ public sealed class FileSecretProvider : ISecretProvider
                 (File.GetUnixFileMode(path) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
                     UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite |
                     UnixFileMode.OtherExecute)) != 0)
-                throw new UnauthorizedAccessException("The secret file must have owner-only permissions.");
+                return new SecretResolveResult.Failure(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED",
+                    "The secret file must have owner-only permissions.");
 
             var bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
-            var lease = new SecretLease(bytes);
-            if (version != "latest")
-                SecretLeaseVersion.Pin(lease, version);
-            return lease;
+            return new SecretResolveResult.Ok(new SecretLease(bytes, version == "latest" ? null : version));
         }
-        catch (FileNotFoundException)
+        catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException)
         {
-            throw new KeyNotFoundException("The file secret or version is missing.");
-        }
-        catch (DirectoryNotFoundException)
-        {
-            throw new KeyNotFoundException("The file secret or version is missing.");
+            return new SecretResolveResult.Failure(SecretFailureKind.NotFound, "SECRET_NOT_FOUND",
+                "The file secret or version is missing.");
         }
         catch (UnauthorizedAccessException)
         {
-            throw new UnauthorizedAccessException("Access to the OS-protected file secret was denied.");
+            return new SecretResolveResult.Failure(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED",
+                "Access to the OS-protected file secret was denied.");
         }
         catch (IOException)
         {
-            throw new IOException("The file secret could not be read.");
+            return new SecretResolveResult.Failure(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE",
+                "The file secret could not be read.");
         }
     }
 
-    private static void ValidateComponent(string component, string parameter)
+    private static bool IsValidComponent(string component)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(component, parameter);
-        if (component[0] == '.' || component.EndsWith('.') ||
+        if (string.IsNullOrWhiteSpace(component) || component[0] == '.' || component.EndsWith('.') ||
             component.Any(character => !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '-' or '.')))
-            throw new ArgumentException("Secret file keys and versions must be simple names.", parameter);
+            return false;
 
         if (OperatingSystem.IsWindows())
         {
@@ -92,8 +89,9 @@ public sealed class FileSecretProvider : ISecretProvider
             if (name is "CON" or "PRN" or "AUX" or "NUL" ||
                 (name.Length == 4 && (name.StartsWith("COM", StringComparison.Ordinal) ||
                     name.StartsWith("LPT", StringComparison.Ordinal)) && char.IsAsciiDigit(name[3])))
-                throw new ArgumentException("Secret file keys and versions cannot use reserved names.", parameter);
+                return false;
         }
+        return true;
     }
 
     private static void ValidateDirectory(string path)

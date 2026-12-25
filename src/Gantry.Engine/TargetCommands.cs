@@ -3,7 +3,7 @@ using System.Text.Json;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Transport.Ssh;
+using Gantry.Transport.Shared;
 
 namespace Gantry.Engine;
 

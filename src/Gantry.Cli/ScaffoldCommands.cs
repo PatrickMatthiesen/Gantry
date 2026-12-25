@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Gantry.Engine;
+using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 using YamlDotNet.Core;
@@ -27,19 +28,24 @@ internal static class ScaffoldCommands
                 runtime.Run("add package", settings.Json, () => runtime.AddPackageAsync(settings, token), token))
                 .WithDescription("Add or update a NuGet package reference in the solution host.");
             branch.AddAsyncDelegate<AddTemplateOptions>("template", (_, settings, token) =>
-                runtime.Run("add template", settings.Json, () => Task.FromResult(runtime.AddTemplates(settings, token)), token))
-                .WithDescription("Add one or more bundled project templates.");
+                runtime.Run("add template", settings.Json, () => runtime.AddTemplatesAsync(settings, token), token))
+                .WithDescription("Add one or more project templates.");
             branch.AddAsyncDelegate<AddSkillsOptions>("skills", (_, settings, token) =>
                 runtime.Run("add skills", settings.Json, () => Task.FromResult(runtime.AddSkills(settings, token)), token))
                 .WithDescription("Install the bundled agent skills in .agents/skills.");
         });
-        config.AddCommand<TemplatesCommand>("templates").WithDescription("List available project templates.")
+        config.AddCommand<TemplatesCommand>("templates")
+            .WithDescription("List available project templates or refresh the local cache.")
             .WithData(runtime);
 
         if (args is ["init" or "add" or "templates", ..] && CliArguments.RequestsJson(args))
         {
-            var command = args is ["add", "project" or "module" or "package" or "template" or "skills", ..]
-                ? $"add {args[1]}" : args[0];
+            var command = args switch
+            {
+                ["add", "project" or "module" or "package" or "template" or "skills", ..] => $"add {args[1]}",
+                ["templates", "update", ..] => "templates update",
+                _ => args[0]
+            };
             config.SetExceptionHandler((_, _) => runtime.Fail(command, true,
                 $"Invalid command arguments. Run 'gantry {command} --help' for its accepted options."));
         }
@@ -107,8 +113,16 @@ internal sealed class AddSkillsOptions : SolutionOptions;
 
 internal sealed class TemplatesOptions : CommandSettings
 {
+    [CommandArgument(0, "[ACTION]")]
+    [System.ComponentModel.Description("Use 'update' to download and verify templates for this Gantry version.")]
+    public string? Action { get; init; }
+
     [CommandOption("--json")]
     public bool Json { get; init; }
+
+    public override ValidationResult Validate() => Action is null or "update"
+        ? ValidationResult.Success()
+        : ValidationResult.Error("The supported action is 'update'.");
 }
 
 internal sealed class InitCommand : AsyncCommand<InitOptions>
@@ -116,7 +130,7 @@ internal sealed class InitCommand : AsyncCommand<InitOptions>
     public override Task<int> ExecuteAsync(CommandContext context, InitOptions settings, CancellationToken cancellationToken)
     {
         var runtime = (ScaffoldRuntime)context.Data!;
-        return runtime.Run("init", settings.Json, () => Task.FromResult(runtime.Init(settings, cancellationToken)), cancellationToken);
+        return runtime.Run("init", settings.Json, () => runtime.InitAsync(settings, cancellationToken), cancellationToken);
     }
 }
 
@@ -125,6 +139,8 @@ internal sealed class TemplatesCommand : AsyncCommand<TemplatesOptions>
     public override Task<int> ExecuteAsync(CommandContext context, TemplatesOptions settings, CancellationToken cancellationToken)
     {
         var runtime = (ScaffoldRuntime)context.Data!;
+        if (settings.Action == "update")
+            return runtime.Run("templates update", settings.Json, () => runtime.UpdateTemplatesAsync(cancellationToken), cancellationToken);
         return runtime.Run("templates", settings.Json, () => Task.FromResult(ScaffoldRuntime.ListTemplates()), cancellationToken);
     }
 }
@@ -162,7 +178,7 @@ internal sealed partial class ScaffoldRuntime(IAnsiConsole console, TextWriter o
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or
             InvalidOperationException or SolutionLoadException or CliDiagnosticException or YamlException or
-            HttpRequestException or JsonException or TaskCanceledException)
+            HttpRequestException or JsonException or TaskCanceledException or InvalidDataException)
         {
             return Fail(command, json, exception.Message);
         }

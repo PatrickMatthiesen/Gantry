@@ -4,7 +4,6 @@ using Gantry.Core.Abstractions;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
 using Gantry.Secrets;
 
 namespace Gantry.Testing;

@@ -122,7 +122,8 @@ public static class DnfPackageExtensions
                 script + $"read_snapshot --cacheonly || exit \"$?\"\nprint_snapshot '{BeforeMarker}'\n")),
             decide: (result, _) => Decide(packages, state, result),
             apply: (_, _) => BuildApply(script, packages, state, exact),
-            result: result => ApplyResult(packages, state, result));
+            result: result => ApplyResult(packages, state, result),
+            probeScope: new(directories: ["/etc/yum.repos.d", "/etc/dnf"]));
     }
 
     private static string SnapshotScript(PackageRequest[] packages, DnfPackageState state, bool exact)

@@ -45,6 +45,14 @@ public static class WindowsFeatureExtensions
         return s.Reconcile<bool>(
             kind: "win-feature",
             name: name ?? $"Ensure Windows feature {feature.Name} {(feature.Installed ? "installed" : "uninstalled")}",
+            inspectionDetails: new Dictionary<string, string>
+            {
+                ["feature"] = feature.Name,
+                ["backend"] = feature.Backend.ToString(),
+                ["state"] = feature.Installed ? "present" : "absent",
+                ["includeManagementTools"] = feature.IncludeManagementTools ? "true" : "false",
+                ["includeAllSubFeature"] = feature.IncludeAllSubFeature ? "true" : "false"
+            },
             probe: s.Platform.Windows(Probe(feature)),
             decide: (result, _) => Decide(feature, result),
             apply: (_, _) => Mutation(feature),

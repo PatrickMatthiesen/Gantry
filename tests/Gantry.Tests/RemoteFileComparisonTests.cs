@@ -5,7 +5,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Secrets;
 using Xunit;
 
@@ -209,8 +209,8 @@ public sealed class RemoteFileComparisonTests
             return proxy;
         }
 
-        public ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(new SecretLease(Desired.ToArray()));
+        public ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<SecretResolveResult>(new SecretResolveResult.Ok(new SecretLease(Desired.ToArray())));
     }
 
     public class SessionProxy : DispatchProxy

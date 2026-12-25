@@ -19,8 +19,7 @@ public sealed partial class SolutionLoader
 
         return Read(path, (file, root) =>
         {
-            Keys(root, file, "name", "host", "environments", "pipelineProjects", "projects", "defaultEnvironment",
-                "defaults", "environmentSchema", "targetSchemas", "sshProxies", "defaultProxy");
+            var projects = ReadProjects(file, root);
             var defaults = new ConfigValues();
             defaults.Merge(root, "defaults", file, ConfigLayer.SolutionDefaults);
             var proxies = new ProxySettings();
@@ -32,7 +31,6 @@ public sealed partial class SolutionLoader
             var environments = Optional(root, "environments") is { } entries
                 ? Strings(entries, file).Select(entry => Path.Combine(directory, entry))
                 : FindEnvironments(directory);
-            var projects = ReadProjects(file, root);
             var host = ReadHost(file, root);
             var realRoot = ResolveRealPath(directory);
             var projectFolders = FindProjectFolders(directory, realRoot);
@@ -81,11 +79,9 @@ public sealed partial class SolutionLoader
 
     private static IReadOnlyList<ProjectEntry> ReadProjects(string file, YamlMappingNode root)
     {
-        var projects = Optional(root, "projects");
-        var legacyProjects = Optional(root, "pipelineProjects");
-        if (projects is not null && legacyProjects is not null)
-            throw Invalid(file, Line(projects.Start), "Use one project list.");
-        var nodes = projects ?? legacyProjects;
+        Keys(root, file, "name", "host", "environments", "projects", "defaultEnvironment",
+            "defaults", "environmentSchema", "targetSchemas", "sshProxies", "defaultProxy");
+        var nodes = Optional(root, "projects");
         return nodes is null ? [] : Sequence(nodes, file).Select(node => ReadProjectPath(file, node)).ToArray();
     }
 

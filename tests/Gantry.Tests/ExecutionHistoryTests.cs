@@ -2,7 +2,7 @@ using System.Text.Json;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Host;
 using Spectre.Console;
 using Xunit;

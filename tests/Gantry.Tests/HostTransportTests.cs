@@ -1,7 +1,6 @@
-using Gantry.Cli;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Host;
 using Xunit;
 

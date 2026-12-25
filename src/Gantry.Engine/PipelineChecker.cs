@@ -550,6 +550,10 @@ public sealed class PipelineChecker(Func<SecretProviderConfig, SecretProviderVal
                         Validator(transform.ValidateCommand);
                         Define(transform.Output);
                         break;
+                    case DeleteFileNode delete:
+                        PathProfile(delete.Path);
+                        Define(delete.Output);
+                        break;
                     case EnsureDirectoryNode directory:
                         PathProfile(directory.Path);
                         Profile(directory.Access);

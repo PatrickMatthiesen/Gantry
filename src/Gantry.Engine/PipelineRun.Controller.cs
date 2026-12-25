@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Gantry.Core.Abstractions;
+using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
@@ -95,7 +96,10 @@ internal sealed partial class PipelineRun
                     Stopwatch.GetElapsedTime(started), isController: true);
             else
                 RecordApply(ControllerId, path, StepOutcome.Failed, Stopwatch.GetElapsedTime(started), isController: true);
-            // Never expose delegate exceptions: even an unmarked delegate can include input values.
+            if (exception is PipelineFailureException failure)
+                return new BlockResult([new Failure(ControllerId, path, failure.Code, failure.Message,
+                    IsController: true, Suggestion: failure.Suggestion)]);
+            // Arbitrary delegate exceptions can include input values.
             return new BlockResult([new Failure(ControllerId, path,
                 exception is StepException step ? step.Code : "LOCAL_STEP_FAILED",
                 exception is StepException error ? error.Message : "The controller step failed.", IsController: true)]);
@@ -129,7 +133,7 @@ internal sealed partial class PipelineRun
                 ReconcileNode reconcile => reconcile.Redacted || HasSecretBindings(reconcile.Probe),
                 ReconcileByTargetNode reconcile => reconcile.Variants.Values.Any(variant =>
                     variant.Redacted || HasSecretBindings(variant.Probe)),
-                ExecWriteNode exec => HasSecretBindings(exec.Command),
+                ExecWriteNode exec => exec.Redacted || HasSecretBindings(exec.Command),
                 WaitUntilNode { Probe: ReadExecNode read } => read.Redacted || HasSecretBindings(read.Command),
                 _ => false
             };

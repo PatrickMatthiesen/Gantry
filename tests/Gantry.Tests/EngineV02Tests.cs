@@ -1,13 +1,13 @@
 using System.Text;
 using System.Text.Json;
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Samples.Homelab;
 using Gantry.Secrets;
+using Gantry.Testing;
 using Xunit;
 
 namespace Gantry.Tests;

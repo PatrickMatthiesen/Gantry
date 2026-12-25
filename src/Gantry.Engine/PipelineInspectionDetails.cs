@@ -47,17 +47,17 @@ internal static class PipelineInspectionDetails
                     fields.Add("predicate", Unresolved);
                     AddNode(wait.Probe, fields);
                     break;
-                case ReadExecNode { Redacted: false } read when !HasSecretBindings(read.Command):
-                    AddShell(fields, read.Command, "read");
+                case ReadExecNode read:
+                    AddShell(fields, read.Command, "read", read.Redacted);
                     break;
-                case ExecWriteNode write when !HasSecretBindings(write.Command):
-                    AddShell(fields, write.Command, "write");
+                case ExecWriteNode write:
+                    AddShell(fields, write.Command, "write", write.Redacted);
                     break;
                 case ReadFileNode read:
                     fields.AddPath(read.Path);
                     break;
                 case WriteFileNode write:
-                    AddFileWrite(fields, write.Path, write.Access, write.Backup, write.ValidateCommand is not null);
+                    AddFileWrite(fields, write.Path, write.Access, write.Backup, write.ValidateCommand);
                     if (write.Content is Operand<ReadOnlyMemory<byte>>.Reference reference)
                     {
                         fields.Add("contentSource", Unresolved);
@@ -65,9 +65,13 @@ internal static class PipelineInspectionDetails
                     }
                     break;
                 case TransformFileNode transform:
-                    AddFileWrite(fields, transform.Path, transform.Access, transform.Backup, transform.ValidateCommand is not null);
+                    AddFileWrite(fields, transform.Path, transform.Access, transform.Backup, transform.ValidateCommand);
                     fields.Add("contentSource", Unresolved);
                     fields.AddReferences("dependencies", transform.Dependencies);
+                    break;
+                case DeleteFileNode delete:
+                    fields.AddPath(delete.Path);
+                    fields.Add("state", "absent");
                     break;
                 case EnsureDirectoryNode directory:
                     fields.AddPath(directory.Path);
@@ -113,20 +117,25 @@ internal static class PipelineInspectionDetails
             }
         }
 
-        void AddShell(DetailFields fields, PlatformProfile<ShellCommand> command, string access)
+        void AddShell(DetailFields fields, PlatformProfile<ShellCommand> command, string access, bool redacted)
         {
-            fields.Add("access", access);
-            fields.Add("elevated", scopedElevation is { } elevated ? Flag(elevated)
+            fields.AddMetadata("access", access);
+            fields.AddMetadata("elevated", scopedElevation is { } elevated ? Flag(elevated)
                 : hosts.Count == 0 ? Unresolved
                 : hosts.All(host => host.Elevate) ? "true"
                 : hosts.Any(host => host.Elevate) ? "mixed" : "false");
+            if (command.Reference is not null)
+            {
+                fields.AddMetadata("command", redacted || redaction.OmitCommands ? "omitted" : Unresolved);
+                fields.AddMetadata("timeoutMs", Unresolved);
+                fields.AddMetadata("preserveShellState", Unresolved);
+                return;
+            }
             fields.AddProfile("command", command, (shell, prefix) =>
             {
-                fields.Add("command", "omitted", prefix);
-                if (shell.Timeout is { } timeout)
-                    fields.Add("timeoutMs", Milliseconds(timeout), prefix);
-                if (shell.PreserveShellState is { } preserve)
-                    fields.Add("preserveShellState", Flag(preserve), prefix);
+                fields.AddCommand("command", shell.Script, prefix, redacted || shell.SecretBindings is { Count: > 0 });
+                fields.AddMetadata("timeoutMs", shell.Timeout is { } timeout ? Milliseconds(timeout) : "default", prefix);
+                fields.AddMetadata("preserveShellState", shell.PreserveShellState is { } preserve ? Flag(preserve) : "default", prefix);
             });
         }
     }
@@ -171,12 +180,14 @@ internal static class PipelineInspectionDetails
     }
 
     private static void AddFileWrite(DetailFields fields, PlatformProfile<string> path,
-        PlatformProfile<FileAccessSpec>? access, bool backup, bool hasValidation)
+        PlatformProfile<FileAccessSpec>? access, bool backup, string? validateCommand)
     {
         fields.AddPath(path);
         fields.AddAccess(access);
         fields.Add("backup", Flag(backup));
-        fields.Add("hasValidation", Flag(hasValidation));
+        fields.Add("hasValidation", Flag(validateCommand is not null));
+        if (validateCommand is not null)
+            fields.AddCommand("validateCommand", validateCommand);
     }
 
     private static bool CanDescribe(ReconcileNode node) => !node.Redacted && !HasSecretBindings(node.Probe);
@@ -217,6 +228,18 @@ internal static class PipelineInspectionDetails
                     ? "[REDACTED]" : redactedKey;
             }
             _values.TryAdd(prefix + displayKey, redaction.RedactText(value));
+        }
+
+        // These are Gantry-generated flags and markers. Inventory literals like "false" can match them.
+        public void AddMetadata(string key, string value, string prefix = "") =>
+            _values.TryAdd(prefix.Length == 0 ? key : prefix + char.ToUpperInvariant(key[0]) + key[1..], value);
+
+        public void AddCommand(string key, string script, string prefix = "", bool omit = false)
+        {
+            if (omit || redaction.OmitCommands)
+                AddMetadata(key, "omitted", prefix);
+            else
+                Add(key, DisplayText.Summarize(redaction.RedactText(script), new()) ?? "", prefix);
         }
 
         public void AddReferences(string key, IEnumerable<ValueRef> references, string prefix = "") =>

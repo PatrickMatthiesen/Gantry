@@ -48,6 +48,20 @@ internal sealed class UpdateReleaseClient(HttpClient client)
         }
     }
 
+    internal async Task<(ReadOnlyMemory<byte> Content, byte[] Hash)> ReadVerifiedAssetAsync(
+        string version, string assetName, int limit, CancellationToken cancellationToken)
+    {
+        using var deadline = CreateDeadline(cancellationToken);
+        var releaseUrl = $"{ReleaseDownloadUrl}/v{version}";
+        var checksums = await ReadMetadataAsync($"{releaseUrl}/SHA256SUMS.txt", 64 * 1024, deadline.Token);
+        var expectedHash = ReadChecksum(Encoding.UTF8.GetString(checksums.Span), assetName);
+        var asset = await ReadMetadataAsync($"{releaseUrl}/{assetName}", limit, deadline.Token);
+        if (!CryptographicOperations.FixedTimeEquals(expectedHash, SHA256.HashData(asset.Span)))
+            throw new InvalidDataException($"SHA-256 checksum mismatch for {assetName}.");
+
+        return (asset, expectedHash);
+    }
+
     public async Task StageAsync(Version version, string rid, string stagedPath, CancellationToken cancellationToken)
     {
         var extension = rid switch

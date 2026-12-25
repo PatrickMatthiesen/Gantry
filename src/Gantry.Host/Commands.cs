@@ -1,17 +1,13 @@
 using System.Diagnostics;
-using System.Xml;
-using System.Xml.Linq;
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Engine;
-using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal class SolutionOptions : CommandSettings
 {
@@ -40,11 +36,11 @@ internal class PipelineOptions : SolutionOptions
 internal sealed class ShowOptions : PipelineOptions
 {
     [CommandOption("--details")]
-    [System.ComponentModel.Description("Include declared settings for supported steps.")]
+    [System.ComponentModel.Description("Include declared settings and previews of static shell commands and validators.")]
     public bool Details { get; init; }
 
     [CommandOption("--redact")]
-    [System.ComponentModel.Description("Mask all input and target variable values in the output.")]
+    [System.ComponentModel.Description("Mask input and target variable values and omit command text.")]
     public bool Redact { get; init; }
 }
 
@@ -130,7 +126,7 @@ internal sealed record SolutionListing(SolutionManifest Solution, IReadOnlyList<
 }
 
 internal sealed record PipelineRegistration(
-    string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build, InputSchema? Schema = null);
+    string? Project, Func<IReadOnlyDictionary<string, object?>, Pipeline> Build);
 
 internal sealed record CheckAllEntry(string Pipeline, string Environment, CheckResult Result);
 
@@ -139,19 +135,6 @@ internal sealed class CommandRuntime(
     IReadOnlyDictionary<string, PipelineRegistration>? pipelines = null,
     IReadOnlyList<Func<ExecutionHistoryRecord, Task>>? historyLoggers = null)
 {
-    private static readonly IReadOnlyDictionary<string, PipelineRegistration> BuiltIns =
-        new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal)
-        {
-            [AdGuardRewritesPipeline.Name] = new("adguard",
-                inputs => AdGuardRewritesPipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
-            [MetricsServicePipeline.Name] = new("metrics",
-                inputs => MetricsServicePipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
-            [PelicanUpdatePipeline.Name] = new("pelican",
-                inputs => PelicanUpdatePipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema),
-            [SharePointSessionPipeline.Name] = new("sharepoint",
-                inputs => SharePointSessionPipeline.BuildFromInputs(new PipelineInputs(inputs)), HomelabInputs.Schema)
-        };
-
     private readonly SolutionLoader _loader = new();
 
     public int List(SolutionOptions settings)
@@ -216,6 +199,7 @@ internal sealed class CommandRuntime(
 
             var solutionPath = CliContextResolver.ResolveSolution(settings.Solution, Directory.GetCurrentDirectory());
             solutionDirectory = Directory.Exists(solutionPath) ? solutionPath : Path.GetDirectoryName(solutionPath);
+            using var templateScope = new LiquidTemplate.SolutionScope(solutionDirectory!);
             var solution = _loader.Load(solutionPath);
             if (settings is CheckOptions { All: true })
             {
@@ -248,8 +232,7 @@ internal sealed class CommandRuntime(
             var registry = PipelineFactories(solution);
             pipelineName ??= registry.Count == 1 ? registry.Keys.Single() : ResolvePipeline();
 
-            string ResolvePipeline() => CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline,
-                useHomelabAliases: pipelines is null);
+            string ResolvePipeline() => CliContextResolver.ResolvePipeline(settings.PipelineArgument, settings.Pipeline);
 
             if (!registry.TryGetValue(pipelineName, out var registration))
                 throw CliContextResolver.Unknown("PIPELINE_UNKNOWN", "pipeline", pipelineName, registry.Keys, solutionPath);
@@ -391,7 +374,7 @@ internal sealed class CommandRuntime(
         if (registry.Count == 0)
             throw new CliDiagnosticException(new Diagnostic("CHECK_ALL_NO_PIPELINES", DiagnosticSeverity.Error,
                 "The solution does not contain any registered pipelines.", solutionPath,
-                Suggestion: "Add a pipeline project or register a pipeline."));
+                Suggestion: "Register a pipeline with AddPipeline in the solution host."));
 
         var entries = new List<CheckAllEntry>();
         foreach (var (name, registration) in registry.OrderBy(entry => entry.Key, StringComparer.Ordinal))
@@ -430,21 +413,9 @@ internal sealed class CommandRuntime(
     {
         if (registration.Project is { } project)
             environment = environment.ProjectConfigs.GetValueOrDefault(project) ?? environment;
-        if (registration.Schema is { } schema)
-        {
-            var validated = PipelineChecker.ValidateInputs(environment, schema);
-            if (!validated.IsValid)
-            {
-                diagnostics = validated.Diagnostics;
-                return null;
-            }
-        }
-
         try
         {
             var pipeline = registration.Build(environment.Inputs);
-            if (registration.Schema is { } registeredSchema)
-                pipeline = pipeline with { Inputs = registeredSchema };
             diagnostics = [];
             return new EngineRequest(pipeline, environment) { TargetFilter = targetFilter };
         }
@@ -453,9 +424,9 @@ internal sealed class CommandRuntime(
             diagnostics = [PipelineChecker.InvalidInput(environment, exception.Input, exception.Message)];
             return null;
         }
-        catch (JinjaTemplate.VariablesException exception)
+        catch (PipelineFailureException exception)
         {
-            diagnostics = [new Diagnostic(JinjaTemplate.VariablesException.Code, DiagnosticSeverity.Error, exception.Message)];
+            diagnostics = [new Diagnostic(exception.Code, DiagnosticSeverity.Error, exception.Message, Suggestion: exception.Suggestion)];
             return null;
         }
     }
@@ -465,36 +436,15 @@ internal sealed class CommandRuntime(
         if (pipelines is not null)
             return pipelines;
 
-        var result = new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal);
-        foreach (var project in _loader.ProjectEntries(solution))
+        if (_loader.ProjectEntries(solution).FirstOrDefault() is { } project)
         {
-            if (!File.Exists(project.FullPath))
-                throw ProjectError("PROJECT_MISSING", $"Pipeline project '{project.Declared}' does not exist.");
-            if (!Path.GetExtension(project.FullPath).Equals(".csproj", StringComparison.OrdinalIgnoreCase) ||
-                !DeclaresHomelabRegistry(project.FullPath))
-                throw ProjectError("PROJECT_UNSUPPORTED", $"Pipeline project '{project.Declared}' has no supported Gantry registry.");
-
-            foreach (var (name, registration) in BuiltIns)
-                result.TryAdd(name, registration);
-
-            CliDiagnosticException ProjectError(string code, string message) =>
-                new(new Diagnostic(code, DiagnosticSeverity.Error, message, project.Manifest, project.Line));
+            var (code, message) = File.Exists(project.FullPath)
+                ? ("PROJECT_UNSUPPORTED", $"Pipeline project '{project.Declared}' requires a solution host that registers pipelines.")
+                : ("PROJECT_MISSING", $"Pipeline project '{project.Declared}' does not exist.");
+            throw new CliDiagnosticException(new Diagnostic(code, DiagnosticSeverity.Error, message, project.Manifest, project.Line));
         }
-        return result;
-    }
 
-    internal static bool DeclaresHomelabRegistry(string projectPath)
-    {
-        try
-        {
-            var project = XDocument.Load(projectPath).Root;
-            return project?.Name == "Project" &&
-                project.Elements("PropertyGroup").Elements("GantryPipelineRegistry").Any(entry => entry.Value == "homelab");
-        }
-        catch (Exception exception) when (exception is XmlException or IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        return new Dictionary<string, PipelineRegistration>(StringComparer.Ordinal);
     }
 
     private sealed class ExecutionProgress(IProgress<ExecutionEvent> renderer, ExecutionHistory? history) : IProgress<ExecutionEvent>

@@ -5,8 +5,10 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Gantry.Core.Abstractions;
 using Gantry.Secrets.CyberArk;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -46,7 +48,7 @@ public sealed partial class CyberArkSecretProviderTests
                     handler.ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
                         cert is not null && cert.RawData.AsSpan().SequenceEqual(serverCertificate.RawData);
                 });
-            using var lease = await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token);
+            using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token)).Lease;
             Assert.Equal("fixture", Encoding.UTF8.GetString(lease.Bytes.Span));
             await server.WaitAsync(cancellation.Token);
         }
@@ -80,14 +82,14 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = new StubHandler("""{"Content":"fixture"}""");
         using var provider = new CyberArkSecretProvider(Config([.. files.Settings]), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
-        Assert.DoesNotContain(CertificatePassphrase, error.ToString());
-        Assert.DoesNotContain("private-wrong-passphrase-fixture", error.ToString());
-        Assert.DoesNotContain(files.DirectoryPath, error.ToString());
-        Assert.DoesNotContain(files.EnvironmentName, error.ToString());
+        AssertRedacted(FailureText(error));
+        Assert.DoesNotContain(CertificatePassphrase, FailureText(error));
+        Assert.DoesNotContain("private-wrong-passphrase-fixture", FailureText(error));
+        Assert.DoesNotContain(files.DirectoryPath, FailureText(error));
+        Assert.DoesNotContain(files.EnvironmentName, FailureText(error));
         Assert.Null(handler.Uri);
     }
 
@@ -104,9 +106,9 @@ public sealed partial class CyberArkSecretProviderTests
 
         try
         {
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token));
-            AssertRedacted(error);
+            var error = AssertFailure(SecretFailureKind.Unavailable,
+            await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token));
+            AssertRedacted(FailureText(error));
             Assert.False(await server.WaitAsync(cancellation.Token));
         }
         finally
@@ -131,9 +133,9 @@ public sealed partial class CyberArkSecretProviderTests
 
         try
         {
-            var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token));
-            AssertRedacted(error);
+            var error = AssertFailure(SecretFailureKind.ProviderError,
+            await provider.ResolveAsync(PrivateKey, "latest", cancellation.Token));
+            AssertRedacted(FailureText(error));
             await server.WaitAsync(cancellation.Token);
             Assert.False(redirected.Pending());
         }
@@ -176,10 +178,10 @@ public sealed partial class CyberArkSecretProviderTests
         var resolving = provider.ResolveAsync(PrivateKey, "latest").AsTask();
         await body.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.Timeout,
             await resolving.WaitAsync(TimeSpan.FromSeconds(5)));
-        AssertRedacted(error);
-        Assert.Equal("CyberArk CCP request failed.", error.Message);
+        AssertRedacted(FailureText(error));
+        Assert.Equal("The CyberArk CCP request timed out.", error.SafeMessage);
     }
 
     [Theory]
@@ -192,7 +194,7 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = BodyHandler(body, declareLength ? bytes.Length : null);
         using var provider = new CyberArkSecretProvider(Config(), handler);
 
-        using var lease = await provider.ResolveAsync(PrivateKey, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(PrivateKey, "latest")).Lease;
 
         Assert.Equal(bytes.Length, body.BytesRead);
         Assert.Equal(ResponseLimit - 14, lease.Bytes.Length);
@@ -209,10 +211,10 @@ public sealed partial class CyberArkSecretProviderTests
         var handler = BodyHandler(body, declareLength ? bytes.Length : null);
         using var provider = new CyberArkSecretProvider(Config(), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var error = AssertFailure(SecretFailureKind.ProviderError,
             await provider.ResolveAsync(PrivateKey, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
         Assert.Equal(declareLength ? 0 : ResponseLimit + 1, body.BytesRead);
     }
 

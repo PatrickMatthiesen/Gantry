@@ -1,4 +1,5 @@
 using System.Reflection;
+using Gantry.Host;
 using Spectre.Console.Cli;
 
 namespace Gantry.Cli;
@@ -32,7 +33,8 @@ internal static class DiscoveryCompletion
         new("plan", typeof(PlanOptions)),
         new("schema", typeof(DiscoverySchemaOptions), () => [.. DiscoverySchemas.Names]),
         new("show", typeof(ShowOptions)),
-        new("templates", typeof(TemplatesOptions)),
+        new("templates", typeof(TemplatesOptions), () => ["update"]),
+        new("templates update", typeof(TemplatesOptions)),
         new("update", null)
     ];
 
@@ -77,8 +79,8 @@ internal static class DiscoveryCompletion
             if (( COMP_CWORD <= 1 )); then
                 candidates='{{root}} --help --version -h -v'
             else
-                if [[ $command == add && $COMP_CWORD -gt 2 && ${COMP_WORDS[2]} != -* ]]; then
-                    command="add ${COMP_WORDS[2]}"
+                if [[ ( $command == add || $command == templates ) && $COMP_CWORD -gt 2 && ${COMP_WORDS[2]} != -* ]]; then
+                    command="$command ${COMP_WORDS[2]}"
                     start=3
                 fi
                 previous="${COMP_WORDS[COMP_CWORD-1]}"
@@ -108,8 +110,8 @@ internal static class DiscoveryCompletion
             if (( CURRENT <= 2 )); then
                 candidates='{{root}} --help --version -h -v'
             else
-                if [[ $command == add && $CURRENT -gt 3 && ${words[3]} != -* ]]; then
-                    command="add ${words[3]}"
+                if [[ ( $command == add || $command == templates ) && $CURRENT -gt 3 && ${words[3]} != -* ]]; then
+                    command="$command ${words[3]}"
                     start=4
                 fi
                 previous="${words[CURRENT-1]}"
@@ -139,8 +141,8 @@ internal static class DiscoveryCompletion
             "    set -l words (commandline -opc)",
             "    set -l path $words[2]",
             "    set -l start 3",
-            "    if test \"$path\" = add; and set -q words[3]; and not string match -q -- '-*' $words[3]",
-            "        set path \"add $words[3]\"",
+            "    if contains -- \"$path\" add templates; and set -q words[3]; and not string match -q -- '-*' $words[3]",
+            "        set path \"$path $words[3]\"",
             "        set start 4",
             "    end",
             "    test \"$path\" = \"$argv[1]\"; or return 1",
@@ -192,8 +194,8 @@ internal static class DiscoveryCompletion
                 } else {
                     $command = $words[1]
                     $start = 2
-                    if ($command -eq 'add' -and $words.Count -gt 2 -and $words[2] -notlike '-*') {
-                        $command = "add $($words[2])"
+                    if ($command -in @('add', 'templates') -and $words.Count -gt 2 -and $words[2] -notlike '-*') {
+                        $command = "$command $($words[2])"
                         $start = 3
                     }
                     if (!$commands.ContainsKey($command) -or

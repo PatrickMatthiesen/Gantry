@@ -26,21 +26,6 @@ public sealed class LinuxConfigurationTests
     private const string Validator = "visudo -cf \"$GANTRY_VALIDATION_PATH\"";
 
     [Fact]
-    public void AuthorizedKeysRetainsOriginalSignature()
-    {
-        var method = typeof(LinuxConfigurationExtensions).GetMethod(nameof(LinuxConfigurationExtensions.EnsureAuthorizedKeys),
-            [typeof(StepBuilder), typeof(string), typeof(string), typeof(string), typeof(IEnumerable<string>),
-                typeof(LinuxResourceState), typeof(string)]);
-        Assert.NotNull(method);
-        Assert.Equal(typeof(ValueRef<ChangeResult>), method.ReturnType);
-        Assert.All(method.GetParameters(), parameter => Assert.False(parameter.IsOptional));
-
-        var builder = new PipelineBuilder("Original signature");
-        builder.EnsureAuthorizedKeys("alice", "alice", Home, [Key], LinuxResourceState.Present, "Keys");
-        Assert.IsType<WriteFileNode>(builder.Build().Body[1]);
-    }
-
-    [Fact]
     public async Task AuthorizedKeysCreatesExactFileAndRepairsDrift()
     {
         var fixture = Fixture();
@@ -284,9 +269,7 @@ public sealed class LinuxConfigurationTests
     [Theory]
     [InlineData("keys", KeysPath)]
     [InlineData("keys-non-exclusive", KeysPath)]
-    [InlineData("sudoers", SudoersPath)]
-    [InlineData("cron", CronPath)]
-    public async Task AbsentProbesAndRemovesOnlyManagedFile(string resource, string path)
+    public async Task AbsentAuthorizedKeysProbesAndRemovesOnlyManagedFile(string resource, string path)
     {
         var pipeline = Absent(resource);
         var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
@@ -321,6 +304,26 @@ public sealed class LinuxConfigurationTests
     }
 
     [Theory]
+    [InlineData("sudoers", SudoersPath)]
+    [InlineData("cron", CronPath)]
+    public async Task AbsentDropInUsesFileDeletion(string resource, string path)
+    {
+        var fixture = Fixture();
+        var target = fixture.Target("linux").WithFile(path, "old").WithFile(path + ".unmanaged", "keep");
+        var pipeline = Absent(resource);
+        var delete = Assert.IsType<DeleteFileNode>(Assert.Single(pipeline.Body));
+        Assert.Equal(path, delete.Path.Linux);
+        Assert.False(delete.Path.HasWindows);
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Remove");
+        target.AssertFile(path, "old");
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertChanged("linux", "Remove");
+        target.AssertFileMissing(path);
+        target.AssertFile(path + ".unmanaged", "keep");
+        (await fixture.ApplyAsync(pipeline)).AssertSucceeded().AssertStep("linux", "Remove", StepOutcome.Unchanged);
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(45)]
     [InlineData(127)]
@@ -339,7 +342,7 @@ public sealed class LinuxConfigurationTests
     [Fact]
     public async Task AbsentWhenFileDisappearsBeforeRemovalReportsUnchanged()
     {
-        var pipeline = Absent("cron");
+        var pipeline = Absent("keys");
         var node = Assert.IsAssignableFrom<ReconcileNode>(Assert.Single(pipeline.Body));
         var fixture = Fixture();
         fixture.Target("linux")

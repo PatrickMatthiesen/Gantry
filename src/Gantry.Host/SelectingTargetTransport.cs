@@ -1,7 +1,7 @@
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal sealed class TargetTransportRegistration(Func<TargetHost, ITargetTransport?> selector, string? protocol = null)
 {

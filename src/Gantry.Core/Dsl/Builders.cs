@@ -35,8 +35,8 @@ public sealed class SessionBuilder : StepBuilder
     public ValueRef<CommandResult> Exec(
         string script,
         IReadOnlyDictionary<string, string>? env = null,
-        string? name = null) =>
-        ExecWrite(new ShellCommand(script, env), name);
+        string? name = null, bool redacted = false) =>
+        ExecWrite(new ShellCommand(script, env), name, redacted);
 }
 
 public sealed class PlatformSelector

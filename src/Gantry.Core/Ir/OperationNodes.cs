@@ -108,6 +108,8 @@ public abstract record ReconcileNode(
     public string? PlanDetails { get; internal init; }
     /// <summary>Static, public declaration details for offline inspection.</summary>
     public IReadOnlyDictionary<string, string>? InspectionDetails { get; internal init; }
+    /// <summary>Limits filesystem invalidation. Null conservatively defers after any prior mutation.</summary>
+    public ReconcileProbeScope? ProbeScope { get; init; }
     public abstract bool HasDecide { get; }
     public abstract bool HasApply { get; }
     public abstract ReconcilePlan<object?> Evaluate(CommandResult probe, IValueReader values);
@@ -189,6 +191,11 @@ public sealed record TransformFileNode(
     public bool Backup { get; init; }
 }
 
+public sealed record DeleteFileNode(
+    string Name,
+    PlatformProfile<string> Path,
+    ValueRef<ChangeResult> Output) : IrNode(Name);
+
 public sealed record EnsureDirectoryNode(
     string Name,
     PlatformProfile<string> Path,
@@ -247,4 +254,7 @@ public sealed record ArtifactInstallNode(
 public sealed record ExecWriteNode(
     string Name,
     PlatformProfile<ShellCommand> Command,
-    ValueRef<CommandResult> Output) : IrNode(Name);
+    ValueRef<CommandResult> Output) : IrNode(Name)
+{
+    public bool Redacted { get; init; }
+}

@@ -15,7 +15,7 @@ public sealed class CliLauncherTests
         using var consumer = new Consumer();
         consumer.WriteEnvironment("offline");
         File.WriteAllText(consumer.ProgramPath, """
-            using Gantry.Engine.Testing;
+            using Gantry.Testing;
             using Gantry.Host;
 
             return await GantryHost.CreateBuilder(args)
@@ -505,7 +505,7 @@ public sealed class CliLauncherTests
         File.Copy(consumer.ProjectPath, Path.Combine(consumer.Root, "Other.csproj"));
         File.WriteAllText(consumer.ManifestPath, """
             name: external
-            pipelineProjects: [Consumer.csproj, Other.csproj]
+            projects: [Consumer.csproj, Other.csproj]
             """);
 
         var result = await consumer.RunAsync(["list"]);
@@ -565,13 +565,16 @@ public sealed class CliLauncherTests
             _workingDirectory = Directory.CreateDirectory(Path.Combine(Root, "nested dir")).FullName;
             Directory.CreateDirectory(Path.GetDirectoryName(ProgramPath)!);
             var host = Path.Combine(FindRepoRoot(), "src", "Gantry.Host", "Gantry.Host.csproj");
+            var testing = Path.Combine(FindRepoRoot(), "src", "Gantry.Testing", "Gantry.Testing.csproj");
             new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
                 new XElement("PropertyGroup",
                     new XElement("OutputType", "Exe"),
                     new XElement("TargetFramework", "net11.0"),
                     new XElement("ImplicitUsings", "enable"),
                     new XElement("Nullable", "enable")),
-                new XElement("ItemGroup", new XElement("ProjectReference", new XAttribute("Include", host))),
+                new XElement("ItemGroup",
+                    new XElement("ProjectReference", new XAttribute("Include", host)),
+                    new XElement("ProjectReference", new XAttribute("Include", testing))),
                 new XElement("Target", new XAttribute("Name", "RecordLauncherBuild"), new XAttribute("BeforeTargets", "Build"),
                     new XElement("WriteLinesToFile", new XAttribute("File", "$(MSBuildProjectDirectory)/obj/builds.log"),
                         new XAttribute("Lines", "build")))).Save(ProjectPath);
@@ -617,7 +620,7 @@ public sealed class CliLauncherTests
         public void WriteApplyProgram(string name) => File.WriteAllText(ProgramPath, $$"""
             using Gantry.Core.Dsl;
             using Gantry.Core.Ir;
-            using Gantry.Engine.Testing;
+            using Gantry.Testing;
             using Gantry.Host;
 
             var marker = {{JsonSerializer.Serialize(ApplyMarker)}};
@@ -657,6 +660,9 @@ public sealed class CliLauncherTests
     {
         var launcher = Path.GetFullPath("gantry.dll", AppContext.BaseDirectory);
         Assert.True(File.Exists(launcher), $"Could not find {launcher}.");
+        // Never let a relocated test binary fall back to the release download.
+        if (args is ["add", "template", ..] || args.Contains("--template"))
+            Assert.NotNull(Gantry.Cli.TemplateBundle.FindSourceDirectory(AppContext.BaseDirectory));
         var start = new ProcessStartInfo(Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet")
         {
             WorkingDirectory = workingDirectory,

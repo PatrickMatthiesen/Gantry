@@ -1,9 +1,8 @@
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Engine;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal sealed record ResolvedEnvironment(EnvironmentConfig Environment, string Reason);
 
@@ -33,23 +32,12 @@ internal static class CliContextResolver
         return null;
     }
 
-    public static string ResolvePipeline(string? positional, string? option, bool useHomelabAliases = true)
+    public static string ResolvePipeline(string? positional, string? option)
     {
-        var argument = useHomelabAliases ? CanonicalName(positional) : positional;
-        var named = useHomelabAliases ? CanonicalName(option) : option;
-        if (argument is not null && named is not null && argument != named)
+        if (positional is not null && option is not null && positional != option)
             throw Error("PIPELINE_CONFLICT", "The pipeline argument and --pipeline select different pipelines.");
 
-        return named ?? argument ?? throw Error("PIPELINE_REQUIRED", "Specify a pipeline argument or pass --pipeline <name>.");
-
-        static string? CanonicalName(string? name) => name switch
-        {
-            "adguardRewrites" => AdGuardRewritesPipeline.Name,
-            "metricsService" => MetricsServicePipeline.Name,
-            "pelicanUpdate" => PelicanUpdatePipeline.Name,
-            "sharePointSession" => SharePointSessionPipeline.Name,
-            _ => name
-        };
+        return option ?? positional ?? throw Error("PIPELINE_REQUIRED", "Specify a pipeline argument or pass --pipeline <name>.");
     }
 
     public static ResolvedEnvironment ResolveEnvironment(SolutionManifest solution, string solutionPath,

@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
+using Gantry.Host;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -132,11 +133,14 @@ internal sealed class DiscoveryRuntime(IAnsiConsole console, TextWriter output)
             new { Name = "ssh", Package = "Gantry.Transport.Ssh", Platforms = platforms, Default = true },
             new { Name = "winrm", Package = "Gantry.Transport.WinRm", Platforms = new[] { "windows" }, Default = false }
         };
-        var secretProviders = new[] { "env", "file", "azureKeyVault" };
+        var optionalProviders = DiscoveryCatalog.Modules
+            .Where(module => module.Package.StartsWith("Gantry.Secrets.", StringComparison.Ordinal))
+            .ToDictionary(module => module.Id, module => module.Package);
+        string[] secretProviders = ["env", "file", .. optionalProviders.Keys];
         if (json)
             return Write("capabilities", new
             {
-                platforms, phases, transports, secretProviders,
+                platforms, phases, transports, secretProviders, optionalProviders,
                 configurationSchemas = DiscoverySchemas.Names,
                 completionShells = DiscoveryCompletion.Shells,
                 pipelineEventSchemaVersion = JsonEventRenderer.SchemaVersion,
@@ -148,7 +152,9 @@ internal sealed class DiscoveryRuntime(IAnsiConsole console, TextWriter output)
         foreach (var transport in transports)
             console.WriteLine($"  {transport.Name} ({transport.Package}, {string.Join(", ", transport.Platforms)}, " +
                 (transport.Default ? "default)" : "custom host registration)"));
-        console.WriteLine($"Built-in secret providers include {string.Join(", ", secretProviders)}.");
+        console.WriteLine("Built-in secret providers are env and file.");
+        foreach (var (kind, package) in optionalProviders)
+            console.WriteLine($"  {kind} ({package}, custom host registration)");
         console.WriteLine($"Configuration schemas cover {string.Join(", ", DiscoverySchemas.Names)}.");
         console.WriteLine($"Shell completion supports {string.Join(", ", DiscoveryCompletion.Shells)}.");
         return 0;

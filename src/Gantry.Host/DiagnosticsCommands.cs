@@ -5,7 +5,7 @@ using Gantry.Core.Model;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal static class DiagnosticsCommands
 {

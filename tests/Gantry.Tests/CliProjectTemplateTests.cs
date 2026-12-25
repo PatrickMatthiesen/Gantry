@@ -26,6 +26,14 @@ public sealed class CliProjectTemplateTests
         var text = await RunFromAsync(solution.Parent, ["templates"]);
         Assert.Equal(0, text.ExitCode);
         Assert.Contains("nginx (csharp)", text.Output);
+        var help = await RunFromAsync(solution.Parent, ["templates", "--help"]);
+        Assert.Equal(0, help.ExitCode);
+        Assert.Contains("update", help.Output);
+
+        var invalidUpdate = await RunFromAsync(solution.Parent, ["templates", "update", "--invalid-option", "--json"]);
+        Assert.Equal(1, invalidUpdate.ExitCode);
+        using var error = JsonDocument.Parse(invalidUpdate.Output);
+        Assert.Equal("templates update", error.RootElement.GetProperty("command").GetString());
         Assert.False(Directory.Exists(solution.Root));
     }
 
@@ -51,6 +59,15 @@ public sealed class CliProjectTemplateTests
         foreach (var package in new[] { "Gantry.Modules.Apt", "Gantry.Modules.Docker", "Gantry.Modules.Linux" })
             Assert.Single(File.ReadLines(solution.Host), line => line == $"#:package {package}@{version}");
         Assert.Contains("defaultElevate: false", File.ReadLines(solution.PathFor("environments/dev.yaml")));
+        foreach (var name in new[] { "backups", "docker", "monitoring", "nginx" })
+        {
+            foreach (var file in new[] { "pipeline.cs", "config.yaml" })
+            {
+                var source = Path.Combine(FindRepoRoot(), "templates", name, file);
+                Assert.Equal(File.ReadAllText(source).ReplaceLineEndings(),
+                    File.ReadAllText(solution.PathFor($"projects/{name}/{file}")));
+            }
+        }
 
         solution.UseLocalProjects();
         using var list = await RunJsonAsync(solution.Root, "list");
@@ -101,7 +118,7 @@ public sealed class CliProjectTemplateTests
 
         var error = await RunErrorAsync(solution.Root, "init", "--force");
 
-        Assert.Contains("external/billing.csproj", error);
+        Assert.Contains(projectList == "projects" ? "external/billing.csproj" : "Unknown YAML field", error);
         AssertSnapshot(solution, before);
     }
 
@@ -167,7 +184,7 @@ public sealed class CliProjectTemplateTests
 
     [Theory]
     [InlineData("")]
-    [InlineData("pipelineProjects: # keep list\r\n  - example # keep entry\r\n")]
+    [InlineData("projects: # keep list\r\n  - example # keep entry\r\n")]
     public async Task AddPreservesManifestAndPinnedDependency(string projectList)
     {
         using var solution = new TemplateSolution();

@@ -4,7 +4,7 @@ using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Host;
 using Gantry.Secrets.Passbolt;
 using Spectre.Console;
@@ -55,7 +55,8 @@ public sealed class PassboltHostTests
         Assert.True(File.Exists(cli.InvocationPath));
         Assert.False(staged);
         Assert.Equal("existing"u8.ToArray(), Assert.Single(target.Files).Value);
-        AssertDiagnosticCode(apply.Output, "STEP_FAILED");
+        AssertDiagnosticCode(apply.Output, "SECRET_PROVIDER_ERROR");
+        Assert.Contains("Check the resource UUID, access, and controller key configuration.", apply.Output);
         AssertReportRedacted(apply.Output);
     }
 

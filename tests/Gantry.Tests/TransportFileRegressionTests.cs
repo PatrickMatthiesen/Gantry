@@ -5,6 +5,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Transport.Ssh;
+using Gantry.Transport.Shared;
 using Xunit;
 
 namespace Gantry.Tests;

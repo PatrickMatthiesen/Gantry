@@ -1,8 +1,10 @@
 using System.Net;
 using System.Text;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Secrets.OpenBao;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -33,7 +35,7 @@ public sealed partial class OpenBaoSecretProviderTests
         });
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        using var lease = await provider.ResolveAsync("apps/créd?&#pass", version);
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("apps/créd?&#pass", version)).Lease;
 
         Assert.Equal("ops", provider.Id);
         Assert.Equal("tést\n😀", Encoding.UTF8.GetString(lease.Bytes.Span));
@@ -45,11 +47,11 @@ public sealed partial class OpenBaoSecretProviderTests
     }
 
     [Theory]
-    [InlineData(HttpStatusCode.Unauthorized, typeof(UnauthorizedAccessException))]
-    [InlineData(HttpStatusCode.Forbidden, typeof(UnauthorizedAccessException))]
-    [InlineData(HttpStatusCode.TemporaryRedirect, typeof(InvalidOperationException))]
-    [InlineData(HttpStatusCode.InternalServerError, typeof(InvalidOperationException))]
-    public async Task HttpFailureIsRedactedAndDoesNotTriggerAnotherRequest(HttpStatusCode status, Type exceptionType)
+    [InlineData(HttpStatusCode.Unauthorized, SecretFailureKind.AccessDenied)]
+    [InlineData(HttpStatusCode.Forbidden, SecretFailureKind.AccessDenied)]
+    [InlineData(HttpStatusCode.TemporaryRedirect, SecretFailureKind.ProviderError)]
+    [InlineData(HttpStatusCode.InternalServerError, SecretFailureKind.Unavailable)]
+    public async Task HttpFailureIsRedactedAndDoesNotTriggerAnotherRequest(HttpStatusCode status, SecretFailureKind kind)
     {
         using var token = new TokenEnvironment();
         using var handler = new StubHandler((_, _) =>
@@ -60,9 +62,9 @@ public sealed partial class OpenBaoSecretProviderTests
         });
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync(exceptionType, async () => await provider.ResolveAsync(Key, "latest"));
+        var error = AssertFailure(kind, await provider.ResolveAsync(Key, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
         Assert.Equal(1, handler.Requests);
     }
 
@@ -77,9 +79,9 @@ public sealed partial class OpenBaoSecretProviderTests
         using var handler = new StubHandler(body, status);
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<KeyNotFoundException>(async () => await provider.ResolveAsync(Key, "17"));
+        var error = AssertFailure(SecretFailureKind.NotFound, await provider.ResolveAsync(Key, "17"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
@@ -95,9 +97,9 @@ public sealed partial class OpenBaoSecretProviderTests
         using var handler = new StubHandler(body);
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await provider.ResolveAsync(Key, version));
+        var error = AssertFailure(SecretFailureKind.ProviderError, await provider.ResolveAsync(Key, version));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Fact]
@@ -109,9 +111,9 @@ public sealed partial class OpenBaoSecretProviderTests
             new IOException(Secret)));
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await provider.ResolveAsync(Key, "latest"));
+        var error = AssertFailure(SecretFailureKind.Unavailable, await provider.ResolveAsync(Key, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
@@ -152,11 +154,11 @@ public sealed partial class OpenBaoSecretProviderTests
         }));
         var provider = new OpenBaoSecretProvider(Config(token, ("timeoutSeconds", 1L)), handler);
 
-        var error = await Assert.ThrowsAsync<TimeoutException>(async () =>
+        var error = AssertFailure(SecretFailureKind.Timeout,
             await provider.ResolveAsync(Key, "latest").AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
 
         Assert.True(entered.Task.IsCompletedSuccessfully);
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Theory]
@@ -176,9 +178,9 @@ public sealed partial class OpenBaoSecretProviderTests
         });
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await provider.ResolveAsync(Key, "latest"));
+        var error = AssertFailure(SecretFailureKind.ProviderError, await provider.ResolveAsync(Key, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
     }
 
     [Fact]
@@ -191,7 +193,7 @@ public sealed partial class OpenBaoSecretProviderTests
         }));
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        using var lease = await provider.ResolveAsync(Key, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(Key, "latest")).Lease;
 
         Assert.Equal(Secret, Encoding.UTF8.GetString(lease.Bytes.Span));
     }
@@ -232,9 +234,9 @@ public sealed partial class OpenBaoSecretProviderTests
         using var handler = new StubHandler(Body);
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<ArgumentException>(async () => await provider.ResolveAsync(key, version));
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync(key, version));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
         Assert.Equal(0, handler.Requests);
     }
 
@@ -247,9 +249,9 @@ public sealed partial class OpenBaoSecretProviderTests
         using var handler = new StubHandler(Body);
         var provider = new OpenBaoSecretProvider(Config(token), handler);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(async () => await provider.ResolveAsync(Key, "latest"));
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync(Key, "latest"));
 
-        AssertRedacted(error);
+        AssertRedacted(FailureText(error));
         Assert.Equal(0, handler.Requests);
     }
 

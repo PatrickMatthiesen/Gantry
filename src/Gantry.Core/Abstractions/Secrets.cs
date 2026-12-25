@@ -7,12 +7,43 @@ public interface ISecretProvider
 {
     string Id { get; }
 
-    ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default);
+    ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default);
 }
 
 public interface ISecretResolver
 {
-    ValueTask<SecretLease> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default);
+    ValueTask<SecretResolveResult> ResolveAsync(SecretRef reference, CancellationToken cancellationToken = default);
+}
+
+public abstract class SecretResolveResult
+{
+    private SecretResolveResult() { }
+
+    /// <summary>The caller owns the lease and must dispose it after use.</summary>
+    public sealed class Ok(SecretLease lease) : SecretResolveResult
+    {
+        public SecretLease Lease { get; } = lease ?? throw new ArgumentNullException(nameof(lease));
+    }
+
+    /// <summary>All text must be safe to display in diagnostics and execution history.</summary>
+    public sealed class Failure(SecretFailureKind kind, string code, string safeMessage, string? suggestion = null)
+        : SecretResolveResult
+    {
+        public SecretFailureKind Kind { get; } = kind;
+        public string Code { get; } = code;
+        public string SafeMessage { get; } = safeMessage;
+        public string? Suggestion { get; } = suggestion;
+    }
+}
+
+public enum SecretFailureKind
+{
+    NotFound,
+    AccessDenied,
+    Timeout,
+    Unavailable,
+    InvalidConfiguration,
+    ProviderError
 }
 
 public sealed class SecretLease : IDisposable
@@ -20,11 +51,15 @@ public sealed class SecretLease : IDisposable
     private byte[]? _ownedBytes;
 
     /// <summary>Takes ownership of the buffer. Use it only through the lease after construction.</summary>
-    public SecretLease(byte[] ownedBytes)
+    public SecretLease(byte[] ownedBytes, string? versionId = null)
     {
         ArgumentNullException.ThrowIfNull(ownedBytes);
         _ownedBytes = ownedBytes;
+        VersionId = versionId;
     }
+
+    /// <summary>The concrete version, when supplied by the provider.</summary>
+    public string? VersionId { get; }
 
     /// <summary>Valid until disposal. Dispose after all consumers have finished reading.</summary>
     public ReadOnlyMemory<byte> Bytes => (_ownedBytes ?? throw new ObjectDisposedException(nameof(SecretLease))).AsMemory();

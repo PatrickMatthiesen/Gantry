@@ -4,7 +4,7 @@ using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Secrets;
 using Xunit;
 

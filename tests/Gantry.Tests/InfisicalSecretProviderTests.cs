@@ -2,9 +2,11 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
 using Gantry.Secrets.Infisical;
 using Xunit;
+using static Gantry.Tests.SecretResultAssertions;
 
 namespace Gantry.Tests;
 
@@ -53,7 +55,7 @@ public sealed partial class InfisicalSecretProviderTests
             }, TimeProvider.System);
 
         Assert.Empty(envReads);
-        using var lease = await provider.ResolveAsync("project%26id/prod/parent/Team%20A/KEY%23%25", "004");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("project%26id/prod/parent/Team%20A/KEY%23%25", "004")).Lease;
         var bytes = lease.Bytes;
         Assert.Equal("héllo\n😀\"", Encoding.UTF8.GetString(bytes.Span));
         lease.Dispose();
@@ -81,11 +83,11 @@ public sealed partial class InfisicalSecretProviderTests
         }));
         var provider = CreateProvider(client, clock: clock);
 
-        using var first = await provider.ResolveAsync("project/prod/NAME", "latest");
+        using var first = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("project/prod/NAME", "latest")).Lease;
         clock.Advance(TimeSpan.FromSeconds(8));
-        using var second = await provider.ResolveAsync("project/prod/NAME", "latest");
+        using var second = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("project/prod/NAME", "latest")).Lease;
         clock.Advance(TimeSpan.FromSeconds(3));
-        using var third = await provider.ResolveAsync("project/prod/NAME", "latest");
+        using var third = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync("project/prod/NAME", "latest")).Lease;
 
         Assert.Equal(["token-1", "token-1", "token-2"], tokens);
         Assert.Empty(third.Bytes.ToArray());
@@ -111,13 +113,13 @@ public sealed partial class InfisicalSecretProviderTests
 
         if (acceptRefreshedToken)
         {
-            using var lease = await provider.ResolveAsync(Lookup, "latest");
+            using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(Lookup, "latest")).Lease;
             Assert.Equal("new"u8.ToArray(), lease.Bytes.ToArray());
         }
         else
         {
-            var error = await Assert.ThrowsAsync<UnauthorizedAccessException>(() =>
-                provider.ResolveAsync(Lookup, "latest").AsTask());
+            var error = AssertFailure(SecretFailureKind.AccessDenied,
+            await provider.ResolveAsync(Lookup, "latest"));
             AssertSafeError(error, "Infisical secret access was denied.");
         }
         Assert.Equal(["token-1", "token-2"], tokens);
@@ -148,20 +150,20 @@ public sealed partial class InfisicalSecretProviderTests
         var secondLookup = provider.ResolveAsync(Lookup, "latest").AsTask();
         release.SetResult();
 
-        using var first = await firstLookup;
-        using var second = await secondLookup;
+        using var first = Assert.IsType<SecretResolveResult.Ok>(await firstLookup).Lease;
+        using var second = Assert.IsType<SecretResolveResult.Ok>(await secondLookup).Lease;
         Assert.Equal([Token, Token], tokens);
         Assert.Equal(3, handler.RequestCount);
     }
 
     [Theory]
-    [InlineData(true, HttpStatusCode.Forbidden, "Infisical Universal Auth was denied.", typeof(UnauthorizedAccessException), 1)]
-    [InlineData(false, HttpStatusCode.Forbidden, "Infisical secret access was denied.", typeof(UnauthorizedAccessException), 2)]
-    [InlineData(false, HttpStatusCode.NotFound, "The Infisical secret is missing.", typeof(KeyNotFoundException), 2)]
-    [InlineData(true, HttpStatusCode.TemporaryRedirect, "Infisical Universal Auth failed.", typeof(InvalidOperationException), 1)]
-    [InlineData(false, HttpStatusCode.TemporaryRedirect, "Infisical secret lookup failed.", typeof(InvalidOperationException), 2)]
+    [InlineData(true, HttpStatusCode.Forbidden, "Infisical Universal Auth was denied.", SecretFailureKind.AccessDenied, 1)]
+    [InlineData(false, HttpStatusCode.Forbidden, "Infisical secret access was denied.", SecretFailureKind.AccessDenied, 2)]
+    [InlineData(false, HttpStatusCode.NotFound, "The Infisical secret is missing.", SecretFailureKind.NotFound, 2)]
+    [InlineData(true, HttpStatusCode.TemporaryRedirect, "Infisical Universal Auth failed.", SecretFailureKind.ProviderError, 1)]
+    [InlineData(false, HttpStatusCode.TemporaryRedirect, "Infisical secret lookup failed.", SecretFailureKind.ProviderError, 2)]
     public async Task RejectsDeniedMissingAndRedirectResponsesWithoutReadingTheirBodies(bool duringLogin, HttpStatusCode status,
-        string message, Type exceptionType, int requests)
+        string message, SecretFailureKind kind, int requests)
     {
         using var faultBody = new WaitingStream();
         var handler = new FakeHandler((request, _) =>
@@ -179,7 +181,7 @@ public sealed partial class InfisicalSecretProviderTests
         using var client = CreateClient(handler);
         var provider = CreateProvider(client);
 
-        var error = await Assert.ThrowsAsync(exceptionType, () => provider.ResolveAsync(Lookup, "latest").AsTask());
+        var error = AssertFailure(kind, await provider.ResolveAsync(Lookup, "latest"));
         AssertSafeError(error, message);
         Assert.Equal(requests, handler.RequestCount);
         Assert.False(faultBody.ReadStarted.Task.IsCompleted);
@@ -215,7 +217,7 @@ public sealed partial class InfisicalSecretProviderTests
             new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(body) })));
         var provider = CreateProvider(client, Config(("timeoutSeconds", 0.1)));
 
-        var error = await Assert.ThrowsAsync<TimeoutException>(() => provider.ResolveAsync(Lookup, "latest").AsTask());
+        var error = AssertFailure(SecretFailureKind.Timeout, await provider.ResolveAsync(Lookup, "latest"));
 
         AssertSafeError(error, "The Infisical request timed out.");
         Assert.True(body.Disposed);
@@ -244,7 +246,7 @@ public sealed partial class InfisicalSecretProviderTests
         }));
         var provider = CreateProvider(client);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ResolveAsync(Lookup, "latest").AsTask());
+        var error = AssertFailure(SecretFailureKind.ProviderError, await provider.ResolveAsync(Lookup, "latest"));
 
         AssertSafeError(error, duringLogin ? "Infisical returned an unreadable Universal Auth response." :
             "Infisical returned an unreadable secret response.");
@@ -265,7 +267,7 @@ public sealed partial class InfisicalSecretProviderTests
             Login() : Reply(HttpStatusCode.OK, response))));
         var provider = CreateProvider(client);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ResolveAsync(Lookup, "4").AsTask());
+        var error = AssertFailure(SecretFailureKind.ProviderError, await provider.ResolveAsync(Lookup, "4"));
 
         AssertSafeError(error, "Infisical returned an unreadable secret response.");
     }
@@ -278,7 +280,7 @@ public sealed partial class InfisicalSecretProviderTests
             Login() : Reply(HttpStatusCode.OK, response))));
         var provider = CreateProvider(client);
 
-        using var lease = await provider.ResolveAsync(Lookup, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(Lookup, "latest")).Lease;
 
         Assert.Equal("value"u8.ToArray(), lease.Bytes.ToArray());
     }
@@ -291,7 +293,7 @@ public sealed partial class InfisicalSecretProviderTests
             Login() : Reply(HttpStatusCode.OK, response))));
         var provider = CreateProvider(client);
 
-        using var lease = await provider.ResolveAsync(Lookup, "latest");
+        using var lease = Assert.IsType<SecretResolveResult.Ok>(await provider.ResolveAsync(Lookup, "latest")).Lease;
 
         Assert.True(lease.Bytes.IsEmpty);
     }
@@ -313,12 +315,13 @@ public sealed partial class InfisicalSecretProviderTests
             Login() : Reply(HttpStatusCode.OK, response))));
         var provider = CreateProvider(client);
 
-        var error = await Record.ExceptionAsync(() => provider.ResolveAsync(Lookup, version).AsTask());
+        var error = AssertFailure(accessDenied ? SecretFailureKind.AccessDenied : SecretFailureKind.ProviderError,
+            await provider.ResolveAsync(Lookup, version));
 
         if (accessDenied)
-            AssertSafeError(Assert.IsType<UnauthorizedAccessException>(error), "Infisical secret access was denied.");
+            AssertSafeError(error, "Infisical secret access was denied.");
         else
-            AssertSafeError(Assert.IsType<InvalidOperationException>(error), "Infisical returned an unreadable secret response.");
+            AssertSafeError(error, "Infisical returned an unreadable secret response.");
     }
 
     [Fact]
@@ -328,7 +331,7 @@ public sealed partial class InfisicalSecretProviderTests
             throw new HttpRequestException(ResponseLiteral, new InvalidOperationException(ClientSecret + Token + Lookup))));
         var provider = CreateProvider(client);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ResolveAsync(Lookup, "latest").AsTask());
+        var error = AssertFailure(SecretFailureKind.Unavailable, await provider.ResolveAsync(Lookup, "latest"));
 
         AssertSafeError(error, "Infisical request failed.");
     }
@@ -363,7 +366,7 @@ public sealed partial class InfisicalSecretProviderTests
         using var client = CreateClient(handler);
         var provider = CreateProvider(client);
 
-        await Assert.ThrowsAsync<ArgumentException>(() => provider.ResolveAsync(key, version).AsTask());
+        AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync(key, version));
         Assert.Equal(0, handler.RequestCount);
     }
 
@@ -374,7 +377,7 @@ public sealed partial class InfisicalSecretProviderTests
         using var client = CreateClient(handler);
         var provider = new InfisicalSecretProvider(Config(), client, _ => null, TimeProvider.System);
 
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.ResolveAsync(Lookup, "latest").AsTask());
+        var error = AssertFailure(SecretFailureKind.InvalidConfiguration, await provider.ResolveAsync(Lookup, "latest"));
 
         AssertSafeError(error, "Infisical Universal Auth credentials are missing from the controller environment.");
         Assert.Equal(0, handler.RequestCount);
@@ -421,8 +424,19 @@ public sealed partial class InfisicalSecretProviderTests
     {
         Assert.Equal(expectedMessage, error.Message);
         Assert.Null(error.InnerException);
+        AssertRedacted(error.ToString());
+    }
+
+    private static void AssertSafeError(SecretResolveResult.Failure failure, string expectedMessage)
+    {
+        Assert.Equal(expectedMessage, failure.SafeMessage);
+        AssertRedacted(FailureText(failure));
+    }
+
+    private static void AssertRedacted(string diagnostic)
+    {
         foreach (var value in new[] { ClientId, ClientSecret, Token, Lookup, ResponseLiteral })
-            Assert.DoesNotContain(value, error.ToString());
+            Assert.DoesNotContain(value, diagnostic);
     }
 
     private sealed class FakeHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler

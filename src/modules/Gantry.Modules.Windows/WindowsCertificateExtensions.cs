@@ -79,10 +79,18 @@ public static class WindowsCertificateExtensions
         return s.Reconcile<bool>(
             kind: Kind,
             name: name ?? $"Ensure Windows certificate {spec.Thumbprint} in {spec.StoreLocation}\\{spec.StoreName} {(spec.Installed ? "installed" : "removed")}",
+            inspectionDetails: new Dictionary<string, string>
+            {
+                ["thumbprint"] = spec.Thumbprint,
+                ["storeName"] = spec.StoreName.ToString(),
+                ["storeLocation"] = spec.StoreLocation.ToString(),
+                ["state"] = spec.Installed ? "present" : "absent"
+            },
             probe: s.Platform.Windows(Probe(spec)),
             decide: (result, _) => Decide(spec, result),
             apply: (_, _) => Mutation(spec),
-            result: ParseMutation);
+            result: ParseMutation,
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private sealed record CertificateSpec(

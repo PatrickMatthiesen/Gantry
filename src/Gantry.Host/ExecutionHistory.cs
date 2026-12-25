@@ -1,10 +1,9 @@
 using System.Collections.Concurrent;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Model;
-using Gantry.Host;
 using Gantry.Secrets;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 internal sealed class ExecutionHistory(ExecutionPhase phase, IReadOnlyList<Func<ExecutionHistoryRecord, Task>> loggers)
 {

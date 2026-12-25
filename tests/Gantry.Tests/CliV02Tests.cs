@@ -1,15 +1,14 @@
 using System.Text.Json;
-using Gantry.Cli;
-using Gantry.Cli.Pipelines;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Core.Platform;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
 using Gantry.Host;
+using Gantry.Samples.Homelab;
 using Gantry.Secrets;
+using Gantry.Testing;
 using Spectre.Console;
 using Xunit;
 
@@ -67,7 +66,7 @@ public sealed class CliV02Tests
     {
         using var sample = new FlatSolution();
         var factory = new RecordingFactory();
-        var result = await sample.RunAsync(factory, ["check", "adguardRewrites"], discover: true);
+        var result = await sample.RunAsync(factory, ["check", AdGuardRewritesPipeline.Name], discover: true);
 
         Assert.Equal(0, result.ExitCode);
         Assert.StartsWith("env: home (default, protected)", result.Terminal);
@@ -145,7 +144,7 @@ public sealed class CliV02Tests
     {
         using var sample = new FlatSolution();
         var factory = new RecordingFactory();
-        string[] pipeline = useOption ? ["--pipeline", MetricsServicePipeline.Name] : ["metricsService"];
+        string[] pipeline = useOption ? ["--pipeline", MetricsServicePipeline.Name] : [MetricsServicePipeline.Name];
         var arguments = command == "apply" ? new[] { "--env", "home", "--yes" } : Array.Empty<string>();
         var result = await sample.RunAsync(factory,
             [command, .. pipeline, "--target", "*.home.arpa", .. arguments]);
@@ -155,6 +154,19 @@ public sealed class CliV02Tests
         Assert.Equal(MetricsServicePipeline.Name, request.Pipeline.Name);
         Assert.Equal("*.home.arpa", request.TargetFilter);
         Assert.Equal("home", request.Environment.Name);
+    }
+
+    [Fact]
+    public async Task PipelineNamesMustMatchTheirRegistration()
+    {
+        using var sample = new FlatSolution();
+        var factory = new RecordingFactory();
+
+        var result = await sample.RunAsync(factory, ["check", "metricsService", "--json"]);
+
+        Assert.Equal(1, result.ExitCode);
+        Assert.Contains("PIPELINE_UNKNOWN", result.Json);
+        Assert.Null(factory.Request);
     }
 
     [Theory]
@@ -181,7 +193,7 @@ public sealed class CliV02Tests
             _ => []
         };
 
-        var result = await sample.RunAsync(factory, [command, "adguardRewrites", .. options], variable);
+        var result = await sample.RunAsync(factory, [command, AdGuardRewritesPipeline.Name, .. options], variable);
         Assert.StartsWith($"env: home ({reason}, protected)", result.Terminal);
         Assert.Equal(succeeds ? 0 : 1, result.ExitCode);
 
@@ -213,7 +225,7 @@ public sealed class CliV02Tests
                     new ConfigOrigin(ConfigLayer.Project, "metrics/config.yaml", 5))
             ]
         };
-        var terminal = await sample.RunAsync(factory, ["check", "metricsService", "--explain", "--target", "*.lab.arpa"]);
+        var terminal = await sample.RunAsync(factory, ["check", MetricsServicePipeline.Name, "--explain", "--target", "*.lab.arpa"]);
         Assert.Equal(0, terminal.ExitCode);
         Assert.StartsWith("env: lab (inferred from '*.lab.arpa')", terminal.Terminal);
         Assert.Contains("Scope", terminal.Terminal);
@@ -238,7 +250,7 @@ public sealed class CliV02Tests
         Assert.Equal("[redacted]", entry.GetProperty("displayValue").GetString());
         Assert.Equal("project", entry.GetProperty("origin").GetProperty("layer").GetString());
 
-        var withoutExplain = await sample.RunAsync(factory, ["check", "metricsService", "--json"]);
+        var withoutExplain = await sample.RunAsync(factory, ["check", MetricsServicePipeline.Name, "--json"]);
         Assert.Equal(0, withoutExplain.ExitCode);
         using var regular = JsonDocument.Parse(withoutExplain.Json);
         Assert.False(regular.RootElement.TryGetProperty("provenance", out _));
@@ -413,12 +425,9 @@ public sealed class CliV02Tests
             _manifest = Path.Combine(_directory.FullName, "gantry.solution.yaml");
             File.WriteAllText(_manifest, """
                 name: test
-                projects: [Pipelines.csproj]
                 defaultEnvironment: home
                 environments: [home, lab.yaml]
                 """);
-            File.WriteAllText(Path.Combine(_directory.FullName, "Pipelines.csproj"),
-                "<Project><PropertyGroup><GantryPipelineRegistry>homelab</GantryPipelineRegistry></PropertyGroup></Project>");
             Write("home/env.yaml", """
                 protected: true
                 secretProviders: [{ id: env, kind: env }]
@@ -458,8 +467,8 @@ public sealed class CliV02Tests
                 Environment.SetEnvironmentVariable("GANTRY_ENV", variable);
                 if (discover)
                     Directory.SetCurrentDirectory(_directory.CreateSubdirectory("work/nested").FullName);
-                var exit = await Program.RunAsync(discover ? args : [.. args, "--solution", _manifest],
-                    factory, console, json);
+                var exit = await HomelabPipelines.CreateBuilder(discover ? args : [.. args, "--solution", _manifest])
+                    .RunAsync(console, json, serviceFactory: factory);
                 return (exit, terminal.ToString(), json.ToString());
             }
             finally

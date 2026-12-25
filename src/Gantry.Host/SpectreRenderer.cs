@@ -3,7 +3,7 @@ using Gantry.Core.Model;
 using Gantry.Engine;
 using Spectre.Console;
 
-namespace Gantry.Cli;
+namespace Gantry.Host;
 
 public sealed class SpectreRenderer(IAnsiConsole console) : IProgress<ExecutionEvent>
 {

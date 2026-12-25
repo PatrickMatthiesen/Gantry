@@ -53,13 +53,13 @@ public sealed class OpenBaoSecretProvider : ISecretProvider
         _handler = handler;
     }
 
-    public async ValueTask<SecretLease> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
+    public async ValueTask<SecretResolveResult> ResolveAsync(string key, string version, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var separator = key?.IndexOf('#') ?? -1;
         if (separator <= 0 || separator == key!.Length - 1 ||
             !TryEncodePath(key[..separator], out var path) || key[(separator + 1)..].Any(IsWhitespaceOrControl))
-            throw new ArgumentException("OpenBao secret keys must use the path#field format.");
+            return InvalidConfiguration("OpenBao secret keys must use the path#field format.");
         var field = key[(separator + 1)..];
 
         long? expectedVersion = null;
@@ -67,21 +67,19 @@ public sealed class OpenBaoSecretProvider : ISecretProvider
         if (version != "latest")
         {
             if (!long.TryParse(version, NumberStyles.None, CultureInfo.InvariantCulture, out var number) || number <= 0)
-                throw new ArgumentException("OpenBao secret versions must be latest or a positive integer.");
+                return InvalidConfiguration("OpenBao secret versions must be latest or a positive integer.");
             expectedVersion = number;
             address += "?version=" + number.ToString(CultureInfo.InvariantCulture);
         }
         if (!Uri.TryCreate(address, UriKind.Absolute, out var endpoint))
-            throw new ArgumentException("OpenBao secret request address is invalid.");
+            return InvalidConfiguration("OpenBao secret request address is invalid.");
 
         var token = Environment.GetEnvironmentVariable(_tokenEnv);
         if (string.IsNullOrEmpty(token) || token.Any(character => character is < '!' or > '~'))
-            throw new InvalidOperationException("The OpenBao controller token is missing or invalid.");
+            return InvalidConfiguration("The OpenBao controller token is missing or invalid.");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(_timeout);
-        HttpStatusCode status;
-        SecretLease? lease = null;
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
@@ -99,28 +97,55 @@ public sealed class OpenBaoSecretProvider : ISecretProvider
             client.Timeout = Timeout.InfiniteTimeSpan;
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
                 .ConfigureAwait(false);
-            status = response.StatusCode;
-            if (status == HttpStatusCode.OK)
-                lease = await ReadSecretAsync(response.Content, field, expectedVersion, timeout.Token).ConfigureAwait(false);
             timeout.Token.ThrowIfCancellationRequested();
-        }
-        catch (Exception)
-        {
-            lease?.Dispose();
-            cancellationToken.ThrowIfCancellationRequested();
-            if (timeout.IsCancellationRequested)
-                throw new TimeoutException("The OpenBao secret request timed out.");
-            throw new InvalidOperationException("The OpenBao secret response could not be read.");
-        }
+            if (response.StatusCode == HttpStatusCode.OK)
+            {
+                var lease = await ReadSecretAsync(response.Content, field, expectedVersion, timeout.Token).ConfigureAwait(false);
+                if (timeout.IsCancellationRequested)
+                {
+                    lease?.Dispose();
+                    timeout.Token.ThrowIfCancellationRequested();
+                }
+                if (lease is not null)
+                    return new SecretResolveResult.Ok(lease);
+            }
 
-        if (lease is not null)
-            return lease;
-        if (status is HttpStatusCode.NotFound or HttpStatusCode.OK)
-            throw new KeyNotFoundException("The OpenBao secret or field is missing.");
-        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            throw new UnauthorizedAccessException("OpenBao denied the secret request.");
-        throw new InvalidOperationException("The OpenBao secret request failed.");
+            return (int)response.StatusCode switch
+            {
+                200 or 404 => new SecretResolveResult.Failure(SecretFailureKind.NotFound, "SECRET_NOT_FOUND",
+                    "The OpenBao secret or field is missing."),
+                401 or 403 => new SecretResolveResult.Failure(SecretFailureKind.AccessDenied, "SECRET_ACCESS_DENIED",
+                    "OpenBao denied the secret request."),
+                408 or 504 => LookupTimeout(),
+                429 or >= 500 => Unavailable(),
+                _ => new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                    "The OpenBao secret request failed.")
+            };
+        }
+        catch (Exception) when (timeout.IsCancellationRequested)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return LookupTimeout();
+        }
+        catch (HttpRequestException)
+        {
+            return Unavailable();
+        }
+        catch (Exception error) when (error is JsonException or IOException or InvalidDataException or InvalidOperationException)
+        {
+            return new SecretResolveResult.Failure(SecretFailureKind.ProviderError, "SECRET_PROVIDER_ERROR",
+                "The OpenBao secret response could not be read.");
+        }
     }
+
+    private static SecretResolveResult.Failure InvalidConfiguration(string message) =>
+        new(SecretFailureKind.InvalidConfiguration, "SECRET_PROVIDER_CONFIG", message);
+
+    private static SecretResolveResult.Failure LookupTimeout() =>
+        new(SecretFailureKind.Timeout, "SECRET_LOOKUP_TIMEOUT", "The OpenBao secret request timed out.");
+
+    private static SecretResolveResult.Failure Unavailable() =>
+        new(SecretFailureKind.Unavailable, "SECRET_PROVIDER_UNAVAILABLE", "OpenBao is unavailable.");
 
     private static async Task<SecretLease?> ReadSecretAsync(HttpContent content, string field, long? expectedVersion,
         CancellationToken cancellationToken)

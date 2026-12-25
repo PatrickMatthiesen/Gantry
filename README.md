@@ -64,7 +64,7 @@ For a file-based host, run `gantry add package Gantry.Host --version 0.6.0` and 
 - Use `OsSelector` and `WhenOs` for mixed inventories and `optional: true` for scopes that may be empty. Gantry validates each OS branch against its matching targets and shows optional scopes in console and JSON output. The DNF 5 reboot probe requires cached metadata for enabled repositories. See [target selectors](docs/selectors.md), the [group membership and conditional reboot sample](samples/portable/README.md), and [DNF reboot checks](docs/dnf.md#check-whether-to-reboot-with-dnf).
 - Windows modules add local accounts and groups, registry values, scheduled tasks, firewall rules, certificate stores, and pending reboot detection. Installers support configurable reboot exit codes. A Windows `ElevatedSession` requires a connection that already has Administrator elevation. See [operation discovery](docs/discovery.md), [Windows packages and features](#windows-packages-and-features), and [scoped elevation](docs/elevation.md).
 - The DSL adds runtime platform profiles, two-input rendering, `EnsureFileAccess`, and `ReconcileByTarget`. Commands can use `ShellCommand.SecretBindings` to receive paths to temporary secret files. See [rendering](docs/rendering.md) and [operation discovery](docs/discovery.md).
-- Use `gantry doctor --offline` to skip SSH credential and pin checks for a fixture. Invalid Jinja variables report `JINJA_VARIABLES_INVALID`. APT package and system upgrade operations can reuse fresh indexes with `cacheValidTime`, and `AptPackageState.UpgradeOnly` installs missing packages and upgrades only to newer candidates. See [offline doctor](docs/diagnostics.md#check-a-fixture-without-ssh), [Jinja templates](docs/jinja.md), and [APT package management](#apt-package-management).
+- Use `gantry doctor --offline` to skip SSH credential and pin checks for a fixture. APT package and system upgrade operations can reuse fresh indexes with `cacheValidTime`, and `AptPackageState.UpgradeOnly` installs missing packages and upgrades only to newer candidates. See [offline doctor](docs/diagnostics.md#check-a-fixture-without-ssh), [Liquid templates](docs/rendering.md), and [APT package management](#apt-package-management).
 
 <details>
 <summary>Earlier upgrade instructions</summary>
@@ -93,13 +93,13 @@ These changes first appeared in v0.5.0. If you are updating a v0.4.0 solution to
 
 ## Migrate an Ansible role
 
-The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible role with its Gantry pipeline and offline tests. Run `gantry init homelab --skills` for a new solution or `gantry add skills` inside an existing one. Both commands install [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) offline into `.agents/skills/`. See [skill installation](docs/skills.md) and [Jinja2 migration](docs/jinja.md).
+The [nginx migration](samples/ansible-migration/README.md) pairs an Ansible role with its Gantry pipeline and offline tests. Run `gantry init homelab --skills` for a new solution or `gantry add skills` inside an existing one. Both commands install [ansible-to-gantry](skills/ansible-to-gantry/SKILL.md) and [gantry-testing](skills/gantry-testing/SKILL.md) offline into `.agents/skills/`. See [skill installation](docs/skills.md) and [rendering](docs/rendering.md).
 
 Start with one role. For example, ask your agent to "Use $ansible-to-gantry to assess the nginx role. Map each task and handler to its source line and flag unresolved behavior. Use $gantry-testing to test the converted role against in-memory targets. Do not contact live hosts."
 
 ## Quick start
 
-Use [project templates](docs/templates.md) to create a solution with several pipelines or add them later. Run `gantry templates` to list the available examples.
+Use [project templates](docs/templates.md) to create a solution with several pipelines or add them later. The default `example` starter is built in. Run `gantry templates` to list optional templates or `gantry templates update` to cache the verified release bundle in `~/.gantry/templates/` for offline use.
 
 ```sh
 gantry init homelab --template nginx,docker
@@ -194,7 +194,7 @@ dotnet run --project ../../src/Gantry.Cli -- show metrics-service
 
 `plan` shows bounded unified diffs for ordinary UTF-8 file content changes. Gantry redacts resolved secrets and recognized token patterns before rendering the diff. Binary files show sizes instead. Use `WriteSecretFile` for sensitive files whose contents must never appear in a plan.
 
-The homelab manifest declares a [file-based host](samples/homelab/gantry.cs) that calls the built-in homelab registry. Its `pipelineProjects` entry points to the CLI project, whose `GantryPipelineRegistry` property selects that registry. Use `GantryHost.CreateBuilder(args).AddPipeline(...)` to register your own pipelines as shown below.
+The sample's [host](samples/homelab/gantry.cs) registers ordinary C# pipelines with `AddPipeline` and opts into Azure Key Vault. The CLI has no sample registry. Use `gantry show <pipeline> --details` to inspect declarations offline. Static shell and validation commands can appear in the output. Add `--redact` before sharing it.
 
 The global settings live in [home.yaml](samples/homelab/environments/home.yaml) and [lab.yaml](samples/homelab/environments/lab.yaml). Each project has shared configuration and its own targets under [projects/](samples/homelab/projects/). Run `gantry show pelican-update` to inspect the inventory and execution tree offline. Artifact URLs and pinned SHA-256 digests have separate inputs.
 
@@ -363,6 +363,7 @@ Install and register the provider your host uses. Each guide covers registration
 
 | Package | Guide |
 | --- | --- |
+| `Gantry.Secrets.AzureKeyVault` | [Azure Key Vault](docs/azure-key-vault.md) |
 | `Gantry.Secrets.OpenBao` | [OpenBao](docs/openbao.md) |
 | `Gantry.Secrets.Infisical` | [Infisical](docs/infisical.md) |
 | `Gantry.Secrets.Passbolt` | [Passbolt](docs/passbolt.md) |
@@ -545,11 +546,14 @@ Commands not handled by the fixture's built-in behavior or an explicit `WithComm
 | --- | --- |
 | Gantry.Transport.Ssh | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
 | Gantry.Transport.WinRm | [ITargetTransport and ITargetSession](src/Gantry.Core/Abstractions/Transport.cs) |
-| Gantry.Secrets | [ISecretProvider, ISecretResolver, and SecretLease](src/Gantry.Core/Abstractions/Secrets.cs) |
+| Gantry.Secrets | [ISecretProvider, ISecretResolver, SecretResolveResult and SecretLease](src/Gantry.Core/Abstractions/Secrets.cs) |
 | Gantry.Engine | [IGantryEngine and result types](src/Gantry.Core/Abstractions/Engine.cs), [IR](src/Gantry.Core/Ir), [IValueReader](src/Gantry.Core/Ir/ValueRef.cs) |
 | Gantry.Host | [GantryHost and GantryHostBuilder](src/Gantry.Host/GantryHost.cs) |
 
 - The engine resolves selectors against the environment inventory. It waits for a scope's cohort before starting the next sibling. The inventory order determines batch and serial order.
+- `DeleteFile` removes a file or symbolic link and leaves its target intact. An absent path needs no change. Gantry refuses directories.
+- `Compute` and `TransformFile` take up to four typed inputs or a collection of dependencies and an `IValueReader`. See [rendering with C# and Fluid](docs/rendering.md).
+- To report a deliberate failure, throw `PipelineFailureException` with a public code, safe message and optional suggestion. Use only text intended for operators. Gantry hides unexpected callback exceptions.
 - Output handles use reference identity. The engine resolves a handle in the current target and execution scope. An output that depends on an apply-only operation is deferred during planning. Don't infer a runtime value from the handle's name.
 - In a scope, `Target()` supplies the selected host and `TargetVar<T>(name)` supplies a typed inventory variable. Pass either handle to `Compute` to build per-host file paths, contents, or shell commands. Check validates each referenced variable against the selected hosts.
 - The root transport session defaults to `sh` on Linux and `pwsh` on Windows. A child session with no shell specified inherits its parent's shell kind. That child has its own shell state and stays open through init and body. `ReadExec` declares a read-only probe. `ExecWrite`, including `SessionBuilder.Exec`, executes during apply. Plan defers session work whose required initialization is apply-only.
@@ -560,4 +564,4 @@ Commands not handled by the fixture's built-in behavior or an explicit `WithComm
 - `Reboot` schedules a target restart during apply. Use it at the pipeline or host scope level, outside named `Session` blocks. Pass `ifChanged: [change]` to reboot only if the referenced operation changed the target. Plan reports the intended reboot without restarting the host. Apply uses `timeout` (five minutes by default) for the initial boot identity probe, restart request, old connection cleanup, SSH reconnect, changed boot identity check, and required elevation check. Cleanup of an abandoned SSH operation can finish after the timeout. Gantry opens a fresh root shell after reboot; previous shell state does not survive.
 - `WaitUntil` polls a read-only command, service state, or file until a predicate succeeds. Plan defers the wait without executing the probe. Apply returns the successful probe result or fails at the timeout. See [Wait for readiness](docs/concepts.md#wait-for-readiness).
 - `Reconcile` lets modules report a resource's current drift in plan and run a write command only when apply detects drift. It returns a change reference for service restarts and reboots. See [Reconcile custom resources](docs/concepts.md#reconcile-custom-resources).
-- The resolver routes by provider ID and transfers ownership of the secret bytes in a `SecretLease`. The consumer disposes the lease after the last read. Compare secret content with a controller-held HMAC key. Keep secret content, digests, and raw command output out of plans and events.
+- The resolver routes by provider ID. `SecretResolveResult.Ok` transfers ownership of a `SecretLease`. `SecretResolveResult.Failure` carries a failure kind, public code, safe message and optional suggestion. The consumer disposes the lease after the last read. Compare secret content with a controller-held HMAC key. Keep secret content, digests, and raw command output out of plans and events.

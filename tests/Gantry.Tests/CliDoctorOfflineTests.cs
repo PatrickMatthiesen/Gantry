@@ -109,7 +109,7 @@ public sealed class CliDoctorOfflineTests
             Write("environments/dev.yaml", "targets: [{id: web, address: web.invalid, os: linux}]");
             Write("host/gantry.cs", """
                 #error Doctor must never build this host.
-                using Gantry.Engine.Testing;
+                using Gantry.Testing;
                 using Gantry.Host;
 
                 var transport = new InMemoryTargetTransport();

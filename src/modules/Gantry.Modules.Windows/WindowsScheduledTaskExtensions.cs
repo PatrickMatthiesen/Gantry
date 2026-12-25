@@ -76,13 +76,19 @@ public static class WindowsScheduledTaskExtensions
             }
             """;
         var label = name ?? $"Ensure scheduled task {task.TaskPath}{task.TaskName} {task.State}";
+        var details = new Dictionary<string, string>
+        {
+            ["taskName"] = task.TaskName,
+            ["taskPath"] = task.TaskPath,
+            ["state"] = task.State.ToString().ToLowerInvariant()
+        };
         if (task.State == WindowsResourceState.Absent)
         {
             if (task.Executable is not null || task.Arguments is not null || task.WorkingDirectory is not null ||
                 task.Trigger is not null || task.Principal != "SYSTEM" || task.ExecutionTimeLimit != TimeSpan.FromDays(3))
                 throw new ArgumentException("Task definition settings require Present state.", nameof(task));
 
-            return WindowsResourceScript.Reconcile(s, "win-scheduled-task", label,
+            return WindowsResourceScript.Reconcile(s, "win-scheduled-task", label, details,
                 setup + "\nfunction Test-State { return ($null -eq (Get-Task)) }",
                 "try { $folder.DeleteTask($name, 0) } catch { if ($null -ne (Get-Task)) { throw } }");
         }
@@ -162,7 +168,9 @@ public static class WindowsScheduledTaskExtensions
                 return (Test-Duration $definition.Settings.ExecutionTimeLimit $limit)
             }
             """;
-        return WindowsResourceScript.Reconcile(s, "win-scheduled-task", label, setup, $$"""
+        details["principal"] = task.Principal;
+        details["trigger"] = trigger.Kind.ToString();
+        return WindowsResourceScript.Reconcile(s, "win-scheduled-task", label, details, setup, $$"""
             $definition = $service.NewTask(0)
             $definition.Principal.UserId = $account
             $definition.Principal.LogonType = 5

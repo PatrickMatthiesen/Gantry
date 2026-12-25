@@ -4,7 +4,6 @@
     <AssemblyName>gantry</AssemblyName>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>gantry</ToolCommandName>
-    <GantryPipelineRegistry>homelab</GantryPipelineRegistry>
     <Description>The Gantry command-line tool for validating, planning, and applying pipelines.</Description>
   </PropertyGroup>
   <ItemGroup>

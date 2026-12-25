@@ -418,14 +418,14 @@ const groups = {
 };
 const modules = {
   Core:['Linux','Windows'], Apt:['Linux'], Dnf:['Linux'], Windows:['Windows'], Linux:['Linux'],
-  Packages:['Linux','Windows'], Docker:['Linux','Windows'], CyberArk:['Controller'], OpenBao:['Controller'],
+  Packages:['Linux','Windows'], Docker:['Linux','Windows'], AzureKeyVault:['Controller'], CyberArk:['Controller'], OpenBao:['Controller'],
   Infisical:['Controller'], Passbolt:['Controller']
 };
 const operationsIntroducedInV05 = new Set([
   'EnsureAptSystemUpgrade','ReadAptRebootRequired','EnsureDnfPackage','EnsureDnfPackages',
   'EnsureLinuxGroup','EnsureLinuxUser','EnsureAuthorizedKeys','EnsureSudoersRule','EnsureCronJob',
   'EnsureSystemdTimer','EnsureComposeStack','Facts.Architecture','Facts.TotalMemory','Facts.Distribution',
-  'Facts.OsVersion','RenderText','RenderBytes','RenderLiquid','RenderJinja','ElevatedSession','RunAsSession',
+  'Facts.OsVersion','RenderText','RenderBytes','RenderLiquid','ElevatedSession','RunAsSession',
   'AddOpenBaoSecretProvider','AddInfisicalSecretProvider','AddPassboltSecretProvider'
 ]);
 const operations = [];
@@ -456,6 +456,9 @@ operation('files','Core','WriteSecretFile','Write a secret with explicit file pe
     scope.Platform.Linux(new PosixFileAccess(null, null,
         UnixFileMode.UserRead | UnixFileMode.UserWrite)));`,
 'Configure the vault provider ID in your environment and supply a trusted parent directory. Gantry omits secret contents from plan diffs. Use gantry plan --skip-secrets to defer these operations.');
+operation('files','Core','DeleteFile','Ensure a file or symbolic link is absent.',
+`scope.DeleteFile(scope.Platform.Linux("/etc/myapp/old.json"));`,
+'Plan checks the path. Apply removes the file or link without following it. Directories are refused.');
 operation('files','Core','EnsureDirectory','Create a directory and manage its permissions.',
 `scope.EnsureDirectory(scope.Platform.Select(
     "/etc/myapp", @"C:\\ProgramData\\MyApp"));`,
@@ -680,14 +683,6 @@ var content = scope.RenderLiquid(template, new Dictionary<string, object?>
 });
 scope.WriteFile(scope.Platform.Linux("/etc/app/app.conf"), content);`,
 'Load a controller-side file with LiquidTemplate.Load, or parse a string. Gantry uses Fluid with strict variable checks and no template file access. Supply only non-secret data.', 'ReadOnlyMemory<byte>', {guide:'rendering'});
-operation('values','Core','RenderJinja','Render a trusted Jinja2 template on the controller with an explicit Python executable.',
-`var template = JinjaTemplate.Load("templates/app.conf.j2", "/opt/gantry-jinja/bin/python");
-var content = scope.RenderJinja(template, new Dictionary<string, object?>
-{
-    ["port"] = 8080
-});
-scope.WriteFile(scope.Platform.Linux("/etc/app/app.conf"), content);`,
-'Select an absolute controller Python path with Jinja2 installed. Plan and apply render with strict undefined values. Templates need explicit model data and use Jinja2 without Ansible plugins.', 'ReadOnlyMemory<byte>', {guide:'rendering'});
 operation('commands','Core','Exec','Run an apply-only command in a named shell.',
 `session.Exec("mkdir -p /opt/example");`,
 'Use the script syntax of the selected shell. Plan defers the command and its result. Apply checks the exit code each time it reaches the step.', 'CommandResult',
@@ -718,6 +713,15 @@ operation('values','Core','ScopeOutputs','Export values from a scope as a map ke
     scope.ReadFile(scope.Platform.Linux("/etc/hostname")));`,
 'The map is available once every selected target has produced its value. Include all producers when filtering targets.', 'IReadOnlyDictionary<string, ReadOnlyMemory<byte>?>',
 {context:'Use this inside the <code>pipeline</code> builder callback.',returnType:'ScopeOutput'});
+operation('controller','AzureKeyVault','AddAzureKeyVaultSecretProvider','Register the optional Azure Key Vault secret provider.',
+`using Gantry.Host;
+using Gantry.Secrets.AzureKeyVault;
+
+return await GantryHost.CreateBuilder(args)
+    .AddAzureKeyVaultSecretProvider()
+    .RunAsync();`,
+'Configure an <code>azureKeyVault</code> provider with an HTTPS vault endpoint in your environment.', '',
+{package:'Gantry.Secrets.AzureKeyVault',hostGuide:'azure-key-vault'});
 operation('controller','CyberArk','AddCyberArkSecretProvider','Register the CyberArk Central Credential Provider integration.',
 `return await GantryHost.CreateBuilder(args)
     .AddCyberArkSecretProvider()
@@ -802,7 +806,7 @@ const releaseGuides = {
   winget:['Manage Windows packages with WinGet','box','Prepare the session account and manage packages by their exact WinGet IDs.'],
   dnf:['Manage RPM packages with DNF','box','Manage RPM packages and check reboot recommendations with DNF 4 and DNF 5.'],
   facts:['Host facts','server','Read the target architecture, memory and operating system as typed values.'],
-  rendering:['Render configuration','folder','Render with C#, Liquid or Jinja2 and pass the result to WriteFile.'],
+  rendering:['Render configuration','folder','Render with C# or Liquid and pass the result to WriteFile.'],
   elevation:['Scoped elevation and Linux identity','users','Run a named session as root, as Administrator or as a specific Linux account.'],
   review:['Review and approve deployments','check','Confirm an interactive apply or require approval in CI.'],
   history:['Execution history','book','Write sanitized plan and apply records to local files or HTTPS log endpoints.'],
@@ -1243,15 +1247,10 @@ scope.WriteFile(scope.Platform.Linux("/etc/app/config.json"), content,
     validateCommand: "jq -e . %s", backup: true);`)}
       <p>Use a Linux scope and create the parent directory first. <code>WriteFile</code> compares the rendered bytes with the target file. A changed apply runs the validator with the staged path substituted for the unquoted <code>%s</code>. A successful write keeps the previous file at <code>&lt;path&gt;.bak</code> when backup is enabled.</p>
       <h2>Use a self-contained Liquid template</h2>
-      <p>Use <code>LiquidTemplate.Parse</code> for inline source and <code>LiquidTemplate.Load</code> for a file on the controller. Gantry uses Fluid. Pass a dictionary or project a typed input into string-keyed maps, lists, and scalars. Under strict checks an unavailable variable, an access to a null value, or an unknown filter fails the render. Template <code>include</code> and <code>render</code> are disabled. The template controls quoting and escaping for the destination format.</p>
+      <p>Use <code>LiquidTemplate.Parse</code> for inline source and <code>LiquidTemplate.Load</code> for a file relative to the active solution. Gantry uses Fluid. Pass a dictionary or project a typed input into string-keyed maps, lists, and scalars. Under strict checks an unavailable variable, an access to a null value, or an unknown filter fails the render. Template <code>include</code> and <code>render</code> are disabled. The template controls quoting and escaping for the destination format.</p>
       ${code(byName('RenderLiquid').example)}
-      <h2>Migrate a self-contained Jinja2 template</h2>
-      <p>Install Python 3.8 or later and Jinja2 3.1.6 or later in Jinja2's 3.x series on the controller. Use the absolute path to the Python executable for that environment. <code>JinjaTemplate.Load</code> captures a UTF-8 file and <code>JinjaTemplate.FromSource</code> captures inline source. Loading a template and running <code>gantry check</code> start no Python process and perform no Jinja syntax validation.</p>
-      <p>Save a template such as <code>port={{ port }}</code> in <code>templates/app.conf.j2</code>. Run Gantry with the solution root as the working directory for this relative path. Replace the Python path with the executable you configured.</p>
-      ${code(byName('RenderJinja').example)}
-      <p>Plan and apply start Python under the controller account when the step runs. Use trusted Python, packages, templates and C# projections. Jinja's strict undefined rules fail ordinary access to missing values. Provide explicit variables and keep templates self-contained. Includes, inheritance, Ansible lookups, and Ansible-specific filters or plugins require a rewrite or a C# projection. Compare the rendered bytes with Ansible for each template, including whitespace, final newlines and escaping.</p>
       <p>Give all renderers non-secret data because rendered bytes can appear in file diffs. Use <a href="#WriteSecretFile">WriteSecretFile</a> for a secret that contains the complete file.</p>
-      ${links(['RenderText','RenderBytes','RenderLiquid','RenderJinja'].map(name=>[name,name,'folder',byName(name).summary]))}`,
+      ${links(['RenderText','RenderBytes','RenderLiquid'].map(name=>[name,name,'folder',byName(name).summary]))}`,
     elevation: () => `<h2>Give one block root privileges</h2>
       <p>Keep <code>elevate</code> and <code>defaultElevate</code> false or omitted to run the surrounding pipeline as the SSH login user. Use <a href="#ElevatedSession">ElevatedSession</a> for the steps that need root.</p>
       ${code(`var pipeline = PipelineBuilder.Build("configure-demo", graph =>
@@ -1337,6 +1336,7 @@ gantry init homelab --template nginx,docker
 cd homelab
 gantry add template monitoring,backups
 gantry check --all`)}
+      <p>The example starter works offline. The first use of a project template downloads the verified bundle for your Gantry version if it is missing from <code>~/.gantry/templates/</code>. Use <code>gantry templates update</code> to refresh the cache before working offline.</p>
       <p>Pass one comma-separated list to <code>gantry add template</code>. For <code>gantry init</code>, use <code>--template</code> with comma-separated names or repeat the flag. Names are case-insensitive, and duplicate names in one command count once. Gantry checks template conflicts before writing the batch. Each generated project has a pipeline with the same name under <code>projects/&lt;name&gt;/</code>. Existing package pins stay in place. <code>gantry templates --json</code> lists the catalog in <code>result.templates</code>.</p>
       ${table(['Template','Generated pipeline'],[
         ['<code>nginx</code>','Install Nginx with APT on Debian or Ubuntu, configure port 8080, and reload after configuration changes.'],

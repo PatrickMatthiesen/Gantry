@@ -11,6 +11,52 @@ namespace Gantry.Tests;
 public sealed class SshFilesystemCommandsTests
 {
     [Fact]
+    public async Task LinuxFileDeletionRejectsDirectoriesAndUnlinksDanglingAndDirectorySymlinks()
+    {
+        if (!OperatingSystem.IsLinux())
+            return;
+        using var temp = new TemporaryDirectory();
+        var file = Path.Combine(temp.Path, "file ' name");
+        var directory = Path.Combine(temp.Path, "directory");
+        var link = Path.Combine(temp.Path, "directory link");
+        var dangling = Path.Combine(temp.Path, "dangling link");
+        Directory.CreateDirectory(directory);
+        File.WriteAllText(file, "old");
+        File.WriteAllText(Path.Combine(directory, "child"), "keep");
+        Directory.CreateSymbolicLink(link, directory);
+        File.CreateSymbolicLink(dangling, "missing");
+        await using var session = LinuxSession();
+
+        var shared = Directory.CreateDirectory(Path.Combine(temp.Path, "shared")).FullName;
+        File.SetUnixFileMode(shared, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
+            UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute |
+            UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute);
+        var sharedFile = Path.Combine(shared, "file");
+        File.WriteAllText(sharedFile, "keep");
+
+        foreach (var apply in new[] { false, true })
+        {
+            await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(sharedFile, apply).AsTask());
+            Assert.True(File.Exists(sharedFile));
+            await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(directory, apply).AsTask());
+            await Assert.ThrowsAsync<IOException>(() =>
+                session.DeleteFileAsync(Path.Combine(link, "child"), apply).AsTask());
+            await Assert.ThrowsAsync<IOException>(() => session.DeleteFileAsync(link + "/", apply).AsTask());
+            Assert.False(await session.DeleteFileAsync(Path.Combine(temp.Path, "absent", "file"), apply));
+        }
+
+        foreach (var path in new[] { file, link, dangling })
+        {
+            Assert.True(await session.DeleteFileAsync(path, apply: false));
+            Assert.NotNull(await session.StatAsync(path));
+            Assert.True(await session.DeleteFileAsync(path, apply: true));
+            Assert.Null(await session.StatAsync(path));
+            Assert.False(await session.DeleteFileAsync(path, apply: true));
+        }
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(directory, "child")));
+    }
+
+    [Fact]
     public async Task LinuxDirectoryWalkRejectsLinksAndCreatesMissingParentsOnlyOnApply()
     {
         if (!OperatingSystem.IsLinux())
@@ -374,6 +420,25 @@ public sealed class SshFilesystemCommandsTests
         var parsed = await shell.ExecuteAsync(new ShellCommand(
             $"[void][scriptblock]::Create({ShellProtocol.QuotePowerShell(script)})"));
         Assert.Equal(0, parsed.ExitCode);
+    }
+
+    [WinRmPowerShellFact]
+    public async Task WindowsFileDeletionScriptParsesAndNativeInteropCompiles()
+    {
+        var script = SshTargetSession.WindowsDeleteFileCommand("'C:\\directory\\file'", apply: true).Script;
+        var guardStart = script.IndexOf("$requested = ", StringComparison.Ordinal);
+        var guardEnd = script.IndexOf("$path = Get-GantryFullPath", guardStart, StringComparison.Ordinal);
+        var nativeStart = script.IndexOf("Add-Type -TypeDefinition @'", StringComparison.Ordinal);
+        var nativeEnd = script.IndexOf("\n'@", nativeStart, StringComparison.Ordinal) + 3;
+        await using var shell = TransportFileRegressionTests.StartShell(ShellKind.Pwsh);
+
+        var parsed = await shell.ExecuteAsync(new ShellCommand(
+            $"[void][scriptblock]::Create({ShellProtocol.QuotePowerShell(script)})"));
+        Assert.Equal(0, parsed.ExitCode);
+        var native = await shell.ExecuteAsync(new ShellCommand(script[guardStart..guardEnd] +
+            script[nativeStart..nativeEnd] + "\n[Gantry.FileRemoval].GetMethod('Check').Name"));
+        Assert.Equal(0, native.ExitCode);
+        Assert.Equal("Check", native.StandardOutput.Trim());
     }
 
     private static bool PowerShellAvailable() => (Environment.GetEnvironmentVariable("PATH") ?? "")

@@ -14,6 +14,8 @@ internal sealed class ConfigurationRedaction(EngineRequest request, IReadOnlyLis
     private readonly List<(SecretLease Lease, IDisposable Registration)> _registrations = [];
     private SecretRedactor? _textRedactor;
 
+    public bool OmitCommands => request.RedactConfigurationValues;
+
     public bool MaskInput(string key) => request.RedactConfigurationValues || _sensitiveInputs.Contains(key);
 
     public bool MaskVariable(TargetHost target, string key)

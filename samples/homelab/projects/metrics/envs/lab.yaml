@@ -1,0 +1,12 @@
+inputs:
+  metricsSecret:
+    provider: lab-env
+    key: GANTRY_LAB_METRICS_CONFIG
+targets:
+  - id: lab-dns01
+    address: lab-dns01.lab.arpa
+    os: linux
+    groups: [metrics]
+    variables:
+      ip: 192.168.2.10
+      fqdn: lab-dns01.lab.arpa

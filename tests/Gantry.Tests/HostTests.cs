@@ -3,7 +3,7 @@ using System.Text.Json;
 using Gantry.Core.Abstractions;
 using Gantry.Core.Dsl;
 using Gantry.Engine;
-using Gantry.Engine.Testing;
+using Gantry.Testing;
 using Gantry.Core.Ir;
 using Gantry.Core.Model;
 using Gantry.Host;
@@ -43,7 +43,7 @@ public sealed class HostTests : IDisposable
     }
 
     [Fact]
-    public async Task ListUsesRegisteredNamesWithoutAHomelabRegistry()
+    public async Task ListUsesPipelineNamesExactlyAsRegistered()
     {
         var result = await RunAsync("list");
 
