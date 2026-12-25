@@ -104,7 +104,8 @@ public static class WinGetPackageExtensions
                 packages, state, version, $"Write-Snapshot '{BeforeMarker}' @(Read-Snapshot)", apply: false)),
             decide: (result, _) => Decide(packages, state, version, result),
             apply: (rows, _) => CreateCommand(packages, state, version, BuildApply(rows), apply: true),
-            result: result => ApplyResult(packages, state, version, result));
+            result: result => ApplyResult(packages, state, version, result),
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private static ReconcilePlan<PackageRow[]> Decide(

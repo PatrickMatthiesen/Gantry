@@ -1,12 +1,12 @@
 # Manage packages across Linux and Windows
 
-`Gantry.Modules.Packages` is an optional NuGet package available in Gantry 0.6.0. Use the same version for the CLI, `Gantry.Host`, and any Gantry packages your solution references. From a file-based solution, run:
+`Gantry.Modules.Packages` is an optional NuGet package. Use the same version for the CLI, `Gantry.Host`, and any Gantry packages your solution references. From a file-based solution, run:
 
 ```sh
-gantry add package Gantry.Modules.Packages --version 0.6.0
+gantry add package Gantry.Modules.Packages --version 0.7.0
 ```
 
-In an SDK-style project, add a `PackageReference` for `Gantry.Modules.Packages` at version `0.6.0`. The package brings in the APT, DNF, and Windows modules.
+In an SDK-style project, add a `PackageReference` for `Gantry.Modules.Packages` at version `0.7.0`. The package brings in the APT, DNF, and Windows modules.
 
 On Windows, the session account needs WinGet 1.30 or later, App Installer registration, an initialized `winget` source, and any required agreements prepared. Disable automatic source refresh by setting `source.autoUpdateIntervalInMinutes` to `0` for that account. Gantry never accepts source or package agreements automatically. Enable `LoadUserProfile` for WinRM sessions that run WinGet. See [WinGet package management](../README.md#winget-package-management).
 

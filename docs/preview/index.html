@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Learn to write, plan and run C# infrastructure automation with Gantry v0.6.0.">
-<title>Gantry v0.6.0 Docs</title>
+<meta name="description" content="Learn to write, plan and run C# infrastructure automation with Gantry v0.7.0.">
+<title>Gantry v0.7.0 Docs</title>
 <style>
 :root {
   color-scheme:light;
@@ -371,9 +371,9 @@ body:has(dialog[open]) {overflow:hidden}
 <script>
 'use strict';
 const $ = selector => document.querySelector(selector);
-const version = '0.6.0';
+const version = '0.7.0';
 const release = `v${version}`;
-const previousRelease = 'v0.5.0';
+const previousRelease = 'v0.6.0';
 const github = 'https://github.com/PatrickMatthiesen/Gantry';
 const escapeText = text => text.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const paths = {
@@ -448,7 +448,7 @@ operation('files','Core','TransformFile','Update a file based on its current con
 `scope.TransformFile(
     scope.Platform.Linux("/etc/myapp/config.json"),
     current => current ?? "{}"u8.ToArray());`,
-'The callback receives null for a missing file. This example keeps existing content and creates an empty JSON object when the file is absent. Apply reads the latest content after preceding writes. WriteFile and TransformFile accept the same validation and backup options.');
+'The callback receives null for a missing file. Pass up to four typed value references or an explicit dependency list with IValueReader. Apply reads the latest content after preceding writes. WriteFile and TransformFile accept the same validation and backup options.');
 operation('files','Core','WriteSecretFile','Write a secret with explicit file permissions.',
 `scope.WriteSecretFile(
     scope.Platform.Linux("/etc/myapp/token"),
@@ -458,7 +458,7 @@ operation('files','Core','WriteSecretFile','Write a secret with explicit file pe
 'Configure the vault provider ID in your environment and supply a trusted parent directory. Gantry omits secret contents from plan diffs. Use gantry plan --skip-secrets to defer these operations.');
 operation('files','Core','DeleteFile','Ensure a file or symbolic link is absent.',
 `scope.DeleteFile(scope.Platform.Linux("/etc/myapp/old.json"));`,
-'Plan checks the path. Apply removes the file or link without following it. Directories are refused.');
+'Plan checks the path. Apply removes the file or link without following it. Directories are refused.', 'ChangeResult', {since:release,cli:'DeleteFile'});
 operation('files','Core','EnsureDirectory','Create a directory and manage its permissions.',
 `scope.EnsureDirectory(scope.Platform.Select(
     "/etc/myapp", @"C:\\ProgramData\\MyApp"));`,
@@ -512,7 +512,7 @@ operation('commands','Core','Reconcile','Probe a resource and correct detected d
         return new ReconcilePlan<bool>(!found, found);
     },
     apply: (_, _) => new ShellCommand("apt-get install -y curl"));`,
-'Plan evaluates the decision without building the apply command. Apply probes again and runs the command only when Changed is true. Declare all value references the callbacks read in dependencies. This example requires APT.');
+'Plan evaluates the decision without building the apply command. Apply probes again and runs the command only when Changed is true. Declare all value references the callbacks read in dependencies. Pass optional inspectionDetails for gantry show --details and probeScope (ReconcileProbeScope) to avoid deferring probes after unrelated file writes. This example requires APT.');
 operation('commands','Core','ReconcileByTarget','Select a reconcile operation for each target using inventory.',
 `// This scope contains only Linux targets.
 var variants = new Dictionary<string, Action<StepBuilder>>
@@ -528,14 +528,14 @@ var change = scope.ReconcileByTarget(
     "example-file", "Ensure example", variants,
     target => target.Os == TargetOs.Linux ? "linux" : null);`,
 'Each variant must add one <a href="#Reconcile">Reconcile</a> with a static probe and no dependencies. The selector must be pure and return an exact variant key for every target that reaches the operation. Offline validation selects the variant. Plan runs its read-only probe.', 'ChangeResult',
-{since:release,guide:'selectors',cli:'ReconcileByTarget'});
+{since:'v0.6.0',guide:'selectors',cli:'ReconcileByTarget'});
 operation('commands','Core','WhenOs','Run a branch based on the operating system configured in inventory.',
 `scope.WhenOs(
     linux: linux => linux.ReadFile(linux.Platform.Linux("/etc/hostname")),
     windows: windows => windows.ReadExec(windows.Platform.Windows(
         new ShellCommand("[Environment]::OSVersion.VersionString"))));`,
 'Supply at least one branch. Targets with an omitted branch skip the block. Gantry checks each branch against the targets with its inventory OS.', 'void',
-{since:release,guide:'selectors',cli:'WhenOs'});
+{since:'v0.6.0',guide:'selectors',cli:'WhenOs'});
 operation('packages','Core','ArtifactInstall','Install an artifact after verifying its SHA-256 digest.',
 `scope.ArtifactInstall(scope.Platform.Linux(
     new ArtifactSpec(source, sha256, "/opt/myapp/app.bin")));`,
@@ -544,14 +544,14 @@ operation('packages','Packages','Packages.EnsurePackage','Manage one package thr
 `var change = scope.EnsurePackage(new PackageSpec(Name: "git", WinGet: "Git.Git"),
     PackageState.Latest);`,
 'Set packageManager to apt or dnf on Linux, or winget on Windows. Use a shared name or map names with PackageSpec. Present installs a missing package, Latest installs or upgrades without downgrading, and Absent removes it. Pass PackageLag to select from exact native versions. Use <a href="#ElevatedSession">ElevatedSession</a> when the manager requires root or Administrator privileges.', 'ChangeResult',
-{since:release,guide:'portable-packages',cli:'Packages.EnsurePackage'});
+{since:'v0.6.0',guide:'portable-packages',cli:'Packages.EnsurePackage'});
 operation('packages','Packages','Packages.EnsurePackages','Manage several packages with one desired state per target.',
 `var change = scope.EnsurePackages([
     new PackageSpec(Name: "git", WinGet: "Git.Git"),
     new PackageSpec(Name: "ripgrep", WinGet: "BurntSushi.ripgrep.MSVC")
 ]);`,
 'Pass names or PackageSpec mappings and one shared state. Every package needs a valid name for the target\'s configured package manager. Use exact WinGet IDs. Offline validation checks the manager and names before plan probes the target.', 'ChangeResult',
-{since:release,guide:'portable-packages',cli:'Packages.EnsurePackages'});
+{since:'v0.6.0',guide:'portable-packages',cli:'Packages.EnsurePackages'});
 operation('packages','Apt','EnsureAptPackage','Install, pin, update or remove one APT package.',
 `scope.EnsureAptPackage("nginx", AptPackageState.Latest);`,
 'Present accepts any installed version unless you set version. Latest uses the cached APT candidate and can downgrade a package. UpgradeOnly installs a missing package or upgrades when the candidate is newer. Absent removes the package. Plan leaves the cache unchanged.');
@@ -590,7 +590,7 @@ scope.EnsureDnfPackages(new Dictionary<string, string>
 operation('packages','Dnf','ReadDnfRebootRequired','Check whether DNF recommends a reboot.',
 `var pending = scope.ReadDnfRebootRequired();
 scope.Reboot(ifChanged: [pending]);`,
-'Requires the needs-restarting plugin. DNF 5 uses cached metadata from enabled repositories. The probe reports the recommendation, and the Reboot step acts on it outside a named session.', 'ChangeResult', {since:release,guide:'dnf'});
+'Requires the needs-restarting plugin. DNF 5 uses cached metadata from enabled repositories. The probe reports the recommendation, and the Reboot step acts on it outside a named session.', 'ChangeResult', {since:'v0.6.0',guide:'dnf'});
 operation('packages','Windows','EnsurePackage','Install a machine-wide MSI or EXE package.',
 `scope.EnsurePackage(new WindowsInstaller(@"C:\\Installers\\app.msi")
 {
@@ -599,10 +599,10 @@ operation('packages','Windows','EnsurePackage','Install a machine-wide MSI or EX
 'Use a trusted local installer and its actual product code or exact uninstall key name. Gantry checks registry presence. It does not check the installed version. Exit code 3010 reports that a reboot is required.', 'ChangeResult', {guide:'portable-packages',cli:'Windows.EnsurePackage'});
 operation('packages','Windows','EnsureWinGetPackage','Install, pin, upgrade or remove a WinGet package.',
 `scope.EnsureWinGetPackage("7zip.7zip", WinGetPackageState.Latest);`,
-'Use an exact ID from the winget source. Present accepts an optional exact version. WinGet can install that version or use a supported upgrade. A downgrade requires manual intervention.', 'ChangeResult', {since:release,guide:'winget'});
+'Use an exact ID from the winget source. Present accepts an optional exact version. WinGet can install that version or use a supported upgrade. A downgrade requires manual intervention.', 'ChangeResult', {since:'v0.6.0',guide:'winget'});
 operation('packages','Windows','EnsureWinGetPackages','Manage a list of WinGet packages with one desired state.',
 `scope.EnsureWinGetPackages(["7zip.7zip", "Git.Git"]);`,
-'Use exact IDs from the winget source. WinGet applies package changes individually and Gantry verifies the requested state afterward.', 'ChangeResult', {since:release,guide:'winget'});
+'Use exact IDs from the winget source. WinGet applies package changes individually and Gantry verifies the requested state afterward.', 'ChangeResult', {since:'v0.6.0',guide:'winget'});
 operation('packages','Windows','EnsureWindowsFeature','Install or remove a Windows feature.',
 `scope.EnsureWindowsFeature(new WindowsFeature("Web-Server")
 {
@@ -619,7 +619,7 @@ operation('accounts','Linux','EnsureLinuxUser','Manage a Linux account and its g
 operation('accounts','Linux','EnsureLinuxGroupMember','Add or remove one local user in an existing local group.',
 `scope.EnsureLinuxGroupMember("reporting", "reporter");`,
 'Both the user and group must exist locally. The default Present state adds the user while preserving other memberships. Pass LinuxResourceState.Absent to remove a supplementary membership. A primary group satisfies Present and cannot be removed by this operation. Changes require gpasswd from shadow-utils and sufficient privileges.', 'ChangeResult',
-{since:release,guide:'elevation',cli:'EnsureLinuxGroupMember'});
+{since:'v0.6.0',guide:'elevation',cli:'EnsureLinuxGroupMember'});
 operation('accounts','Linux','EnsureAuthorizedKeys','Manage SSH public keys for a user.',
 `scope.EnsureAuthorizedKeys("reporter", "reporting",
     "/home/reporter", publicKeys, exclusive: false);`,
@@ -689,7 +689,7 @@ operation('commands','Core','Exec','Run an apply-only command in a named shell.'
 {context:'Use this inside the body of a named Linux shell session. The example names the session builder <code>session</code>.'});
 operation('values','Core','Compute','Compute a value with a pure callback.',
 `var memoryThreshold = scope.Compute(() => 2L * 1024 * 1024 * 1024);`,
-'Pass one or two value references to compute from earlier results. Gantry evaluates the callback in plan when its inputs are available and again in apply.', 'long');
+'Pass up to four value references or an explicit dependency list with IValueReader. Gantry evaluates the callback in plan when its inputs are available and again in apply.', 'long');
 operation('controller','Core','LocalRead','Read a value on the controller.',
 `var text = pipeline.LocalRead(async token =>
     await File.ReadAllTextAsync("config.txt", token));`,
@@ -721,7 +721,7 @@ return await GantryHost.CreateBuilder(args)
     .AddAzureKeyVaultSecretProvider()
     .RunAsync();`,
 'Configure an <code>azureKeyVault</code> provider with an HTTPS vault endpoint in your environment.', '',
-{package:'Gantry.Secrets.AzureKeyVault',hostGuide:'azure-key-vault'});
+{since:release,package:'Gantry.Secrets.AzureKeyVault',hostGuide:'azure-key-vault'});
 operation('controller','CyberArk','AddCyberArkSecretProvider','Register the CyberArk Central Credential Provider integration.',
 `return await GantryHost.CreateBuilder(args)
     .AddCyberArkSecretProvider()
@@ -851,7 +851,7 @@ function home() {
       </div>
       <div class="home-illustration">${$('#drawing').innerHTML}</div>
     </div>
-    <div class="version-note"><strong>Gantry ${release}.</strong> <a href="#upgrade">Upgrade from ${previousRelease}</a> or see how to <a href="#portable-packages">manage packages across Linux and Windows</a>.</div>
+    <div class="version-note"><strong>Gantry ${release}.</strong> <a href="#upgrade">Upgrade from ${previousRelease}</a> or inspect declared steps offline with <a href="#discovery"><code>gantry show --details</code></a>.</div>
     <section class="home-guides" aria-labelledby="guides-heading">
       <h2 id="guides-heading">Guides</h2>
       <div class="guide-grid">${cards}</div>
@@ -1003,7 +1003,7 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>Import <code>Gantry.Core.Dsl</code> and <code>Gantry.Core.Ir</code>. Operations return references to results. Use <code>scope.Compute</code> to read them in a later step.</p>
       <h2>Resolve configuration</h2><p>Later layers override earlier values. Use <code>gantry check example --explain</code> to locate the source of each input.</p>
       ${table(['Layer','Example file'],[['Solution defaults','gantry.solution.yaml'],['Environment','environments/dev.yaml'],['Project','projects/example/config.yaml'],['Project environment','projects/example/envs/dev.yaml']])}
-      <h2>Check, plan and apply</h2><p>Check builds and runs the trusted C# host locally and validates the resulting pipeline graph and resolved inventory without connecting to targets. Plan inspects targets with read-only probes and defers steps that need pending results. Apply runs a preflight plan before executing changes. Approve an interactive apply at the prompt. Noninteractive or JSON apply requires <code>--yes</code>. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
+      <h2>Check, plan and apply</h2><p>Check builds and runs the trusted C# host locally and validates the resulting pipeline graph and resolved inventory without connecting to targets. Use <code>gantry show &lt;pipeline&gt; --details</code> to inspect declared step settings offline (add <code>--redact</code> to mask values and omit commands). Plan inspects targets with read-only probes, using scoped invalidation on built-in modules so unrelated file writes do not defer downstream probes. Apply runs a preflight plan before executing changes. Throw <code>PipelineFailureException</code> in callbacks to surface deliberate, non-sensitive diagnostics to operators. Approve an interactive apply at the prompt. Noninteractive or JSON apply requires <code>--yes</code>. For a protected environment, supply its name with <code>--env</code> on apply.</p>${guideLinks('quickstart','compatibility','review')}`,
     compatibility: () => `<h2>Controllers and targets</h2><p>Standalone installers cover Linux x64, macOS arm64 and Windows x64 controllers. Building the generated host requires the .NET 11 SDK. Gantry targets Linux and Windows.</p>
       ${table(['Transport','Linux target','Windows target'],[['SSH','POSIX sh','pwsh and SFTP'],['WinRM','Unsupported','Windows PowerShell over HTTPS']])}
       <p>SSH is the default transport. Register <code>Gantry.Transport.WinRm</code> for direct Windows connections. WinRM requires an HTTPS listener and limits individual file transfers to 47 MiB.</p>
@@ -1042,25 +1042,25 @@ ssh -v -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \\
       <p>Review the target before running <code>gantry apply web --env dev --target web-01</code> in an interactive terminal. <a href="#review">Confirm the apply</a> after reviewing its preflight. Run a second plan to check the file and service before migrating more hosts.</p>
       ${guideLinks('recipes','templates','rendering')}`,
     upgrade: () => `<h2>Update the standalone CLI and host</h2>
-      <p>Use the version-pinned installers in <a href="#quickstart">Quick start</a> to install ${release}. For an installer-managed copy, <code>gantry update</code> selects the latest stable release. Verify your CLI with <code>gantry --version</code>.</p>
+      <p>Use the version-pinned installers in <a href="#quickstart">Quick start</a> to install ${release}. For an installer-managed copy, <code>gantry update</code> selects the latest stable release. When upgrading from ${previousRelease}, run <code>gantry templates update</code> afterward if you need project templates offline; starting in ${release}, <code>gantry update</code> warms the template cache automatically on later upgrades. Verify your CLI with <code>gantry --version</code>.</p>
       <p>Update NuGet pins separately from the standalone CLI. From the solution root, update <code>Gantry.Host</code> in a file-based host such as <code>gantry.cs</code>.</p>
       ${shell(`gantry add package Gantry.Host --version ${version}`)}
       <p>For a project-based host, replace <code>MyPipelines.csproj</code> with the host project path. If your solution manages package versions centrally, update <code>Directory.Packages.props</code>.</p>
       ${shell(`dotnet add MyPipelines.csproj package Gantry.Host --version ${version}`)}
       <p>Update other Gantry package pins you use, including modules, transports, secret providers and <code>Gantry.Testing</code>, to ${version} in the files that declare them.</p>
-      <h2>Update scripts written for v0.4.0</h2>
-      <p>Gantry v0.5.0 introduced the command forms and interactive apply prompt below.</p>
-      ${table(['v0.4.0',release],[
-        ['<code>gantry new project web</code>','<code>gantry add project web</code>'],
-        ['<code>gantry new module provision</code>','<code>gantry add module provision</code>'],
-        ['<code>gantry add Gantry.Modules.Apt</code>',`<code>gantry add package Gantry.Modules.Apt --version ${version}</code>`]
+      <h2>What changed in ${release}</h2>
+      ${table(['Area',release],[
+        ['Azure Key Vault','Moved to the optional <code>Gantry.Secrets.AzureKeyVault</code> package. Register it with <a href="#AddAzureKeyVaultSecretProvider"><code>AddAzureKeyVaultSecretProvider</code></a>.'],
+        ['Secret providers','<code>ISecretProvider</code> and <code>ISecretResolver</code> now return the closed <code>SecretResolveResult</code> union (<code>Ok</code> / <code>Failure</code>) with upfront diagnostic validation instead of throwing for expected failures.'],
+        ['Templates','Removed Python-based <code>RenderJinja</code> from <code>Gantry.Core</code>. Use C# (<a href="#RenderText"><code>RenderText</code></a>/<a href="#RenderBytes"><code>RenderBytes</code></a>) or built-in Fluid (<a href="#RenderLiquid"><code>RenderLiquid</code></a>), with solution-relative <code>LiquidTemplate.Load</code>.'],
+        ['Namespaces &amp; testing','Consolidated <code>Gantry.Host</code> types under <code>Gantry.Host</code>, decoupled <code>Gantry.Engine</code> from <code>Gantry.Transport.Ssh</code>, moved <code>InMemoryTargetTransport</code> to <code>Gantry.Testing</code>, and moved sample homelab pipelines to <code>samples/homelab/</code>.'],
+        ['Operations &amp; planning','Added <a href="#DeleteFile"><code>DeleteFile</code></a>, <code>gantry show --details</code>, <code>ReconcileProbeScope</code> across built-in modules, up to 4-input/<code>IValueReader</code> <code>Compute</code> &amp; <code>TransformFile</code>, <code>PipelineFailureException</code>, and cached CLI template packs. Pass <code>planDetails:</code> on <a href="#Reconcile"><code>Reconcile</code></a> as an optional named argument instead of the third positional argument.']
       ])}
-      <p>Interactive <code>apply</code> prompts after the preflight. For CI and other noninteractive or JSON runs, pass <code>--yes</code> after approval. Keep <code>--env</code> explicit for protected environments. See <a href="#review">Review and approve deployments</a>.</p>
       <h2>Verify your existing solution</h2>
-      <p>New projects select their project group. New dev and prod starter environments set <code>defaultElevate: false</code>. Review your existing selectors and elevation settings before adopting those defaults.</p>
+      <p>Rebuild any separately compiled modules and custom secret providers against ${version}, then validate your matrix offline.</p>
       ${shell('gantry check --all')}
-      <p>Run the check and your in-memory tests after restoring packages. Review a new plan for the intended environment and targets before applying.</p>
-      ${guideLinks('portable-packages','selectors','testing','templates')}`,
+      <p>Run your in-memory tests after restoring packages and review a fresh plan before applying.</p>
+      ${guideLinks('discovery','rendering','testing','templates')}`,
     discovery: () => `<h2>Find an operation</h2>
       <p>These commands read the CLI's bundled metadata. Run them in any directory without a solution, module packages, credentials, or target access.</p>
       ${shell(`gantry modules
@@ -1072,9 +1072,10 @@ gantry capabilities --json`)}
       <p><code>modules</code> lists packages and their operations. <code>docs</code> shows C# overloads, examples, plan behavior and what happens on repeat runs. Names are case-insensitive. Qualify an operation by module, namespace, or declaring type if needed. <code>capabilities</code> reports supported platforms, transports, secret provider kinds, and shell and schema names. Check your solution's package references and host registrations to see which capabilities it uses.</p>
       <h2>Inspect and check a solution</h2>
       ${shell(`gantry list
+gantry show web --env dev --details
 gantry check web --env dev --target web-01
 gantry check --all`)}
-      <p><code>list</code> shows the solution, its environments and projects, and which pipelines belong to each project. It also shows pipelines with no project. <code>check</code> builds and runs the C# host, builds the pipeline with resolved inputs, and checks its graph and target selection offline. <code>--all</code> checks registered pipelines across loaded environments. Run these commands only in solutions you trust because the C# host executes on the controller.</p>
+      <p><code>list</code> shows the solution, its environments and projects, and which pipelines belong to each project. It also shows pipelines with no project. <code>show --details</code> prints declared settings for built-in operations and modules (including static shell and validation commands); add <code>--redact</code> to mask configuration values and omit command text, or <code>--json</code> for structured output. <code>check</code> builds and runs the C# host, builds the pipeline with resolved inputs, and checks its graph and target selection offline. <code>--all</code> checks registered pipelines across loaded environments. Run these commands only in solutions you trust because the C# host executes on the controller.</p>
       <h2>Validate configuration files</h2>
       ${shell('gantry schema environment > environment.schema.json')}
       ${table(['Schema','File'],[
@@ -1095,9 +1096,10 @@ gantry check --all`)}
     diagnostics: () => `<h2>Inspect the static inventory</h2>
       ${shell(`gantry inventory --env dev --graph
 gantry inventory --env dev --target 'web-*' --project web --json
-gantry doctor --env dev --solution ./gantry.solution.yaml`)}
+gantry doctor --env dev --solution ./gantry.solution.yaml
+gantry doctor --env dev --offline`)}
       <p><code>inventory</code> shows the environment and each merged project overlay. A target ID can occur in several views with a different address, port or proxy. Use <code>--project</code> with the overlay directory name to pick one view. <code>--graph</code> shows target IDs by group in each view.</p>
-      <p><code>doctor</code> checks the host path, the selected .NET SDK, readability of the default SSH identity and syntax of required target or proxy pins. Both commands read YAML without building or running the C# host or connecting to targets. Their output includes target IDs and connection addresses and omits input values, identity paths and fingerprints.</p>
+      <p><code>doctor</code> checks the host path, the selected .NET SDK, readability of the default SSH identity and syntax of required target or proxy pins. Pass <code>--offline</code> to skip SSH identity and host key pin checks when validating a local fixture. Both commands read YAML without building or running the C# host or connecting to targets. Their output includes target IDs and connection addresses and omits input values, identity paths and fingerprints.</p>
       <h2>Test target connections</h2>
       ${shell("gantry ping --env dev --target 'web-*' --project web --json")}
       <p><code>ping</code> requires explicit <code>--env</code> and <code>--target</code>. It builds and runs the trusted solution's C# host and opens a session using the same transport selectors as deployment. When no selector matches, Gantry uses SSH by default if the host enables it. A session checks reachability, authentication and transport startup without running pipeline steps.</p>
@@ -1336,7 +1338,7 @@ gantry init homelab --template nginx,docker
 cd homelab
 gantry add template monitoring,backups
 gantry check --all`)}
-      <p>The example starter works offline. The first use of a project template downloads the verified bundle for your Gantry version if it is missing from <code>~/.gantry/templates/</code>. Use <code>gantry templates update</code> to refresh the cache before working offline.</p>
+      <p>The example starter works offline. The install scripts and <code>gantry update</code> warm <code>~/.gantry/templates/</code> when a release includes a template bundle, and the first use of a project template downloads the verified bundle if it is missing. Use <code>gantry templates update</code> to refresh the cache before working offline.</p>
       <p>Pass one comma-separated list to <code>gantry add template</code>. For <code>gantry init</code>, use <code>--template</code> with comma-separated names or repeat the flag. Names are case-insensitive, and duplicate names in one command count once. Gantry checks template conflicts before writing the batch. Each generated project has a pipeline with the same name under <code>projects/&lt;name&gt;/</code>. Existing package pins stay in place. <code>gantry templates --json</code> lists the catalog in <code>result.templates</code>.</p>
       ${table(['Template','Generated pipeline'],[
         ['<code>nginx</code>','Install Nginx with APT on Debian or Ubuntu, configure port 8080, and reload after configuration changes.'],

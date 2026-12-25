@@ -76,7 +76,7 @@ internal sealed class UpdateCommand : AsyncCommand
 
             stagedPath = Path.Combine(Path.GetDirectoryName(destination)!, $".gantry-update-{Guid.NewGuid():N}.staged");
             Console.WriteLine($"Downloading Gantry {latest} for {rid}...");
-            await releases.StageAsync(latest, rid, stagedPath, cancellationToken);
+            var hasTemplateBundle = await releases.StageAsync(latest, rid, stagedPath, cancellationToken);
             if (!PathComparer.Equals(GetDestination(), destination))
                 return Fail("The installed executable changed during the update. Run 'gantry update' again.");
             var installedHash = await ReadExecutableHashAsync(destination, cancellationToken);
@@ -86,7 +86,8 @@ internal sealed class UpdateCommand : AsyncCommand
             cancellationToken.ThrowIfCancellationRequested();
             if (OperatingSystem.IsWindows())
             {
-                await WindowsUpdate.ScheduleAsync(destination, stagedPath, originalHash, latest, updateLock, cancellationToken);
+                await WindowsUpdate.ScheduleAsync(destination, stagedPath, originalHash, latest, hasTemplateBundle,
+                    updateLock, cancellationToken);
                 stagedPath = null;
                 Console.WriteLine($"Scheduled Gantry {latest} to install after this command exits.");
             }
@@ -97,6 +98,8 @@ internal sealed class UpdateCommand : AsyncCommand
                 File.Move(stagedPath, destination, overwrite: true);
                 stagedPath = null;
                 Console.WriteLine($"Updated Gantry from {currentLabel} to {latest}.");
+                if (hasTemplateBundle)
+                    await TryWarmTemplateCacheAsync(destination, cancellationToken);
             }
             return 0;
         }
@@ -241,6 +244,32 @@ internal sealed class UpdateCommand : AsyncCommand
         }
 
         return $"Update this .NET tool with 'dotnet tool update Gantry.Cli --tool-path <directory>' using '{toolDirectory.FullName}' as the directory.";
+    }
+
+    internal static async Task<bool> TryWarmTemplateCacheAsync(string executable, CancellationToken cancellationToken,
+        TextWriter? stderr = null, TimeSpan? timeout = null)
+    {
+        var warningWriter = stderr ?? Console.Error;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(60));
+            var result = await Process.RunAndCaptureTextAsync(executable, ["templates", "update"], deadline.Token);
+            if (result.ExitStatus.ExitCode == 0)
+                return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or Win32Exception or
+            InvalidOperationException or OperationCanceledException)
+        {
+            // Template caching is best effort after the executable update has succeeded.
+        }
+
+        warningWriter.WriteLine("Gantry update: Could not cache project templates. Retry with 'gantry templates update'.");
+        return false;
     }
 
     private static int Fail(string message)

@@ -37,7 +37,7 @@ public sealed class CliUpdateTests : IDisposable
 
         var version = await client.GetLatestVersionAsync(CancellationToken.None);
         Assert.Equal(ReleaseVersion, version);
-        await client.StageAsync(version, rid, StagedPath, CancellationToken.None);
+        Assert.False(await client.StageAsync(version, rid, StagedPath, CancellationToken.None));
 
         Assert.Equal(Executable, await File.ReadAllBytesAsync(StagedPath));
         Assert.Equal(StagedPath, Assert.Single(Directory.GetFiles(_directory.FullName, "*", SearchOption.AllDirectories)));
@@ -164,6 +164,83 @@ public sealed class CliUpdateTests : IDisposable
     }
 
     [Fact]
+    public async Task StageReportsWhenReleaseIncludesATemplateBundle()
+    {
+        const string asset = "gantry-1.2.3-linux-x64.tar.gz";
+        using var handler = new ReleaseHandler();
+        SeedArchive(handler, asset, TarArchiveBytes(), includeTemplateChecksum: true);
+        using var http = new HttpClient(handler);
+        var client = new UpdateReleaseClient(http);
+
+        Assert.True(await client.StageAsync(ReleaseVersion, "linux-x64", StagedPath, CancellationToken.None));
+        Assert.Equal(Executable, await File.ReadAllBytesAsync(StagedPath));
+        Assert.Empty(handler.Responses);
+    }
+
+    [Theory]
+    [InlineData("not-a-sha256  gantry-templates-1.2.3.zip\n")]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  gantry-templates-1.2.3.zip\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  gantry-templates-1.2.3.zip\n")]
+    public async Task StageStillSucceedsWhenOptionalTemplateChecksumIsMalformedOrDuplicate(string templateLines)
+    {
+        const string asset = "gantry-1.2.3-linux-x64.tar.gz";
+        var archive = TarArchiveBytes();
+        var checksum = Convert.ToHexStringLower(SHA256.HashData(archive));
+        using var handler = new ReleaseHandler();
+        handler.Responses.Add($"{PinnedReleaseUrl}/SHA256SUMS.txt",
+            Encoding.UTF8.GetBytes($"{templateLines}{checksum}  {asset}\n"));
+        handler.Responses.Add($"{PinnedReleaseUrl}/{asset}", archive);
+        using var http = new HttpClient(handler);
+        var client = new UpdateReleaseClient(http);
+
+        Assert.False(await client.StageAsync(ReleaseVersion, "linux-x64", StagedPath, CancellationToken.None));
+        Assert.Equal(Executable, await File.ReadAllBytesAsync(StagedPath));
+        Assert.Empty(handler.Responses);
+    }
+
+    [Fact]
+    public async Task WindowsHelperRejectsInvalidTemplateFlagArgument()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        var hash = new string('a', 64);
+
+        var result = await RunLauncherAsync("--apply-staged-update",
+            $".gantry-update-helper-{id}.exe", $".gantry-update-{id}.staged", "1", "1", hash, hash, "1.2.3", "yes");
+
+        Assert.NotEqual(0, result.ExitStatus.ExitCode);
+        Assert.Contains("Invalid Windows update helper arguments.", result.StandardError);
+    }
+
+    [Fact]
+    public async Task TryWarmTemplateCacheInvokesTemplatesUpdateAndTreatsFailureAsWarning()
+    {
+        using var missingError = new StringWriter();
+        var missingPath = Path.Combine(_directory.FullName, "missing-gantry");
+        Assert.False(await UpdateCommand.TryWarmTemplateCacheAsync(missingPath, CancellationToken.None, missingError));
+        Assert.Contains("gantry templates update", missingError.ToString());
+
+        if (OperatingSystem.IsWindows())
+            return;
+
+        var argsPath = Path.Combine(_directory.FullName, "args.txt");
+        var okScript = Path.Combine(_directory.FullName, "gantry-ok");
+        await File.WriteAllTextAsync(okScript, $"#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" > '{argsPath}'\n");
+        File.SetUnixFileMode(okScript, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var okError = new StringWriter();
+
+        Assert.True(await UpdateCommand.TryWarmTemplateCacheAsync(okScript, CancellationToken.None, okError));
+        Assert.Empty(okError.ToString());
+        Assert.Equal("templates update", (await File.ReadAllTextAsync(argsPath)).Trim());
+
+        var failScript = Path.Combine(_directory.FullName, "gantry-fail");
+        await File.WriteAllTextAsync(failScript, "#!/usr/bin/env sh\nexit 1\n");
+        File.SetUnixFileMode(failScript, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var failError = new StringWriter();
+
+        Assert.False(await UpdateCommand.TryWarmTemplateCacheAsync(failScript, CancellationToken.None, failError));
+        Assert.Contains("gantry templates update", failError.ToString());
+    }
+
+    [Fact]
     public async Task MalformedWindowsHelperInvocationLeavesTheStageUntouched()
     {
         await File.WriteAllBytesAsync(StagedPath, Executable);
@@ -196,11 +273,13 @@ public sealed class CliUpdateTests : IDisposable
         return result;
     }
 
-    private static void SeedArchive(ReleaseHandler handler, string asset, byte[] archive, string? checksum = null)
+    private static void SeedArchive(ReleaseHandler handler, string asset, byte[] archive, string? checksum = null,
+        bool includeTemplateChecksum = false)
     {
         checksum ??= Convert.ToHexStringLower(SHA256.HashData(archive));
+        var templateLine = includeTemplateChecksum ? $"{new string('a', 64)}  gantry-templates-1.2.3.zip\n" : "";
         handler.Responses.Add($"{PinnedReleaseUrl}/SHA256SUMS.txt",
-            Encoding.UTF8.GetBytes($"{new string('0', 64)}  other.zip\n{checksum}  {asset}\n"));
+            Encoding.UTF8.GetBytes($"{new string('0', 64)}  other.zip\n{templateLine}{checksum}  {asset}\n"));
         handler.Responses.Add($"{PinnedReleaseUrl}/{asset}", archive);
     }
 

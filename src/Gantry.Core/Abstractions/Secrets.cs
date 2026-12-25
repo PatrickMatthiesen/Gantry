@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using Gantry.Core.Dsl;
 using Gantry.Core.Model;
 
 namespace Gantry.Core.Abstractions;
@@ -26,13 +27,23 @@ public abstract class SecretResolveResult
     }
 
     /// <summary>All text must be safe to display in diagnostics and execution history.</summary>
-    public sealed class Failure(SecretFailureKind kind, string code, string safeMessage, string? suggestion = null)
-        : SecretResolveResult
+    public sealed class Failure : SecretResolveResult
     {
-        public SecretFailureKind Kind { get; } = kind;
-        public string Code { get; } = code;
-        public string SafeMessage { get; } = safeMessage;
-        public string? Suggestion { get; } = suggestion;
+        public Failure(SecretFailureKind kind, string code, string safeMessage, string? suggestion = null)
+        {
+            if (!Enum.IsDefined(kind))
+                throw new ArgumentOutOfRangeException(nameof(kind));
+            PipelineFailureException.ValidateDiagnostic(code, safeMessage, suggestion);
+            Kind = kind;
+            Code = code;
+            SafeMessage = safeMessage;
+            Suggestion = suggestion;
+        }
+
+        public SecretFailureKind Kind { get; }
+        public string Code { get; }
+        public string SafeMessage { get; }
+        public string? Suggestion { get; }
     }
 }
 
