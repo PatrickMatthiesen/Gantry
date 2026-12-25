@@ -21,7 +21,7 @@ Review the installer before running it. [Read install.sh](install.sh)
 Set `GANTRY_VERSION` to install a specific release:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.6.0 bash
+curl -fsSL https://raw.githubusercontent.com/PatrickMatthiesen/Gantry/main/install.sh | GANTRY_VERSION=0.7.0 bash
 ```
 
 ### Windows x64
@@ -36,9 +36,9 @@ Both installers verify the archive against the SHA-256 checksum in `SHA256SUMS.t
 
 ## Update Gantry
 
-Run `gantry update` if you installed a standalone release with the installer above. Gantry checks for the latest stable GitHub release, verifies the archive's SHA-256 checksum, and replaces the executable at `~/.gantry/bin/gantry` or `%LOCALAPPDATA%/Gantry/bin/gantry.exe`. It leaves your current version in place if it is newer than the latest stable release.
+Run `gantry update` if you installed a standalone release with the installer above. Gantry checks for the latest stable GitHub release, verifies the archive's SHA-256 checksum, replaces the executable at `~/.gantry/bin/gantry` or `%LOCALAPPDATA%/Gantry/bin/gantry.exe`, and caches the release's project template bundle when present. It leaves your current version in place if it is newer than the latest stable release.
 
-On Windows, `gantry update` schedules the replacement for after the command exits and prints the path to its failure log. Run `gantry --version` to confirm the installed version. If another process keeps Gantry open and the update fails, close that process and retry.
+On Windows, `gantry update` schedules the replacement for after the command exits. Run `gantry --version` to confirm the installed version. If another process keeps Gantry open and the update fails, close that process and retry.
 
 If your version lacks the `update` command, rerun the installer for your platform to get a release with the updater. For a manually placed standalone binary, download the archive and `SHA256SUMS.txt` from the same [GitHub release](https://github.com/PatrickMatthiesen/Gantry/releases), verify the checksum, and replace the executable.
 
@@ -53,11 +53,25 @@ If your version lacks the `update` command, rerun the installer for your platfor
 
 </details>
 
+### Upgrade from v0.6.0 to v0.7.0
+
+Run `gantry update` for an installer-managed standalone binary and confirm the version with `gantry --version`. When upgrading from v0.6.0, also run `gantry templates update` if you need project templates offline (starting in v0.7.0, `gantry update` warms the template cache automatically on future upgrades). Update your solution's `Gantry.Host` pin and any pinned Gantry module, transport, secret provider, and testing packages to `0.7.0` separately. Use the .NET 11 SDK on the controller. Gantry builds this release with SDK 11.0.101.
+
+For a file-based host, run `gantry add package Gantry.Host --version 0.7.0` and repeat for each Gantry package pinned in that host. For SDK-style projects, update the `PackageReference` versions in your project files or the `PackageVersion` entries in `Directory.Packages.props`. Rebuild any separately compiled modules against 0.7.0 and run `gantry check --all` from your solution root.
+
+- **Optional Azure Key Vault package:** `AzureKeyVaultSecretProvider` moved from `Gantry.Secrets` into the optional `Gantry.Secrets.AzureKeyVault` package. Add the package and register `builder.AddAzureKeyVaultSecretProvider()` in your host. See [Azure Key Vault](docs/azure-key-vault.md).
+- **Typed secret resolution results:** `ISecretProvider.ResolveAsync` and `ISecretResolver.ResolveAsync` now return the closed `SecretResolveResult` union (`Ok` / `Failure`) instead of throwing exceptions for expected secret failures. `SecretResolveResult.Failure` validates its diagnostic code, message, and suggestion up front.
+- **Native templating only:** Python-based `RenderJinja` was removed from `Gantry.Core`. Keep using C# (`RenderText`/`RenderBytes`) or built-in Fluid (`RenderLiquid`), where `LiquidTemplate.Load` now resolves relative paths from the active solution directory. See [rendering](docs/rendering.md).
+- **Decoupled core & host cleanup:** Sample homelab pipelines moved out of `Gantry.Host`/`Gantry.Cli` into [samples/homelab](samples/homelab/README.md), and `GantryPipelineRegistry` was removed. `Gantry.Host` types now share the `Gantry.Host` namespace, `Gantry.Engine` no longer depends on `Gantry.Transport.Ssh`, and `InMemoryTargetTransport` moved to `Gantry.Testing`.
+- **Offline inspection & scoped planning:** Use `gantry show <pipeline> --details` to inspect declared settings across built-in operations and Linux/Windows modules (with `--redact` to omit commands and values). Core adds `DeleteFile`, higher-arity `Compute`/`TransformFile` (up to four inputs or `IValueReader`), `PipelineFailureException` for safe operator-facing failures, and `ReconcileProbeScope` so unrelated file writes no longer defer downstream probes in built-in modules. Pass `Reconcile` `planDetails:` as a named optional argument instead of the third positional argument.
+- **Cached CLI template packs:** Optional project templates (`nginx`, `docker`, `monitoring`, `backups`) now live in a verified release bundle cached in `~/.gantry/templates/`, warmed by the installers, `gantry update`, or `gantry templates update`. See [project templates](docs/templates.md).
+
+<details>
+<summary>Earlier upgrade instructions</summary>
+
 ### Upgrade from v0.5.0 to v0.6.0
 
-Run `gantry update` for an installer-managed standalone binary and confirm the version with `gantry --version`. Update your solution's `Gantry.Host` pin and any pinned Gantry module, transport, secret provider, and testing packages to `0.6.0` separately. Use the .NET 11 SDK on the controller. Gantry builds this release with SDK 11.0.101.
-
-For a file-based host, run `gantry add package Gantry.Host --version 0.6.0` and repeat for each Gantry package pinned in that host. For SDK-style projects, update the `PackageReference` versions in your project files or the `PackageVersion` entries in `Directory.Packages.props`. Rebuild any separately compiled modules against 0.6.0 and run `gantry check --all` from your solution root.
+These changes first appeared in v0.6.0. If you are updating from v0.5.0 or earlier, follow the 0.7.0 version instructions above as well.
 
 - Install the optional `Gantry.Modules.Packages` NuGet package to share package steps across APT, DNF, and WinGet. Set `packageManager` on each participating target. Version lag policies require release lists supplied by your solution. An exact selection can downgrade an APT or DNF package. WinGet apply fails if the selection requires a downgrade. See [portable packages](docs/packages.md).
 - Use WinGet 1.30 or later with App Installer registered, the `winget` source initialized, and any required agreements prepared for the session account. Disable automatic source refresh on that account. For WinRM, opt in to `LoadUserProfile`. See [WinGet package management](#winget-package-management).
@@ -66,12 +80,9 @@ For a file-based host, run `gantry add package Gantry.Host --version 0.6.0` and 
 - The DSL adds runtime platform profiles, two-input rendering, `EnsureFileAccess`, and `ReconcileByTarget`. Commands can use `ShellCommand.SecretBindings` to receive paths to temporary secret files. See [rendering](docs/rendering.md) and [operation discovery](docs/discovery.md).
 - Use `gantry doctor --offline` to skip SSH credential and pin checks for a fixture. APT package and system upgrade operations can reuse fresh indexes with `cacheValidTime`, and `AptPackageState.UpgradeOnly` installs missing packages and upgrades only to newer candidates. See [offline doctor](docs/diagnostics.md#check-a-fixture-without-ssh), [Liquid templates](docs/rendering.md), and [APT package management](#apt-package-management).
 
-<details>
-<summary>Earlier upgrade instructions</summary>
-
 ### Upgrade from v0.4.0 to v0.5.0
 
-These changes first appeared in v0.5.0. If you are updating a v0.4.0 solution to the current release, follow the 0.6.0 version instructions above as well.
+These changes first appeared in v0.5.0. If you are updating a v0.4.0 solution to the current release, follow the 0.7.0 version instructions above as well.
 
 - Replace `gantry new project` and `gantry new module` with `gantry add project` and `gantry add module`. Replace `gantry add <package>` with `gantry add package <package>`.
 - Interactive `apply` shows the preflight plan and asks for approval before applying changes. Pass `--yes` for noninteractive runs and `apply --json`. A protected environment still requires explicit `--env <name>`. See [apply confirmation](docs/apply.md).
@@ -444,7 +455,7 @@ Use a trusted installer on a fixed local drive in a directory tree controlled by
 
 #### WinGet package management
 
-Use the WinGet helpers from the `Gantry.Modules.Windows` NuGet package in a Windows target scope. In a file-based host, run `gantry add package Gantry.Modules.Windows --version 0.6.0`. In an SDK-style project, add a `PackageReference` at the same version as `Gantry.Host`.
+Use the WinGet helpers from the `Gantry.Modules.Windows` NuGet package in a Windows target scope. In a file-based host, run `gantry add package Gantry.Modules.Windows --version 0.7.0`. In an SDK-style project, add a `PackageReference` at the same version as `Gantry.Host`.
 
 ```csharp
 using Gantry.Modules.Windows;

@@ -6,6 +6,7 @@ using Gantry.Engine;
 using Gantry.Modules.Apt;
 using Gantry.Modules.Dnf;
 using Gantry.Modules.Linux;
+using Gantry.Modules.Windows;
 using Gantry.Secrets;
 using Gantry.Testing;
 using Xunit;
@@ -131,6 +132,52 @@ public sealed class ReconcileProbeScopeTests
         (await fixture.PlanAsync(pipeline)).AssertSucceeded().AssertStep(windows.Id, Name, expected);
         fixture.Target(windows.Id).AssertCommandInvoked(probe, expected == PlanDisposition.Deferred ? 0 : 1);
     }
+
+    [Theory]
+    [InlineData("win-user-right")]
+    [InlineData("win-scheduled-task-present")]
+    [InlineData("win-scheduled-task-absent")]
+    [InlineData("winget")]
+    [InlineData("win-feature")]
+    public async Task WindowsLiveStateModulesDoNotDeferAfterUnrelatedFileWrites(string kind)
+    {
+        const string path = @"C:\app\config.yaml";
+        var windows = new TargetHost("windows", "windows", TargetOs.Windows);
+        var pipeline = PipelineBuilder.Build("Windows scoped probes", graph =>
+        {
+            graph.WriteFile(graph.Platform.Windows(path), "desired"u8.ToArray());
+            _ = kind switch
+            {
+                "win-user-right" => graph.EnsureWindowsUserRight("SeServiceLogonRight", @"NT AUTHORITY\LOCAL SERVICE", name: Name),
+                "win-scheduled-task-present" => graph.EnsureScheduledTask(new WindowsScheduledTask("Cleanup")
+                {
+                    Executable = @"C:\Windows\System32\cmd.exe",
+                    Trigger = new WindowsScheduledTaskTrigger(WindowsScheduledTaskTriggerKind.AtStartup)
+                }, name: Name),
+                "win-scheduled-task-absent" => graph.EnsureScheduledTask(new WindowsScheduledTask("Cleanup")
+                {
+                    State = WindowsResourceState.Absent
+                }, name: Name),
+                "winget" => graph.EnsureWinGetPackage("7zip.7zip", name: Name),
+                "win-feature" => graph.EnsureWindowsFeature(new WindowsFeature("Web-Server"), name: Name),
+                _ => throw new ArgumentOutOfRangeException(nameof(kind))
+            };
+        });
+        var probe = Assert.Single(pipeline.Body.OfType<ReconcileNode>()).Probe.Windows.Script;
+        var fixture = new PipelineFixture().WithTarget(windows, target => target.WithFile(path, "old")
+            .WithCommandResponse(probe, WindowsCurrentState(kind)));
+
+        (await fixture.PlanAsync(pipeline)).AssertSucceeded()
+            .AssertStep(windows.Id, Name, PlanDisposition.NoChange);
+        fixture.Target(windows.Id).AssertCommandInvoked(probe, 1);
+    }
+
+    private static CommandResult WindowsCurrentState(string kind) => new(0, kind switch
+    {
+        "winget" => "gantry-winget-before\n7zip.7zip\t24.08\t\n",
+        "win-feature" => "installed\n",
+        _ => "converged\n"
+    }, "");
 
     private static Pipeline Build(string kind, Action<PipelineBuilder> prior) =>
         PipelineBuilder.Build("Scoped probes", graph =>

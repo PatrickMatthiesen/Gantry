@@ -239,7 +239,8 @@ public static partial class WindowsAccountExtensions
             [IO.File]::WriteAllLines($policy, [string[]]$lines, [Text.Encoding]::Unicode)
             & $secedit /configure /db $database /cfg $policy /overwrite /areas USER_RIGHTS /log $log /quiet | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "secedit configure failed ($LASTEXITCODE)." }
-            """, "if ($temp -and [IO.Directory]::Exists($temp)) { [IO.Directory]::Delete($temp, $true) }");
+            """, "if ($temp -and [IO.Directory]::Exists($temp)) { [IO.Directory]::Delete($temp, $true) }",
+            probeScope: LiveStateProbe);
     }
 
     private static string ResolveSid(string principal) => $$"""

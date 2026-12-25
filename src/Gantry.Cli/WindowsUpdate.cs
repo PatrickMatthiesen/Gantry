@@ -25,7 +25,7 @@ internal static class WindowsUpdate
 
     // The caller must preserve the stage on success or HandoffUnconfirmedException.
     internal static async Task ScheduleAsync(string destination, string stagedPath, byte[] originalHash,
-        Version version, FileStream updateLock, CancellationToken cancellationToken)
+        Version version, bool hasTemplateBundle, FileStream updateLock, CancellationToken cancellationToken)
     {
         var installedPath = GetInstalledPath();
         var directory = Path.GetDirectoryName(installedPath)!;
@@ -75,6 +75,7 @@ internal static class WindowsUpdate
                 current.Id.ToString(CultureInfo.InvariantCulture),
                 current.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture),
                 Convert.ToHexString(originalHash), Convert.ToHexString(stagedHash), version.ToString(),
+                hasTemplateBundle ? "1" : "0",
             })
             {
                 start.ArgumentList.Add(arg);
@@ -147,17 +148,19 @@ internal static class WindowsUpdate
         var committed = false;
         try
         {
-            if (helperArgs is not [var helperName, var stageName, var pid, var start, var original, var staged, var release]
+            if (helperArgs is not [var helperName, var stageName, var pid, var start, var original, var staged, var release, var templates]
                 || !HasUpdateName(helperName, HelperPrefix, ".exe")
                 || !HasUpdateName(stageName, StagePrefix, ".staged")
                 || !int.TryParse(pid, NumberStyles.None, CultureInfo.InvariantCulture, out var parentId)
                 || parentId <= 0 || parentId == Environment.ProcessId
                 || !long.TryParse(start, NumberStyles.None, CultureInfo.InvariantCulture, out var parentStart)
                 || original.Length != SHA256.HashSizeInBytes * 2 || staged.Length != SHA256.HashSizeInBytes * 2
-                || !Version.TryParse(release, out version))
+                || !Version.TryParse(release, out version)
+                || templates is not ("0" or "1"))
             {
                 throw new IOException("Invalid Windows update helper arguments.");
             }
+            var hasTemplateBundle = templates == "1";
 
             var destination = GetInstalledPath();
             var directory = Path.GetDirectoryName(destination)!;
@@ -219,6 +222,18 @@ internal static class WindowsUpdate
 
             await ReplaceAsync(destination, stagedPath, originalHash, stagedHash, cancellationToken);
             stagedPath = null;
+            if (hasTemplateBundle)
+            {
+                // Warm the template cache using the newly installed executable; keep failures non-fatal.
+                try
+                {
+                    await UpdateCommand.TryWarmTemplateCacheAsync(destination, cancellationToken);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    // The executable has already been replaced; exit cleanly.
+                }
+            }
             return 0;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException

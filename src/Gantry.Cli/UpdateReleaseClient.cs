@@ -62,7 +62,7 @@ internal sealed class UpdateReleaseClient(HttpClient client)
         return (asset, expectedHash);
     }
 
-    public async Task StageAsync(Version version, string rid, string stagedPath, CancellationToken cancellationToken)
+    public async Task<bool> StageAsync(Version version, string rid, string stagedPath, CancellationToken cancellationToken)
     {
         var extension = rid switch
         {
@@ -78,7 +78,9 @@ internal sealed class UpdateReleaseClient(HttpClient client)
         var releaseUrl = $"{ReleaseDownloadUrl}/v{version}";
         var archiveName = $"gantry-{version}-{rid}.{extension}";
         var checksums = await ReadMetadataAsync($"{releaseUrl}/SHA256SUMS.txt", 64 * 1024, token);
-        var expectedHash = ReadChecksum(Encoding.UTF8.GetString(checksums.Span), archiveName);
+        var checksumsText = Encoding.UTF8.GetString(checksums.Span);
+        var expectedHash = ReadChecksum(checksumsText, archiveName);
+        var hasTemplateBundle = HasValidChecksum(checksumsText, $"gantry-templates-{version}.zip");
 
         await using var archive = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
             FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 4096,
@@ -100,6 +102,7 @@ internal sealed class UpdateReleaseClient(HttpClient client)
         else
             await StageTarExecutableAsync(archive, stagedPath, token);
         token.ThrowIfCancellationRequested();
+        return hasTemplateBundle;
     }
 
     private CancellationTokenSource CreateDeadline(CancellationToken cancellationToken)
@@ -129,7 +132,23 @@ internal sealed class UpdateReleaseClient(HttpClient client)
         return buffer.AsMemory(0, length);
     }
 
-    private static byte[] ReadChecksum(string checksums, string archiveName)
+    private static bool HasValidChecksum(string checksums, string archiveName)
+    {
+        try
+        {
+            return TryReadChecksum(checksums, archiveName) is not null;
+        }
+        catch (InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static byte[] ReadChecksum(string checksums, string archiveName) =>
+        TryReadChecksum(checksums, archiveName) ??
+        throw new InvalidDataException($"No SHA-256 checksum was found for {archiveName}.");
+
+    private static byte[]? TryReadChecksum(string checksums, string archiveName)
     {
         using var reader = new StringReader(checksums.TrimStart('\uFEFF'));
         byte[]? result = null;
@@ -152,7 +171,7 @@ internal sealed class UpdateReleaseClient(HttpClient client)
             result = Convert.FromHexString(digest);
         }
 
-        return result ?? throw new InvalidDataException($"No SHA-256 checksum was found for {archiveName}.");
+        return result;
     }
 
     private static async Task StageZipExecutableAsync(Stream archive, string stagedPath, CancellationToken cancellationToken)

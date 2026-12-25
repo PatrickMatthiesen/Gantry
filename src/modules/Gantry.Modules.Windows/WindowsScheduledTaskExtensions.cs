@@ -90,7 +90,8 @@ public static class WindowsScheduledTaskExtensions
 
             return WindowsResourceScript.Reconcile(s, "win-scheduled-task", label, details,
                 setup + "\nfunction Test-State { return ($null -eq (Get-Task)) }",
-                "try { $folder.DeleteTask($name, 0) } catch { if ($null -ne (Get-Task)) { throw } }");
+                "try { $folder.DeleteTask($name, 0) } catch { if ($null -ne (Get-Task)) { throw } }",
+                probeScope: WindowsResourceScript.LiveStateProbe);
         }
 
         ArgumentException.ThrowIfNullOrWhiteSpace(task.Executable);
@@ -185,7 +186,7 @@ public static class WindowsScheduledTaskExtensions
             if ($trigger.Type -eq 2) { $trigger.DaysInterval = 1 }
             if ($interval) { $trigger.Repetition.Interval = $interval }
             [void]$folder.RegisterTaskDefinition($name, $definition, 6, $account, $null, 5, $null)
-            """);
+            """, probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private static void ValidateSegment(string value)

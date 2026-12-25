@@ -56,7 +56,8 @@ public static class WindowsFeatureExtensions
             probe: s.Platform.Windows(Probe(feature)),
             decide: (result, _) => Decide(feature, result),
             apply: (_, _) => Mutation(feature),
-            result: ParseMutation);
+            result: ParseMutation,
+            probeScope: WindowsResourceScript.LiveStateProbe);
     }
 
     private static void Validate(WindowsFeature feature)

@@ -287,6 +287,26 @@ public sealed class SecretsTests
         }
     }
 
+    [Fact]
+    public void SecretFailureValidatesDiagnosticFieldsUpFront()
+    {
+        var failure = new SecretResolveResult.Failure(SecretFailureKind.Unavailable, "PASSBOLT_CLI_MISSING",
+            "The Passbolt CLI is unavailable.", "Install passbolt-cli on the controller.");
+        Assert.Equal(SecretFailureKind.Unavailable, failure.Kind);
+        Assert.Equal("PASSBOLT_CLI_MISSING", failure.Code);
+        Assert.Equal("The Passbolt CLI is unavailable.", failure.SafeMessage);
+        Assert.Equal("Install passbolt-cli on the controller.", failure.Suggestion);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            new SecretResolveResult.Failure((SecretFailureKind)999, "CODE", "Message."));
+        Assert.Throws<ArgumentException>(() =>
+            new SecretResolveResult.Failure(SecretFailureKind.NotFound, "BAD CODE", "Message."));
+        Assert.Throws<ArgumentException>(() =>
+            new SecretResolveResult.Failure(SecretFailureKind.NotFound, "CODE", "Line 1\nLine 2"));
+        Assert.Throws<ArgumentException>(() =>
+            new SecretResolveResult.Failure(SecretFailureKind.NotFound, "CODE", "Message.", "Bad\tsuggestion"));
+    }
+
     private sealed class StubSecretClient : SecretClient
     {
         public string? RequestedVersion { get; private set; }

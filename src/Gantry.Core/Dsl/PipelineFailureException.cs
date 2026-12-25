@@ -6,18 +6,23 @@ public sealed class PipelineFailureException : Exception
 {
     public PipelineFailureException(string code, string safeMessage, string? suggestion = null) : base(safeMessage)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(code);
-        if (code.Length > 80 || code.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.')))
-            throw new ArgumentException("Expected a short diagnostic identifier.", nameof(code));
-        Validate(safeMessage, nameof(safeMessage));
-        if (suggestion is not null)
-            Validate(suggestion, nameof(suggestion));
+        ValidateDiagnostic(code, safeMessage, suggestion);
         Code = code;
         Suggestion = suggestion;
     }
 
     public string Code { get; }
     public string? Suggestion { get; }
+
+    internal static void ValidateDiagnostic(string code, string safeMessage, string? suggestion)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(code);
+        if (code.Length > 80 || code.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('_' or '-' or '.')))
+            throw new ArgumentException("Expected a short diagnostic identifier.", nameof(code));
+        Validate(safeMessage, nameof(safeMessage));
+        if (suggestion is not null)
+            Validate(suggestion, nameof(suggestion));
+    }
 
     private static void Validate(string value, string parameter)
     {
