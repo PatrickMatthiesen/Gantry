@@ -391,6 +391,156 @@ public sealed class PipelineInspectionDetailsTests
         Assert.Throws<OperationCanceledException>(() => PipelineInspector.InspectDetailed(request, new CancellationToken(true)));
     }
 
+    [Fact]
+    public void RunAsRootSessionReportsElevatedCommandsAndNonRootRunAsDropsElevation()
+    {
+        var pipeline = PipelineBuilder.Build("ScopedElevation", steps =>
+        {
+            steps.RunAsSession("Root account", "root", root =>
+            {
+                root.ReadExec(new ShellCommand("id -u"), "Root probe");
+                root.Session("Nested shell", _ => { }, nested => nested.ExecWrite(new ShellCommand("true"), "Nested write"));
+                root.RunAsSession("App account", "appuser", app => app.ReadExec(new ShellCommand("id -un"), "App probe"));
+            }, onFailure: StepBuilder.Rescue(rescue => rescue.ReadExec(new ShellCommand("id -u"), "Rescue probe")),
+                init: root => root.ReadExec(new ShellCommand("id -u"), "Root init"));
+
+            steps.RunAsSession("Drop elevation", "appuser", app =>
+            {
+                app.ReadExec(new ShellCommand("id -un"), "Dropped probe");
+                app.RunAsSession("Re-enter root", "root", root => root.ReadExec(new ShellCommand("id -u"), "Re-entered probe"));
+            });
+        });
+
+        var elevatedTarget = new TargetHost("linux", "linux.example.test", TargetOs.Linux) { Elevate = true };
+        var unprivileged = PipelineInspector.InspectDetailed(Request(pipeline));
+        var privileged = PipelineInspector.InspectDetailed(new EngineRequest(pipeline,
+            new EnvironmentConfig("test") { Targets = [elevatedTarget] }));
+
+        foreach (var result in new[] { unprivileged, privileged })
+        {
+            var rootSession = result.Tree[0];
+            Assert.Equal("runAsSession", rootSession.Kind);
+            Assert.Equal("root", rootSession.RunAsUser);
+            Assert.Equal("true", rootSession.Init![0].Details!["elevated"]);
+            Assert.Equal("true", rootSession.Body![0].Details!["elevated"]);
+            Assert.Equal("true", rootSession.Body[1].Body![0].Details!["elevated"]);
+            Assert.Equal("false", rootSession.Body[2].Body![0].Details!["elevated"]);
+            Assert.Equal("true", rootSession.TryRescue!.Rescue[0].Details!["elevated"]);
+
+            var droppedSession = result.Tree[1];
+            Assert.Equal("false", droppedSession.Body![0].Details!["elevated"]);
+            Assert.Equal("true", droppedSession.Body[1].Body![0].Details!["elevated"]);
+        }
+    }
+
+    [Fact]
+    public void RedactionPreservesEngineGeneratedMarkersAndFlagsWhileRedactingUserDetails()
+    {
+        var pipeline = PipelineBuilder.Build("RedactionMarkers", steps =>
+        {
+            var cond = steps.Compute(() => true, "Compute condition");
+            var cmd = steps.Compute(() => new ShellCommand("probe"), "Compute command");
+            var dynPath = steps.Compute(() => "/etc/dynamic.conf", "Compute path");
+            steps.LocalRead(_ => ValueTask.FromResult("local"), "Local read");
+            steps.When(false, branch => branch.ReadExec(new ShellCommand("true")));
+            steps.When(cond, branch => branch.ReadExec(new ShellCommand("true")));
+            steps.Assert(true, AssertionGate.Host);
+            steps.WaitUntil(new ShellCommand("true"), _ => true, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
+            var content = steps.RenderBytes(() => "body"u8.ToArray(), "Render body");
+            var path = steps.Platform.Linux("/etc/fixture.conf");
+            var access = steps.Platform.Linux(new PosixFileAccess("fixture", "workers",
+                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead));
+            steps.WriteFile(path, content, access, backup: true, validateCommand: "verify %s");
+            steps.TransformFile(path, _ => throw Callback());
+            steps.DeleteFile(path);
+            steps.ServiceEnsure(steps.Platform.Linux(new SystemdServiceSpec("fixture", Enabled: true)), ServiceState.Running);
+            steps.ServiceAction(steps.Platform.Linux(new SystemdServiceSpec("fixture")), ServiceAction.Restart);
+            steps.Reboot(timeout: TimeSpan.FromSeconds(5));
+            steps.ArtifactInstall(steps.Platform.Linux(new ArtifactSpec(new Uri("https://example.test/fixture.tgz"),
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "/opt/fixture", Extract: true)));
+            steps.EnsureAptPackages(["fixture-deb"]);
+            steps.Reconcile<int>("fixture", "Dynamic probe", cmd,
+                (_, _) => throw Callback(), (_, _) => throw Callback());
+            steps.Reconcile<int>("fixture", "User detail", steps.Platform.Linux(new ShellCommand("probe")),
+                (_, _) => throw Callback(), (_, _) => throw Callback(),
+                inspectionDetails: new Dictionary<string, string> { ["note"] = "unresolved" });
+            steps.ReadFile(PlatformProfile<string>.FromValue(dynPath));
+            steps.WhenOs(_ => { }, windows =>
+            {
+                windows.EnsureFileAccess(windows.Platform.Windows(@"C:\fixture.conf"),
+                    windows.Platform.Windows(new NtfsFileAccess(["Users"], [], [], NtfsAccessMode.Exact)));
+                windows.ReadService(windows.Platform.Windows(new WindowsServiceSpec("FixtureSvc", null, WindowsServiceStartupType.Automatic)));
+            });
+            steps.Scope(new HostSelector("other"), scope =>
+                scope.EnsurePackage(new PackageSpec("fixture-web", Apt: "fixture-deb", Dnf: "fixture-rpm")));
+        });
+
+        var target = Target("linux", "apt") with
+        {
+            Variables = new Dictionary<string, object?>
+            {
+                ["marker"] = "unresolved",
+                ["flagTrue"] = true,
+                ["flagFalse"] = false,
+                ["state"] = "absent",
+                ["gate"] = "host",
+                ["desired"] = "running",
+                ["action"] = "restart",
+                ["none"] = "none",
+                ["timeout"] = 5000,
+                ["mode"] = "0640",
+                ["accessMode"] = "exact",
+                ["startupType"] = "automatic"
+            }
+        };
+        var request = new EngineRequest(pipeline, new EnvironmentConfig("test")
+        {
+            Targets = [target, Target("other", "dnf")]
+        })
+        {
+            TargetFilter = "linux",
+            RedactConfigurationValues = true
+        };
+
+        var (check, inspection) = new PipelineChecker().CheckAndInspect(request, includeDetails: true);
+        Assert.True(check.Succeeded, string.Join("; ", check.Diagnostics.Select(d => $"{d.Code}: {d.Message}")));
+        Assert.NotNull(inspection);
+        var tree = inspection.Tree;
+        Assert.Equal("unresolved", tree[0].Details!["value"]);
+        Assert.Equal("unresolved", tree[3].Details!["result"]);
+        Assert.Equal("false", tree[4].Details!["condition"]);
+        Assert.Equal("unresolved", tree[5].Details!["condition"]);
+        Assert.Equal("true", tree[6].Details!["condition"]);
+        Assert.Equal("host", tree[6].Details!["gate"]);
+        Assert.Equal("unresolved", tree[7].Details!["predicate"]);
+        Assert.Equal("unresolved", tree[9].Details!["contentSource"]);
+        Assert.Equal("true", tree[9].Details!["backup"]);
+        Assert.Equal("true", tree[9].Details!["hasValidation"]);
+        Assert.Equal("0640", tree[9].Details!["mode"]);
+        Assert.Equal("omitted", tree[9].Details!["validateCommand"]);
+        Assert.Equal("unresolved", tree[10].Details!["contentSource"]);
+        Assert.Equal("false", tree[10].Details!["backup"]);
+        Assert.Equal("false", tree[10].Details!["hasValidation"]);
+        Assert.Equal("absent", tree[11].Details!["state"]);
+        Assert.Equal("true", tree[12].Details!["enabled"]);
+        Assert.Equal("running", tree[12].Details!["desiredState"]);
+        Assert.Equal("restart", tree[13].Details!["action"]);
+        Assert.Equal("5000", tree[14].Details!["timeoutMs"]);
+        Assert.Equal("true", tree[15].Details!["extract"]);
+        Assert.Equal("unresolved", tree[16].Details!["apply"]);
+        Assert.Equal("unresolved", tree[17].Details!["apply"]);
+        Assert.Equal("unresolved", tree[17].Details!["probe"]);
+        Assert.Equal("unresolved", tree[18].Details!["apply"]);
+        Assert.Equal("[REDACTED]", tree[18].Details!["note"]);
+        Assert.Equal("unresolved", tree[19].Details!["path"]);
+        Assert.Equal("exact", tree[20].Otherwise![0].Details!["accessMode"]);
+        Assert.Equal("automatic", tree[20].Otherwise![1].Details!["startupType"]);
+        Assert.Equal("none", tree[21].Body![0].Details!["variantSelection"]);
+
+        var declared = PipelineInspector.InspectDetailed(request);
+        Assert.Equal("unresolved", declared.Tree[21].Body![0].Details!["variantSelection"]);
+    }
+
     private static EngineRequest Request(Pipeline pipeline) => new(pipeline, new EnvironmentConfig("test")
     {
         Targets = [new TargetHost("linux", "linux.example.test", TargetOs.Linux)]
