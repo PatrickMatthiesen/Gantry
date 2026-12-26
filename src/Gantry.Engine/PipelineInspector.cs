@@ -116,7 +116,9 @@ public static class PipelineInspector
                         parentShells.GetValueOrDefault(host.Id, host.Os == TargetOs.Windows ? ShellKind.Pwsh : ShellKind.Sh),
                         StringComparer.Ordinal);
                     var sessionKind = session.RunAsUser is not null ? "runAsSession" : session.Elevate ? "elevatedSession" : "session";
-                    var sessionElevation = session.HasScopedIdentity ? session.Elevate : scopedElevation;
+                    var sessionElevation = session.HasScopedIdentity
+                        ? session.Elevate || string.Equals(session.RunAsUser, "root", StringComparison.Ordinal)
+                        : scopedElevation;
                     return new PipelineNode(sessionKind, name)
                     {
                         Shell = session.Shell?.ToString().ToLowerInvariant() ?? "inherited",

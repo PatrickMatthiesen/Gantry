@@ -23,18 +23,18 @@ internal static class PipelineInspectionDetails
             switch (operation)
             {
                 case WhenNode { IsOsBranch: false } conditional:
-                    fields.Add("condition", Condition(conditional.Condition));
+                    fields.AddMetadata("condition", Condition(conditional.Condition));
                     break;
                 case AssertNode assertion:
-                    fields.Add("condition", Condition(assertion.Condition));
-                    fields.Add("gate", EnumName(assertion.Gate));
+                    fields.AddMetadata("condition", Condition(assertion.Condition));
+                    fields.AddMetadata("gate", EnumName(assertion.Gate));
                     break;
                 case ComputeNode compute:
-                    fields.Add("value", Unresolved);
+                    fields.AddMetadata("value", Unresolved);
                     fields.AddReferences("dependencies", compute.Dependencies);
                     break;
                 case LocalStepNode { Redacted: false } local:
-                    fields.Add("result", Unresolved);
+                    fields.AddMetadata("result", Unresolved);
                     fields.AddReferences("dependencies", local.Dependencies);
                     break;
                 case ReconcileNode reconcile when CanDescribe(reconcile):
@@ -44,7 +44,7 @@ internal static class PipelineInspectionDetails
                     AddVariants(fields, byTarget, hosts, reconciles);
                     break;
                 case WaitUntilNode wait:
-                    fields.Add("predicate", Unresolved);
+                    fields.AddMetadata("predicate", Unresolved);
                     AddNode(wait.Probe, fields);
                     break;
                 case ReadExecNode read:
@@ -60,18 +60,18 @@ internal static class PipelineInspectionDetails
                     AddFileWrite(fields, write.Path, write.Access, write.Backup, write.ValidateCommand);
                     if (write.Content is Operand<ReadOnlyMemory<byte>>.Reference reference)
                     {
-                        fields.Add("contentSource", Unresolved);
+                        fields.AddMetadata("contentSource", Unresolved);
                         fields.AddReferences("dependencies", [reference.Value]);
                     }
                     break;
                 case TransformFileNode transform:
                     AddFileWrite(fields, transform.Path, transform.Access, transform.Backup, transform.ValidateCommand);
-                    fields.Add("contentSource", Unresolved);
+                    fields.AddMetadata("contentSource", Unresolved);
                     fields.AddReferences("dependencies", transform.Dependencies);
                     break;
                 case DeleteFileNode delete:
                     fields.AddPath(delete.Path);
-                    fields.Add("state", "absent");
+                    fields.AddMetadata("state", "absent");
                     break;
                 case EnsureDirectoryNode directory:
                     fields.AddPath(directory.Path);
@@ -94,16 +94,16 @@ internal static class PipelineInspectionDetails
                     break;
                 case ServiceEnsureNode ensure:
                     fields.AddService(ensure.Service);
-                    fields.Add("desiredState", EnumName(ensure.DesiredState));
+                    fields.AddMetadata("desiredState", EnumName(ensure.DesiredState));
                     fields.AddReferences("restartOnChange", ensure.RestartOnChange);
                     fields.AddReferences("reloadOnChange", ensure.ReloadOnChange);
                     break;
                 case ServiceActionNode action:
                     fields.AddService(action.Service);
-                    fields.Add("action", EnumName(action.Action));
+                    fields.AddMetadata("action", EnumName(action.Action));
                     break;
                 case RebootNode reboot:
-                    fields.Add("timeoutMs", Milliseconds(reboot.Timeout));
+                    fields.AddMetadata("timeoutMs", Milliseconds(reboot.Timeout));
                     if (reboot.IfChanged is { } triggers)
                         fields.AddReferences("ifChanged", triggers);
                     break;
@@ -111,7 +111,7 @@ internal static class PipelineInspectionDetails
                     fields.AddProfile("destination", install.Artifact, (artifact, prefix) =>
                     {
                         fields.Add("destination", artifact.Destination, prefix);
-                        fields.Add("extract", Flag(artifact.Extract), prefix);
+                        fields.AddMetadata("extract", Flag(artifact.Extract), prefix);
                     });
                     break;
             }
@@ -145,7 +145,7 @@ internal static class PipelineInspectionDetails
     {
         if (reconciles is not null && hosts.Count == 0)
         {
-            fields.Add("variantSelection", "none");
+            fields.AddMetadata("variantSelection", "none");
             return;
         }
 
@@ -153,7 +153,7 @@ internal static class PipelineInspectionDetails
         var hasSelections = selected.Any(group => group.Key is not null);
         var singleSelection = hasSelections && selected.Count == 1;
         if (!hasSelections || selected.Contains(null))
-            fields.Add("variantSelection", Unresolved);
+            fields.AddMetadata("variantSelection", Unresolved);
 
         var index = 0;
         foreach (var (name, variant) in node.Variants.OrderBy(pair => pair.Key, StringComparer.Ordinal))
@@ -170,10 +170,10 @@ internal static class PipelineInspectionDetails
 
     private static void AddReconcile(DetailFields fields, ReconcileNode reconcile, string prefix = "")
     {
-        fields.Add("apply", Unresolved, prefix);
+        fields.AddMetadata("apply", Unresolved, prefix);
         fields.AddReferences("dependencies", reconcile.Dependencies, prefix);
         if (reconcile.Probe.Reference is not null)
-            fields.Add("probe", Unresolved, prefix);
+            fields.AddMetadata("probe", Unresolved, prefix);
         else if (reconcile.InspectionDetails is { } declared)
             foreach (var (key, value) in declared.OrderBy(pair => pair.Key, StringComparer.Ordinal))
                 fields.Add(key, value, prefix, redactKey: true);
@@ -184,8 +184,8 @@ internal static class PipelineInspectionDetails
     {
         fields.AddPath(path);
         fields.AddAccess(access);
-        fields.Add("backup", Flag(backup));
-        fields.Add("hasValidation", Flag(validateCommand is not null));
+        fields.AddMetadata("backup", Flag(backup));
+        fields.AddMetadata("hasValidation", Flag(validateCommand is not null));
         if (validateCommand is not null)
             fields.AddCommand("validateCommand", validateCommand);
     }
@@ -259,10 +259,10 @@ internal static class PipelineInspectionDetails
                     case PosixFileAccess posix:
                         Add("owner", posix.Owner, prefix);
                         Add("group", posix.Group, prefix);
-                        Add("mode", Convert.ToString((int)posix.Mode, 8).PadLeft(4, '0'), prefix);
+                        AddMetadata("mode", Convert.ToString((int)posix.Mode, 8).PadLeft(4, '0'), prefix);
                         break;
                     case NtfsFileAccess ntfs:
-                        Add("accessMode", EnumName(ntfs.Mode), prefix);
+                        AddMetadata("accessMode", EnumName(ntfs.Mode), prefix);
                         AddList("read", ntfs.Read, prefix);
                         AddList("write", ntfs.Write, prefix);
                         AddList("fullControl", ntfs.FullControl, prefix);
@@ -280,11 +280,11 @@ internal static class PipelineInspectionDetails
                     Add("user", systemd.User, prefix);
                     Add("workingDirectory", systemd.WorkingDirectory, prefix);
                     if (systemd.Enabled is { } enabled)
-                        Add("enabled", Flag(enabled), prefix);
+                        AddMetadata("enabled", Flag(enabled), prefix);
                     break;
                 case WindowsServiceSpec windows:
                     Add("account", windows.Account, prefix);
-                    Add("startupType", EnumName(windows.StartupType), prefix);
+                    AddMetadata("startupType", EnumName(windows.StartupType), prefix);
                     break;
             }
         });
@@ -293,7 +293,7 @@ internal static class PipelineInspectionDetails
         {
             if (profile.Reference is not null)
             {
-                Add(key, Unresolved);
+                AddMetadata(key, Unresolved);
                 return;
             }
 
