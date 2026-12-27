@@ -220,18 +220,19 @@ public sealed class WinRmTests
         await using var session = await transport.OpenSessionAsync(Target, token);
         const int limit = ShellProtocol.WinRmDiagnosticLimit;
         var exact = await session.ExecuteAsync(new ShellCommand(
-            $"[Console]::Error.Write('x' * {limit - 3}); [Console]::Error.Write([char[]]'abc', 1, 2); " +
-            "[Console]::Error.Write([char]'!'); 'success'"), token);
+            $"[Console]::Error.Write('x' * {limit - 4}); [Console]::Error.Write([char[]]'abc', 1, 2); " +
+            "[Console]::Error.Write([char]'!'); " +
+            "[Console]::Error.Write('{0}', 'a', [Text.StringBuilder]::new('bc')); 'success'"), token);
         Assert.Equal(0, exact.ExitCode);
         Assert.Equal("success", exact.StandardOutput.Trim());
         Assert.Equal(limit, exact.StandardError.Length);
-        Assert.EndsWith("bc!", exact.StandardError);
+        Assert.EndsWith("bc!a", exact.StandardError);
 
         var formatted = await session.ExecuteAsync(new ShellCommand("""
             [Console]::Error.Write('{0}:{1:D2}', 'part', 7)
             try { [Console]::Error.Write('partial {2}', 'missing') } catch {}
             [Console]::Error.Write([object][Text.StringBuilder]::new('-'))
-            [Console]::Error.WriteLine(' {0}', 'done')
+            [Console]::Error.WriteLine(' {0}', [Text.StringBuilder]::new('done'))
             """), token);
         Assert.Equal(0, formatted.ExitCode);
         Assert.Equal("part:07- done" + Environment.NewLine, formatted.StandardError);

@@ -18,10 +18,12 @@ internal static class ShellProtocol
     // TextWriter's composite overloads call String.Format first. AppendFormat
     // writes to the capped builder instead. Small appends can exceed MaxCapacity,
     // so check the resulting length as well as handling capacity exceptions.
+    // ICustomFormatter sees only referenced arguments. Returning null delegates
+    // their rendering to .NET, while an empty string skips an oversized conversion.
     internal static readonly string WinRmWriterDefinition = $$"""
         try { Add-Type -ErrorAction Stop -TypeDefinition '
         using System.Text;
-        public sealed class GantryDiagnosticWriter : System.IO.TextWriter {
+        public sealed class GantryDiagnosticWriter : System.IO.TextWriter, System.IFormatProvider, System.ICustomFormatter {
             private readonly StringBuilder buffer = new StringBuilder(16, {{WinRmDiagnosticLimit}});
             public bool Exceeded { get; private set; }
             public int Length { get { return buffer.Length; } }
@@ -69,18 +71,23 @@ internal static class ShellProtocol
                 Write(value);
                 Write(NewLine);
             }
+            object System.IFormatProvider.GetFormat(System.Type type) {
+                return type == typeof(System.ICustomFormatter) ? this : FormatProvider.GetFormat(type);
+            }
+            string System.ICustomFormatter.Format(string format, object value, System.IFormatProvider provider) {
+                return !Exceeded && CanConvert(value) ? null : string.Empty;
+            }
             private void WriteFormat(bool line, string format, params object[] args) {
                 if (Exceeded) return;
                 if (format != null && format.Length > buffer.MaxCapacity) {
                     Exceeded = true;
                     return;
                 }
-                if (args != null) {
-                    foreach (var arg in args) if (!CanConvert(arg)) return;
-                }
                 int start = buffer.Length;
                 try {
-                    buffer.AppendFormat(FormatProvider, format, args);
+                    var provider = args != null && System.Array.Exists(args, a => a is StringBuilder)
+                        ? (System.IFormatProvider)this : FormatProvider;
+                    buffer.AppendFormat(provider, format, args);
                 } catch (System.ArgumentOutOfRangeException) {
                     Exceeded = true;
                     return;
