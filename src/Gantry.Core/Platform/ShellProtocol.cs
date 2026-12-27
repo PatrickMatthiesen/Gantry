@@ -13,30 +13,34 @@ internal static class ShellProtocol
     // PowerShell class would need the busy runspace when a worker writes to Console.Error.
     // Override WriteLine(string) to avoid .NET Framework copying the entire line
     // into a temporary char[] before the writer can check its length.
-    // Write fields directly. Even Out-String -Stream can expand the entire calling
-    // script and repeatedly copy long error IDs before yielding the first line.
+    // Avoid Out-String's expansion of the calling script. Even reading
+    // FullyQualifiedErrorId on 5.1 can copy the entire ID before we can bound it.
+    // TextWriter's composite overloads call String.Format first. AppendFormat
+    // writes to the capped builder instead. Small appends can exceed MaxCapacity,
+    // so check the resulting length as well as handling capacity exceptions.
     internal static readonly string WinRmWriterDefinition = $$"""
         try { Add-Type -ErrorAction Stop -TypeDefinition '
         using System.Text;
         public sealed class GantryDiagnosticWriter : System.IO.TextWriter {
-            private readonly StringBuilder buffer = new StringBuilder();
+            private readonly StringBuilder buffer = new StringBuilder(16, {{WinRmDiagnosticLimit}});
             public bool Exceeded { get; private set; }
             public int Length { get { return buffer.Length; } }
             public override Encoding Encoding { get { return Encoding.Unicode; } }
             public override string ToString() { return buffer.ToString(); }
             private bool CanAppend(int count) {
-                if (count > {{WinRmDiagnosticLimit}} - buffer.Length) Exceeded = true;
+                if (count > buffer.MaxCapacity - buffer.Length) Exceeded = true;
                 return !Exceeded;
             }
             public void WriteErrorRecord(System.Management.Automation.ErrorRecord record) {
                 if (Exceeded) return;
-                var details = record.ErrorDetails;
                 WriteLine(record.ToString());
-                if (Exceeded || record.FullyQualifiedErrorId == "NativeCommandErrorMessage") return;
-                Write("CategoryInfo: ");
-                WriteLine(record.CategoryInfo.Category.ToString());
-                Write("FullyQualifiedErrorId: ");
-                WriteLine(record.FullyQualifiedErrorId);
+                if (Exceeded) return;
+                var category = record.CategoryInfo.Category;
+                if (category != System.Management.Automation.ErrorCategory.NotSpecified) {
+                    Write("CategoryInfo: ");
+                    WriteLine(category.ToString());
+                }
+                var details = record.ErrorDetails;
                 if (details != null && !string.IsNullOrEmpty(details.RecommendedAction)) {
                     Write("Recommendation: ");
                     WriteLine(details.RecommendedAction);
@@ -54,6 +58,28 @@ internal static class ShellProtocol
             public override void Write(char[] value, int index, int count) {
                 if (CanAppend(count)) buffer.Append(value, index, count);
             }
+            private void WriteFormat(bool line, string format, params object[] args) {
+                if (Exceeded) return;
+                int start = buffer.Length;
+                try {
+                    buffer.AppendFormat(FormatProvider, format, args);
+                } catch (System.ArgumentOutOfRangeException) {
+                    Exceeded = true;
+                    return;
+                } catch {
+                    buffer.Length = start;
+                    throw;
+                }
+                if (CanAppend(0) && line) Write(NewLine);
+            }
+            public override void Write(string f, object a) { WriteFormat(false, f, a); }
+            public override void Write(string f, object a, object b) { WriteFormat(false, f, a, b); }
+            public override void Write(string f, object a, object b, object c) { WriteFormat(false, f, a, b, c); }
+            public override void Write(string f, params object[] args) { WriteFormat(false, f, args); }
+            public override void WriteLine(string f, object a) { WriteFormat(true, f, a); }
+            public override void WriteLine(string f, object a, object b) { WriteFormat(true, f, a, b); }
+            public override void WriteLine(string f, object a, object b, object c) { WriteFormat(true, f, a, b, c); }
+            public override void WriteLine(string f, params object[] args) { WriteFormat(true, f, args); }
         }
         ' } catch { exit 1 };
         """.ReplaceLineEndings(" ");

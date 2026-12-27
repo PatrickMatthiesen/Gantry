@@ -227,6 +227,14 @@ public sealed class WinRmTests
         Assert.Equal(limit, exact.StandardError.Length);
         Assert.EndsWith("bc!", exact.StandardError);
 
+        var formatted = await session.ExecuteAsync(new ShellCommand("""
+            [Console]::Error.Write('{0}:{1:D2}', 'part', 7)
+            try { [Console]::Error.Write('partial {2}', 'missing') } catch {}
+            [Console]::Error.WriteLine(' {0}', 'done')
+            """), token);
+        Assert.Equal(0, formatted.ExitCode);
+        Assert.Equal("part:07 done" + Environment.NewLine, formatted.StandardError);
+
         // A worker must be able to write while the interpreter waits for it.
         var worker = await session.ExecuteAsync(new ShellCommand("""
             $write = [Action[object]]::CreateDelegate([Action[object]], [Console]::Error, 'WriteLine')
@@ -240,7 +248,7 @@ public sealed class WinRmTests
         // Windows PowerShell's normal formatter expands the calling script and
         // repeatedly copies a long error ID even when the message is short.
         var context = await session.ExecuteAsync(new ShellCommand("""
-            $longId = 'id-' + ('x' * 262144)
+            $longId = 'id-' + ('x' * 1048577)
             $source = 'Write-Error short -ErrorId $longId -Category InvalidData -RecommendedAction retry; # script-context'
             . ([scriptblock]::Create($source + ('y' * 1048577)))
             """), token);
@@ -248,7 +256,7 @@ public sealed class WinRmTests
         Assert.Empty(context.StandardOutput);
         Assert.Contains("short", context.StandardError);
         Assert.Contains("InvalidData", context.StandardError);
-        Assert.Contains("id-" + new string('x', 262144), context.StandardError);
+        Assert.DoesNotContain("id-", context.StandardError);
         Assert.Contains("retry", context.StandardError);
         Assert.DoesNotContain("script-context", context.StandardError);
 
@@ -256,6 +264,8 @@ public sealed class WinRmTests
         {
             $"[Console]::Error.Write('x' * {limit + 1}); Write-Error 'secret-record'",
             $"[Console]::Error.WriteLine('x' * {limit})",
+            $"[Console]::Error.WriteLine('prefix {{0}}', ('x' * {limit + 1}))",
+            $"[Console]::Error.Write('{{0}}{{0}}{{0}}', ('x' * {limit / 2}))",
             $"[Console]::Error.Write('x' * {limit}); [Console]::Error.Write([char]'!')",
             $"[Console]::Error.WriteLine('secret-direct'); Write-Error ('y' * {limit + 1})",
             "1..17 | ForEach-Object { Write-Error ('y' * 65536) -ErrorAction Continue }"
