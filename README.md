@@ -284,7 +284,7 @@ The transport sets the process-wide `System.Net.Security.UseManagedNtlm` switch 
 
 WinRM sends and receives file contents in chunks. Files are limited to 47 MiB for both reads and writes. Command output streams have a 64 MiB limit.
 
-The target must allow PowerShell `Add-Type` to compile Gantry's diagnostic writer once when each shell starts. Gantry captures up to 1,048,576 UTF-16 code units each for formatted PowerShell errors and direct console errors per command. If either limit is exceeded, Gantry lets the command finish, discards its output and reports a diagnostic limit error. The session remains available.
+The target must allow PowerShell `Add-Type` to compile Gantry's diagnostic writer once when each shell starts. Gantry captures up to 1,048,576 UTF-16 code units each for formatted PowerShell errors and direct console errors per command. It also checks each error message, ID and recommended action against the remaining space before formatting. If either limit is exceeded, Gantry lets the command finish, discards its output and reports a diagnostic limit error. The session remains available.
 
 ### APT package management
 

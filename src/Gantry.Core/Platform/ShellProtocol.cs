@@ -13,6 +13,8 @@ internal static class ShellProtocol
     // PowerShell class would need the busy runspace when a worker writes to Console.Error.
     // Override WriteLine(string) to avoid .NET Framework copying the entire line
     // into a temporary char[] before the writer can check its length.
+    // Out-String -Stream formats a whole record before yielding lines. Check the
+    // record's message and diagnostic fields before PowerShell wraps them.
     internal static readonly string WinRmWriterDefinition = $$"""
         try { Add-Type -ErrorAction Stop -TypeDefinition '
         using System.Text;
@@ -25,6 +27,13 @@ internal static class ShellProtocol
             private bool CanAppend(int count) {
                 if (count > {{WinRmDiagnosticLimit}} - buffer.Length) Exceeded = true;
                 return !Exceeded;
+            }
+            public bool CanFormat(System.Management.Automation.ErrorRecord record) {
+                if (Exceeded) return false;
+                var details = record.ErrorDetails;
+                return CanAppend(record.ToString().Length)
+                    && CanAppend(record.FullyQualifiedErrorId.Length)
+                    && (details == null || details.RecommendedAction == null || CanAppend(details.RecommendedAction.Length));
             }
             public override void Write(char value) {
                 if (CanAppend(1)) buffer.Append(value);
@@ -174,7 +183,8 @@ internal static class ShellProtocol
             : "$__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; ";
         var captureErrors = inMemoryErrors
             ? "2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
-              "if (!$__gantryErr.Exceeded) { $_ | Out-String -Stream | ForEach-Object { $__gantryErr.WriteLine($_) } } " +
+              "if (!$__gantryDirectError.Exceeded -and $__gantryErr.CanFormat($_)) { " +
+              "$_ | Out-String -Stream | ForEach-Object { $__gantryErr.WriteLine($_) } } " +
               "} else { ,$_ } } "
             : "2> $__gantryErr ";
         var emitErrors = inMemoryErrors

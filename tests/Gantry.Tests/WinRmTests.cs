@@ -242,7 +242,9 @@ public sealed class WinRmTests
             $"[Console]::Error.Write('x' * {limit + 1}); Write-Error 'secret-record'",
             $"[Console]::Error.WriteLine('x' * {limit})",
             $"[Console]::Error.Write('x' * {limit}); [Console]::Error.Write([char]'!')",
-            $"[Console]::Error.WriteLine('secret-direct'); Write-Error ('y' * {limit + 1})",
+            // Formatting a single oversized message can exhaust memory before the first line is emitted.
+            "[Console]::Error.WriteLine('secret-direct'); function Out-String { throw 'Unexpected formatting' }; " +
+            $"try {{ Write-Error ('y' * {limit + 1}) }} finally {{ Remove-Item Function:\\Out-String }}",
             "1..17 | ForEach-Object { Write-Error ('y' * 65536) -ErrorAction Continue }"
         })
         {
@@ -252,7 +254,7 @@ public sealed class WinRmTests
                 new Dictionary<string, string> { ["GANTRY_LIMIT_TEST"] = "secret-env" }), token).AsTask());
             Assert.Equal("WinRM diagnostic output exceeds the configured limit.", error.Message);
             Assert.Null(error.InnerException);
-            // Only the frame and normal stdout should cross the wire.
+            // The framed stream should contain only the markers and normal stdout.
             Assert.InRange(handler.ReceivedBytes - before, 1, 256);
             var next = await session.ExecuteAsync(new ShellCommand(
                 "$afterOverflow; $env:GANTRY_LIMIT_TEST; [Console]::Error.Write('direct'); Write-Error 'normal-error'"), token);
