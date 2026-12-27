@@ -13,8 +13,8 @@ internal static class ShellProtocol
     // PowerShell class would need the busy runspace when a worker writes to Console.Error.
     // Override WriteLine(string) to avoid .NET Framework copying the entire line
     // into a temporary char[] before the writer can check its length.
-    // Out-String -Stream formats a whole record before yielding lines. Check the
-    // record's message and diagnostic fields before PowerShell wraps them.
+    // Write fields directly. Even Out-String -Stream can expand the entire calling
+    // script and repeatedly copy long error IDs before yielding the first line.
     internal static readonly string WinRmWriterDefinition = $$"""
         try { Add-Type -ErrorAction Stop -TypeDefinition '
         using System.Text;
@@ -28,12 +28,19 @@ internal static class ShellProtocol
                 if (count > {{WinRmDiagnosticLimit}} - buffer.Length) Exceeded = true;
                 return !Exceeded;
             }
-            public bool CanFormat(System.Management.Automation.ErrorRecord record) {
-                if (Exceeded) return false;
+            public void WriteErrorRecord(System.Management.Automation.ErrorRecord record) {
+                if (Exceeded) return;
                 var details = record.ErrorDetails;
-                return CanAppend(record.ToString().Length)
-                    && CanAppend(record.FullyQualifiedErrorId.Length)
-                    && (details == null || details.RecommendedAction == null || CanAppend(details.RecommendedAction.Length));
+                WriteLine(record.ToString());
+                if (Exceeded || record.FullyQualifiedErrorId == "NativeCommandErrorMessage") return;
+                Write("CategoryInfo: ");
+                WriteLine(record.CategoryInfo.Category.ToString());
+                Write("FullyQualifiedErrorId: ");
+                WriteLine(record.FullyQualifiedErrorId);
+                if (details != null && !string.IsNullOrEmpty(details.RecommendedAction)) {
+                    Write("Recommendation: ");
+                    WriteLine(details.RecommendedAction);
+                }
             }
             public override void Write(char value) {
                 if (CanAppend(1)) buffer.Append(value);
@@ -183,8 +190,7 @@ internal static class ShellProtocol
             : "$__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; ";
         var captureErrors = inMemoryErrors
             ? "2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
-              "if (!$__gantryDirectError.Exceeded -and $__gantryErr.CanFormat($_)) { " +
-              "$_ | Out-String -Stream | ForEach-Object { $__gantryErr.WriteLine($_) } } " +
+              "if (!$__gantryDirectError.Exceeded) { $__gantryErr.WriteErrorRecord($_) } " +
               "} else { ,$_ } } "
             : "2> $__gantryErr ";
         var emitErrors = inMemoryErrors

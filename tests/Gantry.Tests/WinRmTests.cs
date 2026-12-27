@@ -237,14 +237,27 @@ public sealed class WinRmTests
         Assert.Equal(0, worker.ExitCode);
         Assert.Equal("async" + Environment.NewLine + "done", worker.StandardError);
 
+        // Windows PowerShell's normal formatter expands the calling script and
+        // repeatedly copies a long error ID even when the message is short.
+        var context = await session.ExecuteAsync(new ShellCommand("""
+            $longId = 'id-' + ('x' * 262144)
+            $source = 'Write-Error short -ErrorId $longId -Category InvalidData -RecommendedAction retry; # script-context'
+            . ([scriptblock]::Create($source + ('y' * 1048577)))
+            """), token);
+        Assert.Equal(1, context.ExitCode);
+        Assert.Empty(context.StandardOutput);
+        Assert.Contains("short", context.StandardError);
+        Assert.Contains("InvalidData", context.StandardError);
+        Assert.Contains("id-" + new string('x', 262144), context.StandardError);
+        Assert.Contains("retry", context.StandardError);
+        Assert.DoesNotContain("script-context", context.StandardError);
+
         foreach (var script in new[]
         {
             $"[Console]::Error.Write('x' * {limit + 1}); Write-Error 'secret-record'",
             $"[Console]::Error.WriteLine('x' * {limit})",
             $"[Console]::Error.Write('x' * {limit}); [Console]::Error.Write([char]'!')",
-            // Formatting a single oversized message can exhaust memory before the first line is emitted.
-            "[Console]::Error.WriteLine('secret-direct'); function Out-String { throw 'Unexpected formatting' }; " +
-            $"try {{ Write-Error ('y' * {limit + 1}) }} finally {{ Remove-Item Function:\\Out-String }}",
+            $"[Console]::Error.WriteLine('secret-direct'); Write-Error ('y' * {limit + 1})",
             "1..17 | ForEach-Object { Write-Error ('y' * 65536) -ErrorAction Continue }"
         })
         {
