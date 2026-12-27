@@ -7,6 +7,40 @@ namespace Gantry.Core.Platform;
 internal static class ShellProtocol
 {
     internal const int PowerShellPayloadChunkSize = 12 * 1024;
+    internal const int WinRmDiagnosticLimit = 1024 * 1024;
+
+    // Compile only this fixed source once, before running any user commands. A
+    // PowerShell class would need the busy runspace when a worker writes to Console.Error.
+    // Override WriteLine(string) to avoid .NET Framework copying the entire line
+    // into a temporary char[] before the writer can check its length.
+    internal static readonly string WinRmWriterDefinition = $$"""
+        try { Add-Type -ErrorAction Stop -TypeDefinition '
+        using System.Text;
+        public sealed class GantryDiagnosticWriter : System.IO.TextWriter {
+            private readonly StringBuilder buffer = new StringBuilder();
+            public bool Exceeded { get; private set; }
+            public int Length { get { return buffer.Length; } }
+            public override Encoding Encoding { get { return Encoding.Unicode; } }
+            public override string ToString() { return buffer.ToString(); }
+            private bool CanAppend(int count) {
+                if (count > {{WinRmDiagnosticLimit}} - buffer.Length) Exceeded = true;
+                return !Exceeded;
+            }
+            public override void Write(char value) {
+                if (CanAppend(1)) buffer.Append(value);
+            }
+            public override void Write(string value) {
+                if (value != null && CanAppend(value.Length)) buffer.Append(value);
+            }
+            public override void WriteLine(string value) {
+                Write(value); Write(NewLine);
+            }
+            public override void Write(char[] value, int index, int count) {
+                if (CanAppend(count)) buffer.Append(value, index, count);
+            }
+        }
+        ' } catch { exit 1 };
+        """.ReplaceLineEndings(" ");
 
     internal const string WindowsInitialization =
         "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); " +
@@ -134,24 +168,28 @@ internal static class ShellProtocol
             setup.Append($"$__gantryPayloadReady = ([char]30 + '{nonce}:input' + [char]31); ");
         // WinRM may terminate the interpreter without running finally. Keep diagnostics
         // in memory on that transport, and pass success objects through the normal formatter.
+        var directWriter = inMemoryErrors ? "[GantryDiagnosticWriter]" : "[IO.StringWriter]";
         var initializeErrors = inMemoryErrors
-            ? "$__gantryErr = [IO.StringWriter]::new(); "
+            ? "$__gantryErr = [GantryDiagnosticWriter]::new(); "
             : "$__gantryErr = (New-TemporaryFile -ErrorAction Stop).FullName; ";
         var captureErrors = inMemoryErrors
             ? "2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { " +
-              "$__gantryErr.Write(($_ | Out-String)) } else { ,$_ } } "
+              "if (!$__gantryErr.Exceeded) { $_ | Out-String -Stream | ForEach-Object { $__gantryErr.WriteLine($_) } } " +
+              "} else { ,$_ } } "
             : "2> $__gantryErr ";
         var emitErrors = inMemoryErrors
-            ? "if ($null -ne $__gantryErr) { try { [Console]::Write($__gantryErr.ToString()); " +
-              "if ($__gantryStatus -eq 0 -and $__gantryErr.GetStringBuilder().Length -ne 0) { $__gantryStatus = 1 } " +
-              "} finally { $__gantryErr.Dispose(); $__gantryErr = $null } }; "
-            : "if ($null -ne $__gantryErr) { try { $__gantryErrorText = Get-Content -LiteralPath $__gantryErr -Raw " +
+            ? "if ($__gantryDirectError.Exceeded -or $__gantryErr.Exceeded) { $__gantryStatus = 'diagnostic-limit' } " +
+              "else { [Console]::Write($__gantryDirectError.ToString()); [Console]::Write($__gantryErr.ToString()); " +
+              "if ($__gantryStatus -eq 0 -and $__gantryErr.Length -ne 0) { $__gantryStatus = 1 } }; " +
+              "$__gantryDirectError = $null; $__gantryErr = $null; "
+            : "[Console]::Write($__gantryDirectError.ToString()); $__gantryDirectError.Dispose(); " +
+              "if ($null -ne $__gantryErr) { try { $__gantryErrorText = Get-Content -LiteralPath $__gantryErr -Raw " +
               "-ErrorAction Stop; [Console]::Write($__gantryErrorText); " +
               "if ($__gantryStatus -eq 0 -and $__gantryErrorText) { $__gantryStatus = 1 } " +
               "} finally { Remove-Item -LiteralPath $__gantryErr -Force -ErrorAction SilentlyContinue } }; ";
         return $"[Console]::Write(([char]30 + '{nonce}:out' + [char]31)); " +
             "$__gantryStatus = $null; $__gantryCwd = $null; $__gantryErr = $null; " +
-            "$__gantryOldError = [Console]::Error; $__gantryDirectError = [IO.StringWriter]::new(); " +
+            $"$__gantryOldError = [Console]::Error; $__gantryDirectError = {directWriter}::new(); " +
             "try { [Console]::SetError($__gantryDirectError); " + initializeErrors +
             ". { try { " + setup + "$global:LASTEXITCODE = 0; " +
             $". ([scriptblock]::Create({expression})); " +
@@ -161,7 +199,6 @@ internal static class ShellProtocol
             "} catch { $__gantryStatus = 1; Write-Error -ErrorRecord $_ -ErrorAction Continue } } " + captureErrors +
             "| Out-Default } catch { $__gantryStatus = 125 } finally { [Console]::SetError($__gantryOldError); " + cleanup +
             $"[Console]::Write(([char]30 + '{nonce}:err' + [char]31)); " +
-            "[Console]::Write($__gantryDirectError.ToString()); $__gantryDirectError.Dispose(); " +
             emitErrors +
             $"if ($null -ne $__gantryStatus) {{ [Console]::Write(([char]30 + '{nonce}:exit:' + " +
             "[string]$__gantryStatus + [char]31)) } }\n";
