@@ -326,6 +326,8 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             // separators within its quoted values are content, not input terminators.
             var script = ShellProtocol.Build(ShellKind.Pwsh, command, null, nonce, input.HasValue,
                 inMemoryPowerShellErrors: true, rejectCaseInsensitiveEnvironmentDuplicates: true)[..^1] + "\r\n";
+            if (!_initialized)
+                script = ShellProtocol.WinRmWriterDefinition + script;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(command.Timeout ?? TimeSpan.FromMinutes(5));
             var token = timeout.Token;
@@ -407,6 +409,13 @@ internal sealed partial class WinRmTargetSession : ITargetSession
                     if (finish >= 0)
                     {
                         var status = output.Slice(exit + exitMarker.Length, finish - exit - exitMarker.Length);
+                        // A complete overflow frame leaves the interpreter synchronized.
+                        // Discard all output, including stdout and any raw WinRS stderr.
+                        if (status.SequenceEqual("diagnostic-limit"u8))
+                        {
+                            token.ThrowIfCancellationRequested();
+                            break;
+                        }
                         if (!Utf8Parser.TryParse(status, out int code, out int consumed) || consumed != status.Length)
                             throw new InvalidDataException("Invalid WinRM command exit status.");
                         if (input.HasValue && !sentInput && code == 0)
@@ -446,6 +455,7 @@ internal sealed partial class WinRmTargetSession : ITargetSession
             {
                 CryptographicOperations.ZeroMemory(bytes);
             }
+            throw new IOException("WinRM diagnostic output exceeds the configured limit.");
         }
 
         private async Task SendBytesAsync(ReadOnlyMemory<byte> data, CancellationToken token)

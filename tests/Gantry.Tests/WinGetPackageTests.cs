@@ -429,6 +429,8 @@ public sealed class WinGetPackageTests
             try
             {
                 await process.StandardInput.WriteLineAsync(ShellProtocol.WindowsInitialization + "function winget.exe { throw 'Shadow function was used.' }");
+                if (winRm)
+                    await process.StandardInput.WriteAsync(ShellProtocol.WinRmWriterDefinition);
                 await process.StandardInput.WriteAsync(ShellProtocol.Build(ShellKind.Pwsh, command, null, nonce,
                     inMemoryPowerShellErrors: winRm));
                 await process.StandardInput.WriteLineAsync("[Console]::WriteLine('input remained available')");

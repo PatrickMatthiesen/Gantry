@@ -128,9 +128,12 @@ public sealed class WinRmTests
     }
 
     [WinRmPowerShellFact]
-    public async Task FramedPowerShellSeparatesErrorsAndPreservesFormattingAndStatus()
+    public Task FramedPowerShellSeparatesErrorsAndPreservesFormattingAndStatus() =>
+        AssertPowerShellFramingAsync("pwsh");
+
+    private static async Task AssertPowerShellFramingAsync(string interpreter)
     {
-        var transport = new WinRmTargetTransport(_ => Endpoint, _ => new LocalWinRs());
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => new LocalWinRs { Interpreter = interpreter });
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var token = deadline.Token;
         await using var session = await transport.OpenSessionAsync(Target, token);
@@ -195,6 +198,104 @@ public sealed class WinRmTests
     }
 
     [WinRmPowerShellFact]
+    public Task WinRmBoundsDiagnosticCapture() => AssertBoundedDiagnosticsAsync("pwsh");
+
+    [Fact]
+    public async Task WindowsPowerShell51PreservesFramingAndBoundsDiagnosticCapture()
+    {
+        if (!OperatingSystem.IsWindows())
+            return;
+
+        var interpreter = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        await AssertPowerShellFramingAsync(interpreter);
+        await AssertBoundedDiagnosticsAsync(interpreter);
+    }
+
+    private static async Task AssertBoundedDiagnosticsAsync(string interpreter)
+    {
+        var handler = new LocalWinRs { Interpreter = interpreter, ReceiveChunkSize = 8192 };
+        var transport = new WinRmTargetTransport(_ => Endpoint, _ => handler);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        await using var session = await transport.OpenSessionAsync(Target, token);
+        const int limit = ShellProtocol.WinRmDiagnosticLimit;
+        var exact = await session.ExecuteAsync(new ShellCommand(
+            $"[Console]::Error.Write('x' * {limit - 4}); [Console]::Error.Write([char[]]'abc', 1, 2); " +
+            "[Console]::Error.Write([char]'!'); " +
+            "[Console]::Error.Write('{0}', 'a', [Text.StringBuilder]::new('bc')); 'success'"), token);
+        Assert.Equal(0, exact.ExitCode);
+        Assert.Equal("success", exact.StandardOutput.Trim());
+        Assert.Equal(limit, exact.StandardError.Length);
+        Assert.EndsWith("bc!a", exact.StandardError);
+
+        var formatted = await session.ExecuteAsync(new ShellCommand("""
+            [Console]::Error.Write('{0}:{1:D2}', 'part', 7)
+            try { [Console]::Error.Write('partial {2}', 'missing') } catch {}
+            [Console]::Error.Write([object][Text.StringBuilder]::new('-'))
+            [Console]::Error.WriteLine(' {0}', [Text.StringBuilder]::new('done'))
+            """), token);
+        Assert.Equal(0, formatted.ExitCode);
+        Assert.Equal("part:07- done" + Environment.NewLine, formatted.StandardError);
+
+        // A worker must be able to write while the interpreter waits for it.
+        var worker = await session.ExecuteAsync(new ShellCommand("""
+            $write = [Action[object]]::CreateDelegate([Action[object]], [Console]::Error, 'WriteLine')
+            $task = [Threading.Tasks.Task]::Factory.StartNew($write, [object]'async')
+            if (!$task.Wait(5000)) { throw 'Worker blocked' }
+            [Console]::Error.Write('done')
+            """), token);
+        Assert.Equal(0, worker.ExitCode);
+        Assert.Equal("async" + Environment.NewLine + "done", worker.StandardError);
+
+        // Windows PowerShell's normal formatter expands the calling script and
+        // repeatedly copies a long error ID even when the message is short.
+        var context = await session.ExecuteAsync(new ShellCommand("""
+            $longId = 'id-' + ('x' * 1048577)
+            $source = 'Write-Error short -ErrorId $longId -Category InvalidData -RecommendedAction retry; # script-context'
+            . ([scriptblock]::Create($source + ('y' * 1048577)))
+            """), token);
+        Assert.Equal(1, context.ExitCode);
+        Assert.Empty(context.StandardOutput);
+        Assert.Contains("short", context.StandardError);
+        Assert.Contains("InvalidData", context.StandardError);
+        Assert.DoesNotContain("id-", context.StandardError);
+        Assert.Contains("retry", context.StandardError);
+        Assert.DoesNotContain("script-context", context.StandardError);
+
+        foreach (var script in new[]
+        {
+            $"[Console]::Error.Write('x' * {limit + 1}); Write-Error 'secret-record'",
+            $"[Console]::Error.WriteLine('x' * {limit})",
+            $"[Console]::Error.WriteLine('prefix {{0}}', ('x' * {limit + 1}))",
+            $"[Console]::Error.WriteLine(('{{0:' + ('x' * {limit}) + '}}'), 'short')",
+            $"[Console]::Error.WriteLine([object][Text.StringBuilder]::new('x' * {limit + 1}))",
+            $"[Console]::Error.Write('{{0}}', [object][Text.StringBuilder]::new('x' * {limit + 1}))",
+            $"[Console]::Error.Write('{{0}}{{0}}{{0}}', ('x' * {limit / 2}))",
+            $"[Console]::Error.Write('x' * {limit}); [Console]::Error.Write([char]'!')",
+            $"[Console]::Error.WriteLine('secret-direct'); Write-Error ('y' * {limit + 1})",
+            "1..17 | ForEach-Object { Write-Error ('y' * 65536) -ErrorAction Continue }"
+        })
+        {
+            var before = handler.ReceivedBytes;
+            var error = await Assert.ThrowsAsync<IOException>(() => session.ExecuteAsync(new ShellCommand(
+                $"'secret-stdout'; {script}; $afterOverflow = 'retained'",
+                new Dictionary<string, string> { ["GANTRY_LIMIT_TEST"] = "secret-env" }), token).AsTask());
+            Assert.Equal("WinRM diagnostic output exceeds the configured limit.", error.Message);
+            Assert.Null(error.InnerException);
+            // The framed stream should contain only the markers and normal stdout.
+            Assert.InRange(handler.ReceivedBytes - before, 1, 256);
+            var next = await session.ExecuteAsync(new ShellCommand(
+                "$afterOverflow; $env:GANTRY_LIMIT_TEST; [Console]::Error.Write('direct'); Write-Error 'normal-error'"), token);
+            Assert.Equal(1, next.ExitCode);
+            Assert.Equal("retained", next.StandardOutput.Trim());
+            Assert.StartsWith("direct", next.StandardError);
+            Assert.Contains("normal-error", next.StandardError);
+            Assert.DoesNotContain("secret", next.StandardError);
+        }
+        Assert.Single(handler.ShellIds);
+    }
+
+    [WinRmPowerShellFact]
     public async Task ForcedCancellationLeavesNoDiagnosticFileAfterAnError()
     {
         var directory = Directory.CreateTempSubdirectory("gantry-winrm-cancel-");
@@ -214,7 +315,8 @@ public sealed class WinRmTests
 
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
             var execution = session.ExecuteAsync(new ShellCommand(
-                $"Write-Error 'diagnostic-before-cancel' -ErrorAction Continue; " +
+                $"[Console]::Error.Write('x' * {ShellProtocol.WinRmDiagnosticLimit + 1}); " +
+                "Write-Error 'diagnostic-before-cancel' -ErrorAction Continue; " +
                 $"[void][IO.Directory]::CreateDirectory({ShellProtocol.QuotePowerShell(marker)}); " +
                 "Start-Sleep -Seconds 60"), cancellation.Token).AsTask();
             // The interpreter creates the marker only after emitting an error.
@@ -1024,6 +1126,8 @@ public sealed class WinRmTests
         public Func<string, string, HttpResponseMessage?>? OverrideResponse { get; set; }
         public bool StallReceive { get; set; }
         public string? TempDirectory { get; init; }
+        public string Interpreter { get; init; } = "pwsh";
+        public long ReceivedBytes { get; private set; }
         public int ReceiveChunkSize { get; init; } = 97;
         public long? BootTicks { get; init; }
         public Guid MachineId { get; init; } = Guid.Parse("00000000-0000-0000-0000-000000000001");
@@ -1077,7 +1181,7 @@ public sealed class WinRmTests
                     Assert.Equal("powershell.exe", body.Element(rsp + "CommandLine")!.Element(rsp + "Command")!.Value);
                     Assert.Contains("-NoProfile", body.Element(rsp + "CommandLine")!.Element(rsp + "Arguments")!.Value);
                     Assert.Null(_process);
-                    var start = new ProcessStartInfo("pwsh", "-NoLogo -NoProfile -NonInteractive -Command -")
+                    var start = new ProcessStartInfo(Interpreter, "-NoLogo -NoProfile -NonInteractive -Command -")
                     {
                         RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                         UseShellExecute = false
@@ -1132,6 +1236,7 @@ public sealed class WinRmTests
                     Assert.Equal(_commandId, Guid.Parse(body.Descendants(rsp + "DesiredStream").Single().Attribute("CommandId")!.Value));
                     var buffer = new byte[ReceiveChunkSize];
                     var count = await _process!.StandardOutput.BaseStream.ReadAsync(buffer, token);
+                    ReceivedBytes += count;
                     responseAction = WSManAction.ReceiveResponse;
                     response = new XElement("data",
                         new XElement(rsp + "ReceiveResponse",
