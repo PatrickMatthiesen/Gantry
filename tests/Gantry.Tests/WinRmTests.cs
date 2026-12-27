@@ -230,10 +230,11 @@ public sealed class WinRmTests
         var formatted = await session.ExecuteAsync(new ShellCommand("""
             [Console]::Error.Write('{0}:{1:D2}', 'part', 7)
             try { [Console]::Error.Write('partial {2}', 'missing') } catch {}
+            [Console]::Error.Write([object][Text.StringBuilder]::new('-'))
             [Console]::Error.WriteLine(' {0}', 'done')
             """), token);
         Assert.Equal(0, formatted.ExitCode);
-        Assert.Equal("part:07 done" + Environment.NewLine, formatted.StandardError);
+        Assert.Equal("part:07- done" + Environment.NewLine, formatted.StandardError);
 
         // A worker must be able to write while the interpreter waits for it.
         var worker = await session.ExecuteAsync(new ShellCommand("""
@@ -265,6 +266,9 @@ public sealed class WinRmTests
             $"[Console]::Error.Write('x' * {limit + 1}); Write-Error 'secret-record'",
             $"[Console]::Error.WriteLine('x' * {limit})",
             $"[Console]::Error.WriteLine('prefix {{0}}', ('x' * {limit + 1}))",
+            $"[Console]::Error.WriteLine(('{{0:' + ('x' * {limit}) + '}}'), 'short')",
+            $"[Console]::Error.WriteLine([object][Text.StringBuilder]::new('x' * {limit + 1}))",
+            $"[Console]::Error.Write('{{0}}', [object][Text.StringBuilder]::new('x' * {limit + 1}))",
             $"[Console]::Error.Write('{{0}}{{0}}{{0}}', ('x' * {limit / 2}))",
             $"[Console]::Error.Write('x' * {limit}); [Console]::Error.Write([char]'!')",
             $"[Console]::Error.WriteLine('secret-direct'); Write-Error ('y' * {limit + 1})",

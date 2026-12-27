@@ -58,8 +58,26 @@ internal static class ShellProtocol
             public override void Write(char[] value, int index, int count) {
                 if (CanAppend(count)) buffer.Append(value, index, count);
             }
+            private bool CanConvert(object value) {
+                var text = value as StringBuilder;
+                return text == null || CanAppend(text.Length);
+            }
+            public override void Write(object value) {
+                if (!Exceeded && CanConvert(value)) base.Write(value);
+            }
+            public override void WriteLine(object value) {
+                Write(value);
+                Write(NewLine);
+            }
             private void WriteFormat(bool line, string format, params object[] args) {
                 if (Exceeded) return;
+                if (format != null && format.Length > buffer.MaxCapacity) {
+                    Exceeded = true;
+                    return;
+                }
+                if (args != null) {
+                    foreach (var arg in args) if (!CanConvert(arg)) return;
+                }
                 int start = buffer.Length;
                 try {
                     buffer.AppendFormat(FormatProvider, format, args);
